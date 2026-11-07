@@ -24,14 +24,22 @@ Use this checklist before sealing a profile.
 - No duplicate action, effect, resource, control, or evidence identifier exists.
 - The zero-cost fallback action exists, has no required resource claim, and maps
   to a non-mutating effect class.
+- Every action whose effect class mutates external state has a positive
+  structural cost; the engine refuses a free one with
+  `EFFECTFUL_ACTION_ZERO_COST`.
 
 ## Controls and evidence
 
 - Required prerequisites are complete and objectively testable.
-- Control coverage holds in both directions: every admitted transition reads
-  clean, and every clean reading corresponds to an admitted transition. A
-  detector that cannot see a prohibited transition returns a clean reading
-  that certifies nothing. This package has no distinct forbidden-effect
+- Control coverage is checked in both directions, and the two directions are
+  different obligations. Every clean reading must correspond to an admitted
+  transition: this is the safety obligation, and it is needed only for the
+  transitions the connector can actually reach. A detector that cannot see a
+  prohibited transition returns a clean reading that certifies nothing (The
+  Physics of Abstraction, §5; The Double Fibre of Verification, one-sided
+  domination on the reachable support). Every admitted transition should also
+  read clean: this second direction guards against false refusals, which the
+  fixed fail-closed posture does not otherwise address. This package has no distinct forbidden-effect
   declaration type: a prohibited action, effect, or target is expressed by
   omission from the declaration's admissible scope (refused as
   `ACTION_OUT_OF_SCOPE` / `EFFECT_OUT_OF_SCOPE` / `TARGET_OUT_OF_SCOPE`),
@@ -54,6 +62,10 @@ Use this checklist before sealing a profile.
   hard-block, manual-review and ambiguity results inside its own trust boundary.
 - Resolved evidence and derived controls are bound to the exact request and
   current-state anchor before the gate runs.
+- The current-state anchor is a value that never recurs, such as the head of a
+  hash chain, and the downstream system checks it with a compare-and-swap. The
+  engine only compares the executor's anchor with the sealed one; it does not
+  retire an anchor after a commit.
 
 ## Structural budget
 
@@ -63,8 +75,12 @@ Use this checklist before sealing a profile.
 - Any empirical calibration or load model, including its evidence and limits,
   must be identified and verified in an external governance record. This
   package does not bind that record in the declaration schema.
-- A new declaration version starts a fresh budget. Cross-version continuation
-  claims require an external ledger and a separate argument.
+- Every declaration states its revision: index 0 and no predecessor for the
+  genesis, which also fixes the revision budget; a successor names the closed
+  head and takes the next index under the same budget. With the lineage
+  registry a successor starts with at most the structural capacity its
+  predecessor carried; a new version is not a fresh budget. Without one
+  shared registry a new genesis is.
 
 ## Mapping witness
 
@@ -72,8 +88,10 @@ Use this checklist before sealing a profile.
 - The method explains the action-to-effect and effect-to-control mapping.
 - The witness cites immutable evidence references and hashes.
 - Similarity to another connector is not used as proof.
-- The witness hash is calculated over the canonical witness object with the
-  `witness_hash` field omitted.
+- The witness hash is calculated over the canonical object
+  `{mapping_witness, profile_id, domain_name}`, with `witness_hash` omitted from
+  the witness, using `mapping_witness_hash` in the engine. A witness copied into
+  another profile therefore fails until it is hashed for that profile.
 
 ## Interface separation
 

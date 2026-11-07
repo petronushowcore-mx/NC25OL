@@ -14,7 +14,7 @@
   "profile_binding": {
     "profile_id": "banking.reference.v1",
     "profile_version": "1.3.0",
-    "profile_hash": "E47781D27DCEE82130AAD20AA5EBEC508ACECD62054DD9E3F8F18ABB9C1B687E"
+    "profile_hash": "A6241D11E2E0ECA2215211659F2B00024C6B8E056E3CF91051BCB3635B0DB51A"
   },
   "connector": {
     "connector_id": "synthetic-bank-connector"
@@ -64,6 +64,11 @@
   "structural_budget": {
     "capacity": 10000
   },
+  "revision": {
+    "revision_index": 0,
+    "predecessor_declaration_hash": null,
+    "revision_budget": 3
+  },
   "resource_limits": [
     {
       "resource_id": "money_minor_units",
@@ -94,6 +99,6 @@
   },
   "mapping_witness_binding": {
     "witness_id": "bank-questionnaire-crosswalk-v1",
-    "witness_hash": "C86DAEDC64008760DDBE8BFD26AB4584DF1DBA3AD3D5E46B6F7BE413D70999AE"
+    "witness_hash": "20271459020E14CC966A132688A69A39161EAC1A4DEB3CAC3E8C55DCE82A31FC"
   }
 }

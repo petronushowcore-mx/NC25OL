@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import base64
 import collections.abc
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 import copy
 import hashlib
@@ -403,7 +403,7 @@ class ContractRegressions(unittest.TestCase):
             state_path=state_path,
             event_signer=event_signer,
             permit_signer=permit_signer,
-        )
+            runtime_mode="demonstration")
         if engine.status == "DRAFT":
             engine.activate(
                 fixture.fx.approval_owner,
@@ -741,7 +741,7 @@ class ContractRegressions(unittest.TestCase):
             return UniversalConnectionLedger(
                 bound_profile, bound_declaration,
                 signing_key=b"synthetic-reference-signing-key", clock=clock,
-            )
+                runtime_mode="demonstration")
 
         def activate(candidate):
             return candidate.activate(
@@ -838,7 +838,7 @@ class ContractRegressions(unittest.TestCase):
             bound_declaration,
             signing_key=b"synthetic-reference-signing-key",
             clock=fixture.clock,
-        )
+            runtime_mode="demonstration")
         for value in (None, 0, "", "1invalid", "with spaces"):
             with self.subTest(activation_actor=value):
                 snapshot = engine._snapshot_state()
@@ -2318,6 +2318,7 @@ class ContractRegressions(unittest.TestCase):
             ('UNKNOWN_EFFECT_CLASS', ((('action_alphabet', 0, 'effect_class_id'), 'set', 'MISSING_EFFECT'),)),
             ('UNKNOWN_RESOURCE_ID', ((('action_alphabet', 0, 'required_resource_ids', 0), 'set', 'MISSING_RESOURCE'),)),
             ('STRUCTURAL_COST', ((('action_alphabet', 0, 'structural_cost'), 'set', -1),)),
+            ('EFFECTFUL_ACTION_ZERO_COST', ((('action_alphabet', 0, 'structural_cost'), 'set', 0),)),
             ('ACTION_DESCRIPTION', ((('action_alphabet', 0, 'description'), 'set', ''),)),
             ('PROFILE_CONTROLS', ((('controls',), 'set', []),)),
             ('CONTROL_CLASS_OVERLAP', ((('controls', 'hard_block_flag_ids', 0), 'set', 'ACCOUNT_ACTIVE'),)),
@@ -2365,6 +2366,11 @@ class ContractRegressions(unittest.TestCase):
         )
         rows = (
             ('RESOURCE_MAX_WINDOW', ((('resource_limits', 0, 'max_committed_per_window'), 'set', -1),)),
+            ('DECLARATION_REVISION', ((('revision',), 'set', None),)),
+            ('REVISION_INDEX', ((('revision', 'revision_index'), 'set', -1),)),
+            ('REVISION_BUDGET', ((('revision', 'revision_budget'), 'set', -1),)),
+            ('REVISION_BUDGET_EXHAUSTED', ((('revision', 'revision_index'), 'set', 4),)),
+            ('REVISION_PREDECESSOR', ((('revision', 'predecessor_declaration_hash'), 'set', 'A' * 64),)),
             ('RESOURCE_WINDOW_SECONDS', ((('resource_limits', 0, 'window_seconds'), 'set', -1),)),
             ('RESOURCE_LIMIT_ORDER', ((('resource_limits', 0, 'window_seconds'), 'set', 0),)),
             ('RESOURCE_LIMIT_COVERAGE', ((('resource_limits', 1), 'delete', None),)),
@@ -2963,7 +2969,7 @@ class ContractRegressions(unittest.TestCase):
                 profile, declaration,
                 signing_key=b"synthetic-reference-signing-key",
                 clock=copy.deepcopy(base_fixture.clock),
-            )
+                runtime_mode="demonstration")
             permit_hash = None
             if level >= 1:
                 engine.activate(
@@ -3158,7 +3164,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=path,
-                    )
+                        runtime_mode="demonstration")
                     engine.activate(
                         base_fixture.fx.approval_owner,
                         "evidence://synthetic/declaration-activation",
@@ -3211,7 +3217,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=copy.deepcopy(base_fixture.clock),
                 state_path=pristine_path,
-            ).activate(
+            runtime_mode="demonstration").activate(
                 base_fixture.fx.approval_owner,
                 "evidence://synthetic/declaration-activation",
                 actor_scope=ROLE_GOVERNANCE,
@@ -3265,7 +3271,7 @@ class ContractRegressions(unittest.TestCase):
                                 signing_key=b"synthetic-reference-signing-key",
                                 clock=copy.deepcopy(base_fixture.clock),
                                 state_path=path,
-                            )
+                                runtime_mode="demonstration")
                             if surface == "ledger head":
                                 reader.ledger_head(ROLE_ARCHITECT)
                             else:
@@ -3313,7 +3319,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=path,
-                    ).ledger_head(ROLE_ARCHITECT)
+                    runtime_mode="demonstration").ledger_head(ROLE_ARCHITECT)
 
                 # Measured rather than assumed: the reader does NOT refuse such a row, and
                 # it should not - a table holding another declaration's state holds no
@@ -3385,7 +3391,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=copy.deepcopy(base_fixture.clock),
                 state_path=control_path,
-            )
+                runtime_mode="demonstration")
             self.assertIn("head_hash", control.ledger_head(ROLE_ARCHITECT))
             control.evaluate_intent(
                 copy.deepcopy(stored_intent),
@@ -3418,7 +3424,7 @@ class ContractRegressions(unittest.TestCase):
                             signing_key=b"synthetic-reference-signing-key",
                             clock=copy.deepcopy(base_fixture.clock),
                             state_path=path,
-                        ).ledger_head(ROLE_ARCHITECT)
+                        runtime_mode="demonstration").ledger_head(ROLE_ARCHITECT)
 
             # The five columns and no KEY, which the names alone do not ask for. A create
             # does nothing when a table of the name is already there and retrofits no
@@ -3441,7 +3447,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=keyless,
-                    ).ledger_head(ROLE_ARCHITECT)
+                    runtime_mode="demonstration").ledger_head(ROLE_ARCHITECT)
 
             # The table gone entirely, which is a third fact under the same code. The store
             # opens a connection per operation - `read` and `begin_immediate` both do - so a
@@ -3456,7 +3462,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=copy.deepcopy(base_fixture.clock),
                 state_path=vanishing_path,
-            )
+                runtime_mode="demonstration")
             vanishing_path.unlink()
             with self.subTest(member="state database lost its table"):
                 cases += 1
@@ -3490,7 +3496,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=widened_path,
-                    ).ledger_head(ROLE_ARCHITECT)
+                    runtime_mode="demonstration").ledger_head(ROLE_ARCHITECT)
 
             # The file itself, which is the same class one layer below the table: a stored
             # artefact that is not this store's, refused by name when the store is opened
@@ -3519,7 +3525,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=foreign_path,
-                    )
+                        runtime_mode="demonstration")
 
             corrupt_schema_path = Path(temporary) / "corrupt-schema-page.sqlite"
             with closing(sqlite3.connect(corrupt_schema_path)) as connection:
@@ -3542,7 +3548,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=corrupt_schema_path,
-                    )
+                        runtime_mode="demonstration")
 
             # The control the pair needs: an untouched path still constructs. Without it
             # the two above are satisfied by a guard that refuses every file it is given.
@@ -3554,7 +3560,7 @@ class ContractRegressions(unittest.TestCase):
                     signing_key=b"synthetic-reference-signing-key",
                     clock=copy.deepcopy(base_fixture.clock),
                     state_path=intact_path,
-                )
+                    runtime_mode="demonstration")
 
             # Past the schema, into the rows. Both statements that read a stored table's
             # SHAPE are guarded - the header read and the column read - and a file can be
@@ -3596,7 +3602,7 @@ class ContractRegressions(unittest.TestCase):
                         signing_key=b"synthetic-reference-signing-key",
                         clock=copy.deepcopy(base_fixture.clock),
                         state_path=rows_path,
-                    ).ledger_head(ROLE_ARCHITECT)
+                    runtime_mode="demonstration").ledger_head(ROLE_ARCHITECT)
 
             # The other half of the same layer: a table this store did not declare, which
             # the NAME guard admits on purpose - it compares names so the sweep above can
@@ -3965,7 +3971,7 @@ class ContractRegressions(unittest.TestCase):
                         profile, declaration,
                         signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
                         state_path=Path(temporary) / "state.sqlite",
-                    )
+                        runtime_mode="demonstration")
                 first = build()
                 first.activate(fixture.fx.approval_owner,
                     "evidence://synthetic/activation", actor_scope=ROLE_GOVERNANCE)
@@ -4026,7 +4032,7 @@ class ContractRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             paths = {}
             originals = {}
-            for name in ("ENGINE_PATH", "ADAPTER_PATH", "BRIDGE_PATH"):
+            for name in ("ENGINE_PATH", "ADAPTER_PATH", "BRIDGE_PATH", "WITNESS_PATH"):
                 source = getattr(failure_surface, name)
                 paths[name] = Path(temporary) / "sdk" / "python" / source.name
                 paths[name].parent.mkdir(parents=True, exist_ok=True)
@@ -4081,7 +4087,7 @@ class ContractRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             paths = {}
             originals = {}
-            for name in ("ENGINE_PATH", "ADAPTER_PATH", "BRIDGE_PATH"):
+            for name in ("ENGINE_PATH", "ADAPTER_PATH", "BRIDGE_PATH", "WITNESS_PATH"):
                 source = getattr(failure_surface, name)
                 paths[name] = Path(temporary) / "sdk" / "python" / source.name
                 paths[name].parent.mkdir(parents=True, exist_ok=True)
@@ -5199,7 +5205,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=fixture.clock,
                 state_path=state_path,
-            )
+                runtime_mode="demonstration")
             replay = restarted.commit_execution(
                 request,
                 actor_scope=ROLE_EXECUTOR,
@@ -5222,14 +5228,14 @@ class ContractRegressions(unittest.TestCase):
                         profile, declaration,
                         signing_key=b"synthetic-reference-signing-key",
                         clock=fixture.clock, state_path=value,
-                    )
+                        runtime_mode="demonstration")
         with self.subTest(state_path="memory-marker"):
             with self.assertRaisesRegex(ContractViolation, "^STATE_PATH_NOT_DURABLE(:|$)"):
                 UniversalConnectionLedger(
                     profile, declaration,
                     signing_key=b"synthetic-reference-signing-key",
                     clock=fixture.clock, state_path=":memory:",
-                )
+                    runtime_mode="demonstration")
         with tempfile.TemporaryDirectory() as temporary:
             for name, convert in (("path", Path), ("string", str)):
                 with self.subTest(state_path="durable-control", kind=name):
@@ -5238,7 +5244,7 @@ class ContractRegressions(unittest.TestCase):
                         profile, declaration,
                         signing_key=b"synthetic-reference-signing-key",
                         clock=fixture.clock, state_path=convert(path),
-                    )
+                        runtime_mode="demonstration")
                     self.assertTrue(path.is_file())
                     self.assertEqual(candidate.status, "DRAFT")
 
@@ -5268,7 +5274,7 @@ class ContractRegressions(unittest.TestCase):
                 clock=fixture.clock,
                 state_path=state_path,
                 event_signer=signer,
-            )
+                runtime_mode="demonstration")
             self.assertTrue(restarted.ledger.verify())
 
             with self.assertRaisesRegex(
@@ -5280,7 +5286,7 @@ class ContractRegressions(unittest.TestCase):
                     signing_key=b"synthetic-reference-signing-key",
                     clock=fixture.clock,
                     state_path=state_path,
-                )
+                    runtime_mode="demonstration")
                 missing_signer.observer_projection(actor_scope=ROLE_ARCHITECT)
 
             wrong_signer = Ed25519DetachedSigner.from_private_bytes(
@@ -5300,7 +5306,7 @@ class ContractRegressions(unittest.TestCase):
                     clock=fixture.clock,
                     state_path=state_path,
                     event_signer=wrong_signer,
-                )
+                    runtime_mode="demonstration")
                 incompatible.observer_projection(actor_scope=ROLE_ARCHITECT)
 
     def test_sqlite_concurrent_consumers_commit_and_debit_once(self) -> None:
@@ -5326,7 +5332,7 @@ class ContractRegressions(unittest.TestCase):
                     signing_key=b"synthetic-reference-signing-key",
                     clock=fixture.clock,
                     state_path=state_path,
-                )
+                    runtime_mode="demonstration")
                 for _ in range(worker_count)
             ]
             barrier = threading.Barrier(worker_count)
@@ -5371,7 +5377,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=fixture.clock,
                 state_path=state_path,
-            )
+                runtime_mode="demonstration")
             self.assertEqual(
                 restarted.ledger.head()["event_count"],
                 event_count_before + 1,
@@ -5427,7 +5433,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=fixture.clock,
                 state_path=state_path,
-            )
+                runtime_mode="demonstration")
             self.assertEqual(restarted.ledger.head()["event_count"], event_count_before)
             self.assertFalse(restarted.permits[result["permit_hash"]].consumed)
             receipt = restarted.commit_execution(
@@ -5994,7 +6000,7 @@ class ContractRegressions(unittest.TestCase):
                         connection.close()
                     caught = None
                     try:
-                        UniversalConnectionLedger(profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, state_path=engine._state_store.path)
+                        UniversalConnectionLedger(profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, state_path=engine._state_store.path, runtime_mode="demonstration")
                     except Exception as exc:
                         caught = exc
                     self.assertIsInstance(caught, IntegrityViolation, repr(caught))
@@ -6007,7 +6013,7 @@ class ContractRegressions(unittest.TestCase):
                         connection.commit()
                     finally:
                         connection.close()
-                    reopened = UniversalConnectionLedger(profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, state_path=engine._state_store.path)
+                    reopened = UniversalConnectionLedger(profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, state_path=engine._state_store.path, runtime_mode="demonstration")
                     self.assertEqual(reopened.ledger_head(ROLE_ARCHITECT), expected_head)
 
     def test_sqlite_public_reads_reload_latest_snapshot(self) -> None:
@@ -6024,7 +6030,7 @@ class ContractRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=fixture.clock,
                 state_path=state_path,
-            )
+                runtime_mode="demonstration")
             result = writer.evaluate_intent(
                 intent,
                 fixture.evidence,
@@ -6126,7 +6132,7 @@ class ContractRegressions(unittest.TestCase):
                 ("reopen", lambda: UniversalConnectionLedger(
                     profile, declaration, signing_key=b"synthetic-reference-signing-key",
                     clock=fixture.clock, state_path=state_path,
-                )),
+                runtime_mode="demonstration")),
             )
 
             def install(payload):
@@ -6207,7 +6213,7 @@ class ContractRegressions(unittest.TestCase):
                 return UniversalConnectionLedger(
                     profile, declaration, signing_key=key, clock=fixture.clock,
                     state_path=state_path,
-                )
+                    runtime_mode="demonstration")
 
             allowed = self.allow_permit(fixture, writer, intent)
             writer.commit_execution(
@@ -8007,7 +8013,7 @@ class ContractRegressions(unittest.TestCase):
                     bound_declaration,
                     signing_key=b"synthetic-reference-signing-key",
                     clock=fixture.clock,
-                )
+                    runtime_mode="demonstration")
                 self.assertEqual(engine.status, "DRAFT")
 
         # The standalone declaration validator also rejects a damaged
@@ -8182,7 +8188,7 @@ class ContractRegressions(unittest.TestCase):
                 UniversalConnectionLedger(
                     profile, declaration, signing_key=b"", clock=fixture.clock,
                     permit_signer=private, event_signer=private,
-                )
+                    runtime_mode="demonstration")
 
         for name, code in (("event_signer", "EVENT_SIGNER_INVALID"),
                            ("permit_signer", "PERMIT_SIGNER_INVALID")):
@@ -9933,7 +9939,7 @@ class ContractRegressions(unittest.TestCase):
                 profile, declaration, grant, _ = bind_fixture(
                     fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
                 engine = UniversalConnectionLedger(profile, declaration,
-                    b"synthetic-reference-signing-key", clock=fixture.clock)
+                    b"synthetic-reference-signing-key", clock=fixture.clock, runtime_mode="demonstration")
                 before = engine.ledger.head()["event_count"]
                 if surface == "activation":
                     with self.assertRaisesRegex(ContractViolation, "^ACTIVATION_ACTOR(:|$)"):
@@ -10022,7 +10028,7 @@ class ContractRegressions(unittest.TestCase):
             self.assertIn(json.dumps(new), joined)
         profile, declaration, grant, intent, evidence = documents
         witness = profile["mapping_witness"]
-        witness["witness_hash"] = sha256_hex({key: value for key, value in witness.items() if key != "witness_hash"})
+        witness["witness_hash"] = ledger.mapping_witness_hash(profile)
         declaration["mapping_witness_binding"]["witness_hash"] = witness["witness_hash"]
         baseline_engine, baseline_intent, _ = fixture.engine()
         baseline = baseline_engine.evaluate_intent(baseline_intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
@@ -10269,6 +10275,98 @@ class ContractRegressions(unittest.TestCase):
         self.assertEqual(environment.get("NC25_SOURCES_ROOT"), "sources", "a legitimate setting was stripped")
         self.assertEqual(environment.get("PYTHONDONTWRITEBYTECODE"), "1")
 
+    def test_script_entrypoint_receives_its_own_argv(self) -> None:
+        import failure_surface
+        from types import SimpleNamespace
+        original = ['inventory.py', '--write-baseline']
+        called = []
+
+        def script():
+            called.append(list(sys.argv))
+            return 7
+
+        module = SimpleNamespace(__file__='subject-script.py', main=script)
+        with patch.object(sys, 'argv', original):
+            self.assertEqual(failure_surface._run_script_main(module), 7)
+            self.assertEqual(called, [['subject-script.py']], 'SCRIPT_CLI_ARGUMENTS')
+            self.assertIs(sys.argv, original, 'SCRIPT_CLI_RESTORE')
+
+            def interrupted():
+                raise RuntimeError('synthetic interruption')
+
+            module.main = interrupted
+            with self.assertRaisesRegex(RuntimeError, 'synthetic interruption'):
+                failure_surface._run_script_main(module)
+            self.assertIs(sys.argv, original, 'SCRIPT_CLI_RESTORE_AFTER_FAILURE')
+
+    def test_acceptance_journal_keeps_completed_failed_and_unstarted_steps(self) -> None:
+        # This fixture tests orchestration, not the semantic content of the suites.
+        import run_acceptance
+        from subprocess import CompletedProcess, TimeoutExpired
+        outcomes = ('PASS', 'FAIL', 'TIMEOUT', 'INTERRUPTED', 'ERROR')
+        for outcome in outcomes:
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'acceptance.json'
+                calls = []
+
+                def child(command, **options):
+                    relative = command[4]
+                    runtime_path = Path(command[6])
+                    progress = json.loads(output.read_text(encoding='utf-8'))
+                    index = len(calls)
+                    self.assertEqual(progress['status'], 'RUNNING')
+                    self.assertEqual(progress['steps'][index]['status'], 'RUNNING')
+                    self.assertTrue(all(row['status'] == 'NOT_RUN' for row in progress['steps'][index+1:]))
+                    calls.append(relative)
+                    if index == 1 and outcome == 'TIMEOUT':
+                        raise TimeoutExpired(command, 0.1)
+                    if index == 1 and outcome == 'INTERRUPTED':
+                        raise KeyboardInterrupt
+                    if index == 1 and outcome == 'ERROR':
+                        raise OSError('synthetic process startup failure')
+                    row = run_acceptance.STEPS[index]
+                    step_id = row[0]
+                    text = 'Ran 1 tests\nOK\n'
+                    prefixes = {'safety_mutations': 'SAFETY_MUTATIONS', 'contract_conformance': 'CONTRACT_CONFORMANCE',
+                                'state_witness_mutations': 'STATE_WITNESS_MUTATIONS',
+                                'failure_surface_ratchet': 'FAILURE_SURFACE_RATCHET', 'package_verifier': 'PACKAGE_CHECKS'}
+                    if step_id in prefixes:
+                        text = prefixes[step_id] + '=1/1 PASS\n'
+                    if step_id == 'package_verifier':
+                        text += 'SOURCE_MODE=strict\nEXTERNAL_SOURCE_CHECKS=PASS\n'
+                    options['stdout'].write(text.encode('utf-8'))
+                    options['stderr'].write(b'synthetic stderr retained\n')
+                    runtime_path.write_text(json.dumps({'target': str((run_acceptance.ROOT / relative).resolve()),
+                        'optimize': sys.flags.optimize, 'dont_write_bytecode': True}), encoding='utf-8', newline='\n')
+                    return CompletedProcess(command, 7 if index == 1 and outcome == 'FAIL' else 0)
+
+                with patch.object(sys, 'argv', ['run_acceptance.py', '--json-output', str(output)]), \
+                        patch.object(run_acceptance.subprocess, 'run', side_effect=child), \
+                        patch.object(run_acceptance, 'declared_test_count', return_value=1), redirect_stdout(io.StringIO()):
+                    if outcome == 'PASS':
+                        run_acceptance.main()
+                    else:
+                        expected_exception = {'FAIL': SystemExit, 'TIMEOUT': TimeoutExpired,
+                                              'INTERRUPTED': KeyboardInterrupt, 'ERROR': OSError}[outcome]
+                        with self.assertRaises(expected_exception):
+                            run_acceptance.main()
+                result = json.loads(output.read_text(encoding='utf-8'))
+                self.assertEqual(result['status'], outcome, 'ACCEPTANCE_JOURNAL_OUTCOME')
+                self.assertEqual(result['steps'][0]['status'], 'PASS')
+                self.assertEqual(result['steps'][0]['exit'], 0)
+                self.assertEqual(Path(result['steps'][0]['stderr']).read_text(encoding='utf-8'), 'synthetic stderr retained\n')
+                self.assertEqual(result, json.loads(Path(result['journal']).read_text(encoding='utf-8')))
+                if outcome == 'PASS':
+                    self.assertEqual([row['status'] for row in result['steps']], ['PASS'] * len(run_acceptance.STEPS))
+                    self.assertEqual(result['acceptance_steps']['passed'], len(run_acceptance.STEPS))
+                    self.assertIn('bound_manifest_digest', result)
+                else:
+                    self.assertEqual(result['steps'][1]['status'], outcome)
+                    self.assertTrue(all(row['status'] == 'NOT_RUN' for row in result['steps'][2:]))
+                    self.assertEqual(result['acceptance_steps']['passed'], 1)
+                    self.assertNotIn('bound_manifest_digest', result)
+
+
     def test_bytecode_guard_check_reads_the_parsed_runner(self) -> None:
         # The check searched the runner's text, so a commented-out guard, or an
         # environment never handed to the step, still passed.
@@ -10276,7 +10374,7 @@ class ContractRegressions(unittest.TestCase):
         source = (ROOT / "tests" / "run_acceptance.py").read_text(encoding="utf-8")
         self.assertTrue(verify_package.acceptance_runner_bytecode_guarded(source))
         line = '    environment["PYTHONDONTWRITEBYTECODE"] = "1"\n'
-        handed = "            env=environment,\n"
+        handed = "                    env=environment,\n"
         self.assertEqual((source.count(line), source.count(handed)), (1, 1))
         for label, variant in (
             ("commented out", source.replace(line, '    # environment["PYTHONDONTWRITEBYTECODE"] = "1"\n')),

@@ -271,7 +271,7 @@ def main():
     profile, declaration, _, _ = bind_fixture(
         *(fixture[k] for k in ("profile", "declaration", "grant", "intent")))
     engine = UniversalConnectionLedger(profile, declaration, secrets.token_bytes(32),
-        clock=FixedClock(datetime(2026, 8, 1, 10, tzinfo=timezone.utc)))
+        clock=FixedClock(datetime(2026, 8, 1, 10, tzinfo=timezone.utc)), runtime_mode="demonstration")
     session = ObservationSession(engine, declaration["connector"]["connector_id"],
                                  args.spectrum_root, args.spectrum_revision)
     raw = session.collect()

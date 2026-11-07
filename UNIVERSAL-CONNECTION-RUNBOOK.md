@@ -100,11 +100,31 @@ The reference engine and its registry schema expose only `DRAFT` and
 Suspension, connector-wide revocation, and expiry transitions require an
 external governance adapter and are not states of this registry interface.
 
-Activating a new declaration version starts a new accounting instance: the
-structural budget begins at the declared capacity, and no burden is carried
-over. The declaration does not encode predecessor lineage. A deployment
-that claims continuation across versions must keep the genealogy and
-account outside this package and argue them separately.
+Every declaration carries its place in the connector's revision lineage:
+`revision.revision_index` (0 for the genesis), `revision.predecessor_declaration_hash`
+(null for the genesis) and `revision.revision_budget` (the number of revisions
+the lineage may ever have, fixed by the genesis). Working mode stores every declaration and the lineage in the same protected
+bundle and requires the independent state witness. Provision it as described in
+[STATE-WITNESS.md](STATE-WITNESS.md); all engines of the connector use that identity
+and store. The separate `DeclarationLineage` argument is for demonstration mode. To revise:
+
+1. on the current engine, call `close_for_revision(successor_declaration_hash)`
+   with the hash of the approved successor declaration; it records
+   `DECLARATION_SUPERSEDED` and the structural capacity carried, and the
+   current declaration then admits no new grant or evaluation (permits already
+   issued may still commit);
+2. activate the successor (next `revision_index`, the closed head as
+   predecessor, the same budget); its structural capacity is the lesser of its
+   declared capacity and the carried capacity.
+
+A second genesis for the connector, a successor that skips an index, names
+another predecessor, changes the budget or exceeds it, and a successor whose
+predecessor was not closed for it are refused by name. Working mode refuses a missing or stale registry against the pinned independent
+witness, including on cold restart. In explicit demonstration mode, the standalone
+registry remains optional: a new genesis or fresh registry can restore full
+capacity. It is unsuitable for deployments requiring protection from rollback.
+The witness must be outside the ledger's rollback rights; an administrator able
+to reset both stores remains outside this guarantee.
 
 ## 5. Issue a workload authority grant
 
@@ -129,8 +149,17 @@ The operator submits an intent containing:
 - action and target, constrained by the declaration's explicit action-target binding;
 - scoped dimension values;
 - non-negative resource claims;
-- payload, history, and current-state hashes;
+- payload, history, and current-state hashes; the current-state hash must be a
+  value that never recurs, such as the head of a hash chain, because the engine
+  only compares it with the sealed anchor and never retires an anchor after a
+  commit, and the engine checks the payload and history hashes for form only;
 - prerequisite, block, review, and ambiguity flags.
+
+The `intent_id` is not required to be unique: the idempotency key identifies
+the request, and the evidence bundle binds to its intent only by the
+identifier. The observer export publishes every `intent_id` as its
+`subject_ref`, so an `intent_id` must not carry personal data or any
+identifier the deployment would not publish.
 
 The evidence bundle is a separate object bound to the intent identifier and
 contains typed references plus content hashes. It must carry no reusable
@@ -250,7 +279,10 @@ documented `PERMIT_ALREADY_CONSUMED` and `PERMIT_EXPIRED` lifecycle errors
 remain distinct; signature, chain and key-availability integrity faults remain
 transport-level halts. The disposition itself remains an unavoidable one-bit decision channel. A production
 adapter MUST rate-limit distinct probes per connector and alert on systematic
-boundary-seeking sequences.
+boundary-seeking sequences. Across time it reveals more: the structural budget
+is never restored within a declaration while resource windows age out, so one
+resubmission after `window_seconds` tells the two refusals apart. Count
+resubmissions as probes and treat window parameters as known to the connector.
 
 The disposition alphabet is exactly these three values, and every one is
 producible by the reference engine. Integrity failures and availability faults
@@ -268,7 +300,13 @@ authority-grant expiry, and the declaration expiry, and the sealed
 below one), so `issued_at + ttl_seconds` equals `expires_at` to the second. The
 executor may consume the permit
 once and must present the same connector, declaration, profile, and state
-anchor.
+anchor. The engine has no view of the downstream state: it compares the anchor
+the executor presents with the sealed one, so the downstream compare-and-swap
+on that anchor is the check that the state did not change. The submitted
+`committed_at` is checked but not stored; keep the external receipt as the
+record of when the effect happened. Commit refusals such as
+`RESOURCE_WINDOW_LIMIT` and `STATE_ANCHOR_CHANGED` name a gate: an integration
+that is both operator and executor must not pass them back to the connector.
 
 Each resource in the profile declares `reservation_required`. When it is true,
 an outstanding permit holds that resource's claimed amount against the window
@@ -327,7 +365,8 @@ forbidden key is refused the same way.
 
 It must not contain raw intent, raw evidence, personal data, reusable
 credentials, gate geometry, sub-verdicts, reason vectors, or control-plane
-configuration.
+configuration. The same rule applies to the observer export, which publishes
+each `intent_id` (READING.md).
 
 Registry lookup is selector-bound. Pass the exact path `connector_id` to
 `registry_record`. A different or unknown selector fails with
@@ -389,8 +428,10 @@ Operational sequence:
    no OTCS call.
 4. For `ALLOW`, persist the exact permit-bound request.
 5. Before the first downstream call, verify that the outbox row still belongs
-   to the current profile and declaration and that the permit is live. A dead
-   permit in `PREPARED` becomes `NOT_EXECUTED`, with no OTCS call.
+   to the current profile and declaration and that the permit is live. A consumed
+   permit in `PREPARED` gives `RECONCILIATION_REQUIRED` because an earlier OTCS
+   call may already have taken effect. Any other dead permit in `PREPARED` gives
+   `NOT_EXECUTED`. Both outcomes stop the bridge before a new OTCS call.
 6. Call the OTCS append port. The production client verifies the receipt
    signature and inclusion proof before returning it; the bridge then validates
    the closed receipt shape and commits the local execution receipt.
@@ -400,8 +441,17 @@ Operational sequence:
    `RECONCILIATION_REQUIRED` without another OTCS call: neither state proves
    transmission, so a retry could create a first effect after authorization
    expired or was revoked. A changed submission conflicts.
-8. Treat a stale expected head as failed execution with no resource debit.
-   Obtain a fresh head and submit a new intent if another attempt is required.
+8. Treat a stale expected head on the row's first call as failed execution
+   with no resource debit. Obtain a fresh head and submit a new intent if
+   another attempt is required. A definitive rejection of a retry from
+   `CALLING` or `AMBIGUOUS` is not a failed execution: the earlier call may
+   have committed, so the bridge stops in `RECONCILIATION_REQUIRED` with
+   `OTCS_REJECTED_AFTER_PRIOR_CALL`. A call in flight holds its row under a
+   lease: set `call_lease_seconds` above the port's call timeout. A `recover`
+   that meets a live lease is refused with `OTCS_CALL_IN_FLIGHT` and changes
+   nothing; retry it after the lease expires. A worker whose lease was taken
+   over gets `OTCS_LEASE_LOST` and must not act on its own call's outcome.
+   Drain workers of an earlier version before new ones run recovery.
 9. If OTCS committed but the local permit expired before finalization, stop in
    `RECONCILIATION_REQUIRED`. Do not reclassify the old effect as authorized.
 
@@ -414,12 +464,12 @@ Operational sequence:
 | Versioned permit signature envelope (shipped and tested; key_id-routed verification, rotation, revocation) | Managed key custody source behind the same envelope; key ceremonies and revocation evidence |
 | Connector-supplied evidence status | Inject an authoritative evidence resolver; exceptions, malformed output, and intent mismatch fail closed |
 | Connector-supplied control and ambiguity flags | Inject an authoritative control resolver (shipped injection point): derived prerequisite, hard-block, manual-review, and ambiguity results replace the intent flags and bind into the permit's own request hash; exceptions and malformed output fail closed |
-| In-memory ledger | Transactional append-only or WORM evidence store |
-| In-memory idempotency | Durable unique constraint and replay-safe result store |
-| Optional SQLite execution receipt replay | Externally managed or replicated result store when multi-node availability is required |
+| In-memory ledger in demonstration mode | Transactional append-only or WORM evidence store |
+| Working-mode witnessed state | Independent witness custody, retained matching full state, and tested recovery |
+| Persisted execution receipt replay (optional in demonstration mode) | Externally managed or replicated result store when multi-node availability is required |
 | Required local OTCS SQLite outbox | Transactional, replicated outbox or workflow store preserving exact requests, receipts, and reconciliation state |
 | Project-idempotent OTCS append port | Authenticated OTCS client that enforces expected-head compare-and-swap, verifies the receipt signature and inclusion proof, and replays receipts by project plus idempotency key |
-| Optional SQLite `committed_resources` history | Managed windowed aggregate with pruning or compaction, replication where required, and trusted time |
+| Persisted `committed_resources` history (optional in demonstration mode) | Managed windowed aggregate with pruning or compaction, replication where required, and trusted time |
 | In-process `RLock` | Database or distributed serialization covering reservation, debit, and receipt creation |
 | Full-chain verification on every operation | Indexed or checkpointed integrity verification with bounded hot-path cost and independent full audits |
 | Process clock | Trusted UTC source with drift monitoring |
@@ -510,10 +560,12 @@ rotated back in, and state restore refuses an engine whose active signer is a
 revoked key (`STATE_REVOKED_ACTIVE_KEY`). A running instance also refuses
 loss of a signing-key revocation or terminal permit invalidation it has seen,
 even when the event chain has not changed; another instance may add such facts.
-Normal restart restores the current snapshot. Replacing it with a genuine
-older snapshot before a cold start is not detected by the reference SQLite
-store: protection across restarts requires an independent monotonic anchor
-and restore verification, supplied by production storage.
+Normal restart restores the current snapshot. The older demonstration SQLite
+store cannot detect a genuine old snapshot supplied before cold start. Working
+mode instead checks the full state and lineage against a fresh signed independent
+witness head and refuses such rollback. This requires witness storage outside
+local rollback rights; resetting both stores is outside the guarantee. See
+STATE-WITNESS.md for provisioning and recovery.
 
 ## Source-root resolution
 
@@ -529,4 +581,4 @@ Committed usage is the sum of every committed debit timestamped at or after `now
 
 ## Registry revocation semantics
 
-Registry `status` is the declaration lifecycle state. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.
+Registry `status` is the declaration lifecycle state: `DRAFT`, `ACTIVE` or `SUPERSEDED`. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from contextlib import closing
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from nc25_universal_ledger import (  # noqa: E402
     FixedClock,
     HmacDetachedSigner,
     IntegrityViolation,
+    ROLE_ARCHITECT,
     ROLE_GOVERNANCE,
     ROLE_OPERATOR,
     UniversalConnectionLedger,
@@ -156,6 +158,39 @@ class _ClaimsToBeAList:
         return list
 
 
+class _SimulatedCrash(BaseException):
+    """A process dying mid-call, as far as the bridge can tell.
+
+    Not an Exception, so neither receipt clause of `_advance` catches it, and the row is
+    left where a crash leaves it: CALLING, under the call's lease.
+    """
+
+
+class _CrashesWhenRead(Mapping):
+    """A port answer whose reading crashes: the bridge copies a mapping by its methods."""
+
+    def __getitem__(self, key):
+        raise _SimulatedCrash("SYNTHETIC_CRASH_MID_CALL")
+
+    def __iter__(self):
+        raise _SimulatedCrash("SYNTHETIC_CRASH_MID_CALL")
+
+    def __len__(self):
+        raise _SimulatedCrash("SYNTHETIC_CRASH_MID_CALL")
+
+
+class _CrashesReadingItsFirstAnswer(FakeOTCSClient):
+    """Makes the first append, then answers it with a receipt whose reading crashes.
+
+    The row is left CALLING after the effect, under the call's lease. Every later call is
+    the suite's idempotent port, which replays the original receipt.
+    """
+
+    def append_event(self, request):
+        receipt = super().append_event(request)
+        return _CrashesWhenRead() if self.calls == 1 else receipt
+
+
 class OTCSBridgeRegressions(unittest.TestCase):
     def setUp(self) -> None:
         self.bundle = json.loads(
@@ -175,7 +210,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             signing_key=b"synthetic-reference-signing-key",
             clock=self.clock,
             state_path=self.temporary_root / "ledger.sqlite",
-        )
+            runtime_mode="demonstration")
         self.engine.activate(
             self.bundle["declaration"]["governance"]["approval_owner_id"],
             "evidence://synthetic/otcs/declaration-activation",
@@ -194,6 +229,39 @@ class OTCSBridgeRegressions(unittest.TestCase):
             self.outbox_path,
             _fault_hook=fault_hook,
         )
+
+    def test_consumed_permit_after_prepared_outbox_restore_requires_reconciliation(self) -> None:
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        backup = self.temporary_root / "prepared-outbox.sqlite"
+
+        def copy_database(source, target):
+            with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+
+        def save_prepared_row(point):
+            if point == "after_prepare":
+                copy_database(self.outbox_path, backup)
+
+        result = self.bridge(client, fault_hook=save_prepared_row).execute(
+            operation, self.bundle["intent"], self.bundle["evidence"]
+        )
+        self.assertEqual(result["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (1, 1))
+        self.assertTrue(backup.is_file())
+
+        # Restore only the outbox. The engine still records the consumed permit.
+        copy_database(backup, self.outbox_path)
+        restored = self.bridge(client)
+        self.assertEqual(restored.outbox_record(*key)["state"], "PREPARED")
+        with self.assertRaises(OTCSReconciliationRequired) as caught:
+            restored.recover(*key)
+        self.assertEqual(caught.exception.code, "OTCS_PERMIT_NOT_LIVE_ON_RECOVERY")
+        row = restored.outbox_record(*key)
+        self.assertEqual((row["state"], row["rejection_code"]),
+                         ("RECONCILIATION_REQUIRED", "PERMIT_ALREADY_CONSUMED"))
+        self.assertEqual((client.calls, client.effects), (1, 1))
 
     def test_nc25_refusal_prevents_any_otcs_call(self) -> None:
         client = FakeOTCSClient(self.bundle["downstream_receipt"])
@@ -291,6 +359,127 @@ class OTCSBridgeRegressions(unittest.TestCase):
             event["event_hash"],
         )
 
+    def _bundle_in_digest_case(self, case) -> dict:
+        """The reference bundle with every OTCS digest written in one case.
+
+        The fixture's digests are runs of one character, and a run of digits has no case,
+        so each digit run becomes a distinct digest that carries letters - the same value
+        everywhere the fixture repeats it, so every binding between the parts still holds.
+        Only digest fields are touched; the engine binding hashes are left as they are.
+        """
+        import re
+
+        digest_fields = {
+            "digest", "sha256", "payload_hash", "history_summary_hash", "state_anchor_hash",
+        }
+
+        def recase(value, field=None):
+            if isinstance(value, dict):
+                return {key: recase(item, key) for key, item in value.items()}
+            if isinstance(value, list):
+                return [recase(item, field) for item in value]
+            if (
+                field in digest_fields
+                and isinstance(value, str)
+                and re.fullmatch(r"[0-9A-Fa-f]{64}", value)
+            ):
+                if value[0].isdigit() and value == value[0] * 64:
+                    value = (value[0] + "e") * 32
+                return case(value)
+            return value
+
+        bundle = copy.deepcopy(self.bundle)
+        for part in ("bridge_operation", "intent", "evidence", "downstream_receipt"):
+            bundle[part] = recase(bundle[part])
+        return bundle
+
+    def test_otcs_digests_keep_their_case_and_compare_without_it(self) -> None:
+        """An OTCS digest leaves the bridge in the case it arrived in; comparisons ignore case.
+
+        OTCS writes lower-case hex, and its schemas allow nothing else. The bridge
+        upper-cased every digest it admitted and kept the upper-cased value, so an
+        operation submitted as OTCS writes it went to OTCS in another case than the one
+        submitted, and the stored receipt no longer carried the digest OTCS returned.
+
+        Three things are pinned. What leaves and what is stored is what arrived: the wire
+        operation is the submitted operation, character for character, and the stored and
+        returned OTCS receipt is the receipt the port returned. Every comparison is made
+        without case: a submission that names one digest in two cases is admitted, and so
+        is a receipt whose previous head is in another case than the expected head. And
+        the bridge's own identity is taken without case: the same submission with its
+        digests in upper case replays the stored answer, with no conflict and no second
+        call. The engine's sealed value is its own canonical upper case.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        lower = self._bundle_in_digest_case(str.lower)
+        upper = self._bundle_in_digest_case(str.upper)
+        # The case is really different, so equality below is about the characters.
+        self.assertNotEqual(lower["bridge_operation"], upper["bridge_operation"])
+        self.assertNotEqual(lower["downstream_receipt"], upper["downstream_receipt"])
+
+        with self.subTest(submitted="in lower case, then again in upper case"):
+            client = FakeOTCSClient(lower["downstream_receipt"])
+            bridge = self.bridge(client)
+            result = bridge.execute(
+                lower["bridge_operation"], lower["intent"], lower["evidence"])
+            self.assertEqual(result["status"], "COMMITTED")
+            wire = client.requests[0]["operation"]
+            self.assertEqual(
+                _canonical_text(wire), _canonical_text(lower["bridge_operation"]))
+            returned = lower["downstream_receipt"]
+            self.assertEqual(result["otcs_receipt"], returned)
+            stored = bridge.outbox_record(*key)
+            self.assertEqual(stored["receipt"], returned)
+            self.assertEqual(
+                stored["receipt"]["receipt_digest"]["digest"],
+                returned["receipt_digest"]["digest"],
+            )
+            self.assertEqual(stored["request"]["operation"], lower["bridge_operation"])
+            sealed = [
+                event["payload"]["receipt_seed"]["downstream_receipt_hash"]
+                for event in self.engine.ledger.events_copy()
+                if event["event_type"] == "EXECUTION_RECORDED"
+            ]
+            self.assertEqual(sealed, [returned["receipt_digest"]["digest"].upper()])
+            # The engine admitted the operation under its upper-case identity - the one a
+            # submission in either case produces, and the one a row stored before the
+            # received case was kept already carries.
+            evidence = copy.deepcopy(lower["evidence"])
+            evidence["items"].append({
+                "evidence_type": "NC25_OTCS_BRIDGE_OPERATION",
+                "ref": "urn:nc25:otcs:submitted-operation:v1",
+                "sha256": sha256_hex(upper["bridge_operation"]), "status": "VALID",
+            })
+            decision = self.engine.architect_decision(
+                sha256_hex(_normalize_declared_hash_case(
+                    {"intent": lower["intent"], "evidence_bundle": evidence})),
+                actor_scope=ROLE_ARCHITECT,
+            )
+            self.assertEqual(decision["permit_hash"], result["permit_hash"])
+
+            again = bridge.execute(
+                upper["bridge_operation"], upper["intent"], upper["evidence"])
+            self.assertEqual(again["status"], "COMMITTED")
+            self.assertEqual(again["otcs_receipt"], returned)
+            self.assertEqual(again["ledger_receipt"], result["ledger_receipt"])
+            self.assertEqual((client.calls, client.effects), (1, 1))
+
+        with self.subTest(submitted="one digest in two cases, receipt in the other case"):
+            self.setUp()
+            mixed = copy.deepcopy(upper["bridge_operation"])
+            governing = mixed["governing_object"]
+            governing["digest"] = governing["digest"].lower()
+            self.assertNotEqual(
+                governing["digest"], mixed["expected_head"]["governing_digest"]["digest"])
+            client = FakeOTCSClient(lower["downstream_receipt"])
+            result = self.bridge(client).execute(mixed, lower["intent"], upper["evidence"])
+            self.assertEqual(result["status"], "COMMITTED")
+            self.assertEqual(
+                _canonical_text(client.requests[0]["operation"]), _canonical_text(mixed))
+            self.assertEqual(result["otcs_receipt"], lower["downstream_receipt"])
+            self.assertEqual((client.calls, client.effects), (1, 1))
+
     def test_a_receipt_time_off_the_ledger_clock_still_commits(self) -> None:
         # The local execution is committed at the ledger's own time; the
         # receipt's effective_at is the counterparty's and is kept in the stored
@@ -310,7 +499,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     signing_key=b"synthetic-reference-signing-key",
                     clock=FixedClock(datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)),
                     state_path=self.temporary_root / f"receipt-time-{label}-ledger.sqlite",
-                )
+                    runtime_mode="demonstration")
                 engine.activate(
                     self.bundle["declaration"]["governance"]["approval_owner_id"],
                     "evidence://synthetic/otcs/declaration-activation",
@@ -446,7 +635,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
 
         # There is no fault point between the CALLING transition and the
         # downstream call, so the state a crash would leave is constructed
-        # through the same outbox API the bridge itself uses.
+        # through the same outbox API the bridge itself uses - without the
+        # bridge's call lease, so the row counts as one whose lease has expired.
         bridge = self.bridge(client)
         project_id = self.bundle["bridge_operation"]["project_id"]
         idempotency_key = self.bundle["bridge_operation"]["idempotency_key"]
@@ -607,7 +797,9 @@ class OTCSBridgeRegressions(unittest.TestCase):
         after an ambiguous or committed answer already ends in RECONCILIATION_REQUIRED.
 
         NOT_EXECUTED is the honest end here, unlike for CALLING and AMBIGUOUS, because a
-        definitive refusal is by the client contract known to have produced no effect.
+        definitive refusal of the row's first call is by the client contract known to
+        have produced no effect. (A refusal of a retry is not: it ends
+        RECONCILIATION_REQUIRED, see test_a_refused_retry_after_a_lost_response_requires_reconciliation.)
         The downstream's own code stays the rejection code; the reason local finalisation
         was refused is kept in last_error.
 
@@ -760,7 +952,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 clock=self.clock,
                 state_path=state_path,
                 permit_signer=signer,
-            )
+                runtime_mode="demonstration")
             if engine.status == "DRAFT":
                 engine.activate(
                     self.bundle["declaration"]["governance"]["approval_owner_id"],
@@ -1942,7 +2134,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=FixedClock(datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)),
                 state_path=self.temporary_root / f"liar-{index}-ledger.sqlite",
-            )
+                runtime_mode="demonstration")
             engine.activate(
                 self.bundle["declaration"]["governance"]["approval_owner_id"],
                 "evidence://synthetic/otcs/declaration-activation",
@@ -2369,12 +2561,14 @@ class OTCSBridgeRegressions(unittest.TestCase):
     @staticmethod
     def _write_outbox_schema(path, column_collations=("BINARY", "BINARY"),
                              key_collations=("BINARY", "BINARY"), *,
-                             reverse_key=False, without_rowid=False, extra_index=False):
+                             reverse_key=False, without_rowid=False, extra_index=False,
+                             primary_key=("project_id", "idempotency_key")):
         """An independent declared-column fixture with configurable key semantics."""
         import sqlite3
 
-        keys = [f"project_id COLLATE {key_collations[0]}",
-                f"idempotency_key COLLATE {key_collations[1]}"]
+        key_parts = {"project_id": f"project_id COLLATE {key_collations[0]}",
+                     "idempotency_key": f"idempotency_key COLLATE {key_collations[1]}"}
+        keys = [key_parts[name] for name in primary_key]
         if reverse_key:
             keys.reverse()
         with closing(sqlite3.connect(path)) as connection:
@@ -2385,11 +2579,41 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 "operation_hash TEXT NOT NULL, permit_hash TEXT NOT NULL, "
                 "request_json TEXT NOT NULL, state TEXT NOT NULL, receipt_json TEXT, "
                 "execution_request_json TEXT, local_receipt_json TEXT, rejection_code TEXT, "
-                "last_error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY ("
-                + ", ".join(keys) + "))" + (" WITHOUT ROWID" if without_rowid else ""))
+                "last_error TEXT, updated_at TEXT NOT NULL"
+                + (", PRIMARY KEY (" + ", ".join(keys) + ")" if keys else "")
+                + ")" + (" WITHOUT ROWID" if without_rowid else ""))
             if extra_index:
                 connection.execute("CREATE INDEX state_lookup ON otcs_bridge_outbox(state)")
             connection.commit()
+
+    def test_outbox_refusal_preserves_an_invalid_legacy_key(self) -> None:
+        """An invalid legacy key is rejected before lease columns change the database."""
+        pair = ("project_id", "idempotency_key")
+        cases = [
+            ("incomplete", ("project_id",), ("BINARY", "BINARY"), "primary key project_id"),
+            ("absent", (), ("BINARY", "BINARY"), "primary key absent"),
+            ("project-nocase", pair, ("NOCASE", "BINARY"), "primary key collation is not BINARY"),
+            ("idempotency-nocase", pair, ("BINARY", "NOCASE"), "primary key collation is not BINARY"),
+        ]
+        for name, primary_key, collations, detail in cases:
+            with self.subTest(legacy_key=name):
+                path = self.temporary_root / f"unchanged-legacy-key-{name}.sqlite"
+                self._write_outbox_schema(path, key_collations=collations, primary_key=primary_key)
+                with closing(sqlite3.connect(path)) as connection:
+                    schema = list(connection.execute("PRAGMA table_xinfo(otcs_bridge_outbox)"))
+                self.assertEqual({row[1] for row in schema}, {
+                    "project_id", "idempotency_key", "operation_hash", "permit_hash",
+                    "request_json", "state", "receipt_json", "execution_request_json",
+                    "local_receipt_json", "rejection_code", "last_error", "updated_at",
+                }, "the negative fixture must be a twelve-column legacy table")
+                self.assertEqual({row[1] for row in schema if row[5]}, set(primary_key))
+                before = path.read_bytes()
+                with self.assertRaises(OTCSBridgeError) as refusal:
+                    SQLiteOTCSOutbox(path)
+                self.assertEqual(refusal.exception.code, "OTCS_OUTBOX_COLUMNS")
+                self.assertEqual(refusal.exception.detail, detail)
+                self.assertEqual(path.read_bytes(), before,
+                                 "a refused legacy key must not be migrated")
 
     def test_outbox_refuses_primary_keys_that_alias_identifier_case(self) -> None:
         """Both key positions must retain exact, case-sensitive identifier uniqueness."""
@@ -2486,7 +2710,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             signing_key=b"synthetic-other-signing-key",
             clock=self.clock,
             state_path=self.temporary_root / "other-ledger.sqlite",
-        )
+            runtime_mode="demonstration")
         other_bridge = OTCSBridge(
             other_engine,
             client,
@@ -2529,7 +2753,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
         admission = request["admission"]
         row["operation_hash"] = sha256_hex(_normalize_declared_hash_case({
             "identity_profile": "NC25_OTCS_BRIDGE_SUBMISSION_V1",
-            "operation": OTCSAppendOperation.from_mapping(request["operation"]).to_mapping(),
+            "operation": OTCSAppendOperation.from_mapping(
+                request["operation"]).to_mapping(canonical=True),
             "intent": admission["intent"],
             "evidence_bundle": admission["evidence_bundle"],
         }))
@@ -2731,7 +2956,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             self.bundle["profile"], self.bundle["declaration"],
             signing_key=b"synthetic-reference-signing-key", clock=self.clock,
             state_path=self.temporary_root / "ledger.sqlite", evidence_resolver=resolve,
-        )
+            runtime_mode="demonstration")
         bridge = OTCSBridge(restarted, client, self.outbox_path)
         key = (prepared["project_id"], prepared["idempotency_key"])
         committed = bridge.recover(*key)
@@ -2744,7 +2969,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             self.bundle["profile"], self.bundle["declaration"],
             signing_key=b"synthetic-reference-signing-key", clock=self.clock,
             state_path=self.temporary_root / "ledger.sqlite", evidence_resolver=resolve,
-        )
+            runtime_mode="demonstration")
         bridge = OTCSBridge(terminal_engine, client, self.outbox_path)
         self.assertEqual(bridge.recover(*key), committed)
         self.assertEqual(bridge.execute(self.bundle["bridge_operation"], self.bundle["intent"],
@@ -2762,7 +2987,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             self.bundle["profile"], self.bundle["declaration"],
             signing_key=b"synthetic-reference-signing-key", clock=self.clock,
             state_path=self.temporary_root / (label + "-ledger.sqlite"),
-        )
+            runtime_mode="demonstration")
         engine.activate(self.bundle["declaration"]["governance"]["approval_owner_id"],
                         "evidence://synthetic/direct-admission", actor_scope=ROLE_GOVERNANCE)
         engine.issue_grant(self.bundle["grant"], actor_scope=ROLE_GOVERNANCE)
@@ -2771,7 +2996,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         submitted["items"].append({
             "evidence_type": "NC25_OTCS_BRIDGE_OPERATION",
             "ref": "urn:nc25:otcs:submitted-operation:v1",
-            "sha256": sha256_hex(candidate.to_mapping()), "status": "VALID",
+            "sha256": sha256_hex(candidate.to_mapping(canonical=True)), "status": "VALID",
         })
         result = engine.evaluate_intent(intent, submitted, actor_scope=ROLE_OPERATOR)
         self.assertEqual(result["disposition"], "ALLOW")
@@ -2888,6 +3113,184 @@ class OTCSBridgeRegressions(unittest.TestCase):
             self.bundle["bridge_operation"]["idempotency_key"],
         )
         self.assertEqual(stored["state"], "LOCAL_FAILED")
+
+    def _assert_refused_retry_was_reconciled(self, bridge, client, calls, before) -> None:
+        """What a refused retry must leave: a reconciliation row and an untouched engine."""
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        stored = bridge.outbox_record(*key)
+        self.assertEqual(stored["state"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(stored["rejection_code"], "OTCS_STALE_HEAD")
+        self.assertEqual(stored["last_error"], "OTCS_STALE_HEAD")
+        self.assertIsNone(stored["execution_request"])
+        self.assertIsNone(stored["local_receipt"])
+        # No execution of any outcome was recorded, and nothing was debited.
+        self.assertFalse(
+            any(
+                event["event_type"] == "EXECUTION_RECORDED"
+                for event in self.engine.ledger.events_copy()
+            )
+        )
+        self.assertEqual(self.engine.structural_remaining, before)
+        self.assertEqual(list(self.engine.committed_resources), [])
+        # The end is held: a further recovery, and a resubmission, are refused by the
+        # stored state without another downstream call.
+        with self.assertRaises(OTCSReconciliationRequired) as again:
+            bridge.recover(*key)
+        self.assertEqual(again.exception.code, "OTCS_RECONCILIATION_REQUIRED")
+        self.assertEqual(again.exception.detail, "OTCS_STALE_HEAD")
+        with self.assertRaises(OTCSReconciliationRequired) as resubmitted:
+            bridge.execute(operation, self.bundle["intent"], self.bundle["evidence"])
+        self.assertEqual(resubmitted.exception.code, "OTCS_RECONCILIATION_REQUIRED")
+        self.assertEqual(client.calls, calls)
+
+    def test_a_refused_retry_after_a_lost_response_requires_reconciliation(self) -> None:
+        """A definitive rejection of a RETRY does not show the first call had no effect.
+
+        The first call commits at OTCS and its response is lost, so the row is AMBIGUOUS.
+        The retry re-sends the identical request with the same expected head - a head
+        OTCS has by then moved past, by that very append. A port that compares the head
+        before it looks the idempotency key up answers OTCS_STALE_HEAD "before any
+        effect" of the retry. Taken as no effect, as it was, the engine recorded a FAILED
+        execution and no debit for an append OTCS held, and the row ended LOCAL_FAILED;
+        when the permit died while the retry was out, it ended NOT_EXECUTED instead. Both
+        must end RECONCILIATION_REQUIRED under OTCS_REJECTED_AFTER_PRIOR_CALL, with the
+        downstream's code kept and nothing recorded in the engine.
+
+        The first-call control - a rejection of a row that entered PREPARED still records
+        FAILED without a debit and ends LOCAL_FAILED - is
+        test_stale_head_records_failure_without_resource_debit, through `execute`, and
+        the PREPARED row of the next case, through `recover`.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+
+        class ComparesTheHeadFirst(FakeOTCSClient):
+            """The suite's port, refusing a retry by its head; optionally slow enough that
+            the permit expires while the retry is out."""
+
+            def __init__(self, receipt, clock, expire_during_retry: bool) -> None:
+                super().__init__(receipt)
+                self.clock = clock
+                self.expire_during_retry = expire_during_retry
+
+            def append_event(self, request):
+                if self.reject_code is not None and self.expire_during_retry:
+                    self.clock.advance(seconds=301)
+                return super().append_event(request)
+
+        def crash_after_response(point: str) -> None:
+            if point == "after_downstream_response":
+                raise RuntimeError("SYNTHETIC_RESPONSE_LOSS")
+
+        for permit in ("live throughout", "expires while the retry is out"):
+            with self.subTest(permit=permit):
+                self.setUp()
+                before = self.engine.structural_remaining
+                client = ComparesTheHeadFirst(
+                    self.bundle["downstream_receipt"],
+                    self.clock,
+                    expire_during_retry=permit.startswith("expires"),
+                )
+                with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_RESPONSE_LOSS$"):
+                    self.bridge(client, fault_hook=crash_after_response).execute(
+                        operation, self.bundle["intent"], self.bundle["evidence"])
+                bridge = self.bridge(client)
+                self.assertEqual(bridge.outbox_record(*key)["state"], "AMBIGUOUS")
+                self.assertEqual((client.calls, client.effects), (1, 1))
+
+                client.reject_code = "OTCS_STALE_HEAD"
+                with self.assertRaises(OTCSReconciliationRequired) as caught:
+                    bridge.recover(*key)
+                self.assertEqual(caught.exception.code, "OTCS_REJECTED_AFTER_PRIOR_CALL")
+                self.assertEqual(caught.exception.detail, "OTCS_STALE_HEAD")
+                # The retry was the identical request and did reach OTCS; the append it
+                # refused is the one OTCS already holds.
+                self.assertEqual((client.calls, client.effects), (2, 1))
+                self.assertEqual(client.requests[0], client.requests[1])
+                self._assert_refused_retry_was_reconciled(bridge, client, 2, before)
+
+    def test_a_refused_retry_is_reconciled_even_if_the_first_call_never_left(self) -> None:
+        """The bridge cannot tell a first call that never left from one that did.
+
+        AMBIGUOUS is also where an exception raised BEFORE anything was sent leaves a
+        row - here a refused connection - and CALLING is where a crash leaves it on either
+        side of the send. Nothing stored proves which shape a row is in, so a definitive
+        rejection of the retry is reconciled in both, although OTCS holds nothing here:
+        the price is an operator's look at a row without an effect, where the alternative
+        is a FAILED record over an effect that may exist.
+
+        The control is a PREPARED row driven through `recover` against the same refusing
+        port. Its call is its first, so the rejection is still a settled "no effect":
+        DOWNSTREAM_REJECTED, a FAILED execution without a debit, the row LOCAL_FAILED.
+        What decides is the state the row entered in, not the recovery path.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+
+        class RefusesTheConnectionThenTheHead:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.effects = 0
+
+            def append_event(self, request):
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionRefusedError("SYNTHETIC_NO_ROUTE_TO_HOST")
+                raise OTCSAppendRejected("OTCS_STALE_HEAD")
+
+        def pause_after_prepare(point: str) -> None:
+            if point == "after_prepare":
+                raise RuntimeError("SYNTHETIC_PREPARED_PAUSE")
+
+        for shape, entered in (
+            ("refused before sending", "AMBIGUOUS"),
+            ("crash around the send", "CALLING"),
+            ("control: a first call", "PREPARED"),
+        ):
+            with self.subTest(shape=shape, entered=entered):
+                self.setUp()
+                before = self.engine.structural_remaining
+                if entered == "AMBIGUOUS":
+                    client = RefusesTheConnectionThenTheHead()
+                    with self.assertRaises(ConnectionRefusedError):
+                        self.bridge(client).execute(
+                            operation, self.bundle["intent"], self.bundle["evidence"])
+                else:
+                    client = FakeOTCSClient(
+                        self.bundle["downstream_receipt"], reject_code="OTCS_STALE_HEAD")
+                    with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_PREPARED_PAUSE$"):
+                        self.bridge(client, fault_hook=pause_after_prepare).execute(
+                            operation, self.bundle["intent"], self.bundle["evidence"])
+                    if entered == "CALLING":
+                        # No fault point sits between the CALLING transition and the
+                        # append, so the row is moved there the way the bridge moves it,
+                        # less the call lease: it counts as expired, as after a crash.
+                        self.bridge(client)._outbox.transition(
+                            *key, {"PREPARED"}, "CALLING")
+                bridge = self.bridge(client)
+                self.assertEqual(bridge.outbox_record(*key)["state"], entered)
+                calls_before = client.calls
+                self.assertEqual(client.effects, 0)
+
+                if entered == "PREPARED":
+                    result = bridge.recover(*key)
+                    self.assertEqual(result["status"], "DOWNSTREAM_REJECTED")
+                    self.assertEqual(result["rejection_code"], "OTCS_STALE_HEAD")
+                    self.assertEqual(result["ledger_receipt"]["outcome"], "FAILED")
+                    self.assertEqual(bridge.outbox_record(*key)["state"], "LOCAL_FAILED")
+                    self.assertEqual(self.engine.structural_remaining, before)
+                    self.assertEqual(client.calls, calls_before + 1)
+                    continue
+
+                with self.assertRaises(OTCSReconciliationRequired) as caught:
+                    bridge.recover(*key)
+                self.assertEqual(caught.exception.code, "OTCS_REJECTED_AFTER_PRIOR_CALL")
+                self.assertEqual(caught.exception.detail, "OTCS_STALE_HEAD")
+                self.assertEqual(client.calls, calls_before + 1)
+                self.assertEqual(client.effects, 0)
+                self._assert_refused_retry_was_reconciled(
+                    bridge, client, calls_before + 1, before)
 
     def test_late_local_finalization_requires_reconciliation(self) -> None:
         client = FakeOTCSClient(self.bundle["downstream_receipt"])
@@ -3571,7 +3974,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
         It asks it of rows in five states. Three are taken from a real run
         paused at one of the bridge's own fault points, with the permit still
         live; the fourth, CALLING, is such a paused row moved on by the
-        transition the bridge itself performs, because the bridge has no fault
+        transition the bridge itself performs, less its call lease (so the row
+        counts as expired and recovery reaches it), because the bridge has no fault
         point inside the call; the fifth, LOCAL_COMMITTED, is the run carried to
         its end, whose permit the commit has consumed. That fifth row is the early return: a
         terminal state answers from the resume before any recovery step, so a
@@ -3602,7 +4006,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 signing_key=b"synthetic-reference-signing-key",
                 clock=self.clock,
                 state_path=state_file,
-            )
+                runtime_mode="demonstration")
 
         clean_state = self.temporary_root / "ledger-clean.sqlite"
         state_copy(self.temporary_root / "ledger.sqlite", clean_state)
@@ -3637,7 +4041,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
             bridge, state_file, outbox = paused_run(name, pause_at)
             if name == "CALLING":
                 # No fault point sits between the CALLING transition and the
-                # append, so the row is moved there the way the bridge moves it.
+                # append, so the row is moved there the way the bridge moves it,
+                # less the call lease: it counts as expired, so recovery reaches it.
                 bridge._outbox.transition(*key, {"PREPARED"}, "CALLING")
             with closing(sqlite3.connect(outbox)) as connection:
                 connection.row_factory = sqlite3.Row
@@ -3975,7 +4380,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 self.bundle["declaration"],
                 signing_key=b"synthetic-reference-signing-key",
                 clock=self.clock,
-            )
+                runtime_mode="demonstration")
             return OTCSBridge(
                 engine,
                 FakeOTCSClient(self.bundle["downstream_receipt"]),
@@ -4053,6 +4458,566 @@ class OTCSBridgeRegressions(unittest.TestCase):
             with self.subTest(row=label, code=code):
                 with self.assertRaisesRegex(OTCSBridgeError, rf"^{code}(:|$)"):
                     drive()
+
+    def _execution_events(self) -> list:
+        return [
+            event for event in self.engine.ledger.events_copy()
+            if event["event_type"] == "EXECUTION_RECORDED"
+        ]
+
+    def test_a_recovery_while_the_call_is_in_flight_is_refused_without_a_call(self) -> None:
+        """A second worker's `recover()` during the first worker's call makes no second call.
+
+        The row is CALLING for the whole time `execute` waits on the port, and recovery used
+        to re-drive a CALLING row as it found it. Measured against a port that appends on
+        every call, as the public otcs-registry `appendEvent` does: the concurrent recovery
+        was a second downstream call and a second effect. The move into CALLING now records
+        a lease in the row - a fresh token, and an expiry at the engine's clock plus
+        `call_lease_seconds` - and recovery refuses a live lease with OTCS_CALL_IN_FLIGHT
+        before any other step: no call, nothing written, nothing in the engine. The first
+        call then settles its own row, and leaving CALLING clears the lease.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        case = self
+
+        class AppendsOnEveryCall:
+            """No idempotency at all: every call that reaches it is an effect."""
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self.effects = 0
+                self.refusal = None
+                self.in_flight = None
+                self.after_refusal = None
+
+            def append_event(self, request):
+                self.calls += 1
+                if self.calls == 1:
+                    # A second worker, on a bridge of its own, while this call is out.
+                    second = case.bridge(self)
+                    self.in_flight = second.outbox_record(*key)
+                    events = len(case.engine.ledger.events_copy())
+                    try:
+                        second.recover(*key)
+                    except OTCSBridgeError as exc:
+                        self.refusal = exc
+                    self.after_refusal = (
+                        second.outbox_record(*key),
+                        len(case.engine.ledger.events_copy()) - events,
+                    )
+                self.effects += 1
+                return copy.deepcopy(case.bundle["downstream_receipt"])
+
+        client = AppendsOnEveryCall()
+        result = self.bridge(client).execute(
+            operation, self.bundle["intent"], self.bundle["evidence"])
+
+        self.assertIsNotNone(client.refusal, "the concurrent recovery was not refused")
+        self.assertEqual(client.refusal.code, "OTCS_CALL_IN_FLIGHT")
+        self.assertEqual(client.refusal.detail, "lease until 2026-08-01T10:02:00Z")
+        self.assertEqual((client.calls, client.effects), (1, 1))
+        # The lease the call held, as the second worker read it; the refusal moved nothing.
+        self.assertEqual(client.in_flight["state"], "CALLING")
+        self.assertRegex(client.in_flight["lease_owner"], r"^[0-9a-f]{32}$")
+        self.assertEqual(client.in_flight["lease_until"], "2026-08-01T10:02:00Z")
+        self.assertEqual(client.after_refusal, (client.in_flight, 0))
+        # The first call settled its own row, and the lease left with CALLING.
+        self.assertEqual(result["status"], "COMMITTED")
+        stored = self.bridge(client).outbox_record(*key)
+        self.assertEqual(stored["state"], "LOCAL_COMMITTED")
+        self.assertIsNone(stored["lease_owner"])
+        self.assertIsNone(stored["lease_until"])
+        self.assertEqual(len(self._execution_events()), 1)
+
+    def test_a_call_that_crashed_is_recovered_once_its_lease_expires(self) -> None:
+        """A row a crash left CALLING is refused until its lease runs out, then taken over.
+
+        The crash is one this module already names: a BaseException that is not an
+        Exception, raised while the port's answer is read, passes both receipt clauses and
+        leaves the row CALLING - after the append, under the call's lease. Until that lease
+        expires, recovery is OTCS_CALL_IN_FLIGHT and changes nothing: that is what a crash
+        costs. From the instant of expiry - not a second earlier - recovery takes the row
+        over with a lease of its own and re-sends the identical request, and the port's
+        idempotent replay answers with the original receipt: one effect, one execution.
+        While the taking-over call is out, a further recovery finds THAT lease live, so two
+        recoveries of one crashed row are not two calls either.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        case = self
+
+        class AndIsRecoveredTwiceAtOnce(_CrashesReadingItsFirstAnswer):
+            refusal = None
+
+            def append_event(self, request):
+                receipt = super().append_event(request)
+                if self.calls == 2:
+                    # The taking-over call is out: a further recovery, at the same time.
+                    try:
+                        case.bridge(self).recover(*key)
+                    except OTCSBridgeError as exc:
+                        self.refusal = exc
+                return receipt
+
+        client = AndIsRecoveredTwiceAtOnce(self.bundle["downstream_receipt"])
+        with self.assertRaises(_SimulatedCrash):
+            self.bridge(client).execute(
+                operation, self.bundle["intent"], self.bundle["evidence"])
+        bridge = self.bridge(client)
+        crashed = bridge.outbox_record(*key)
+        self.assertEqual(crashed["state"], "CALLING")
+        self.assertEqual(crashed["lease_until"], "2026-08-01T10:02:00Z")
+        self.assertEqual((client.calls, client.effects), (1, 1))
+
+        events = len(self.engine.ledger.events_copy())
+        # At once, and at the lease's last second. Refused BEFORE the permit check, which
+        # is made to fail loudly here: every transition re-asks the lease and would refuse
+        # the same way, so only this says the refusal comes before any other step.
+        for step in (0, 119):
+            self.clock.advance(seconds=step)
+            with self.subTest(seconds_advanced=step):
+                with patch.object(bridge, "_permit_not_live_reason", side_effect=AssertionError(
+                        "PERMIT_CHECKED_WHILE_THE_CALL_IS_IN_FLIGHT")):
+                    with self.assertRaises(OTCSBridgeError) as raised:
+                        bridge.recover(*key)
+                self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+                self.assertEqual(raised.exception.detail, "lease until 2026-08-01T10:02:00Z")
+                self.assertEqual(client.calls, 1)
+                self.assertEqual(bridge.outbox_record(*key), crashed)
+                self.assertEqual(len(self.engine.ledger.events_copy()), events)
+
+        self.clock.advance(seconds=1)  # 120 s after the call: the lease's own expiry
+        result = bridge.recover(*key)
+        self.assertEqual(result["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (2, 1))
+        self.assertEqual(client.requests[0], client.requests[1])
+        self.assertIsNotNone(client.refusal, "the second recovery was not refused")
+        self.assertEqual(client.refusal.code, "OTCS_CALL_IN_FLIGHT")
+        self.assertEqual(client.refusal.detail, "lease until 2026-08-01T10:04:00Z")
+        self.assertEqual(len(self._execution_events()), 1)
+        stored = bridge.outbox_record(*key)
+        self.assertEqual(stored["state"], "LOCAL_COMMITTED")
+        self.assertIsNone(stored["lease_owner"])
+        self.assertIsNone(stored["lease_until"])
+
+    def test_two_recoveries_of_one_crashed_row_make_one_call(self) -> None:
+        """Both read the expired lease; the takeover's own transaction lets one of them in.
+
+        `recover` asks the lease twice: of the row it read, before anything else, and again
+        inside the transaction that takes the row over. Two recoveries of one crashed row
+        can both pass the first reading. Here the second runs entirely between the first's
+        reading and its takeover - injected at the permit check, which sits between the two
+        - takes the row over, and crashes in its own call, leaving the row CALLING under a
+        fresh lease. The first recovery's takeover then finds that lease live and is refused
+        as OTCS_CALL_IN_FLIGHT, with no call. Without the second reading it would re-drive
+        the row over the other's call. Once that lease has expired too, the row is
+        recovered, once.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+
+        class CrashesReadingTwoAnswers(FakeOTCSClient):
+            def append_event(self, request):
+                receipt = super().append_event(request)
+                return _CrashesWhenRead() if self.calls <= 2 else receipt
+
+        client = CrashesReadingTwoAnswers(self.bundle["downstream_receipt"])
+        with self.assertRaises(_SimulatedCrash):
+            self.bridge(client).execute(
+                operation, self.bundle["intent"], self.bundle["evidence"])
+        self.clock.advance(seconds=120)  # the crashed call's lease has expired
+        first = self.bridge(client)
+        permit_check = first._permit_not_live_reason
+
+        def second_recovery_meanwhile(row, operation):
+            with self.assertRaises(_SimulatedCrash):
+                self.bridge(client).recover(*key)
+            return permit_check(row, operation)
+
+        with patch.object(first, "_permit_not_live_reason",
+                          side_effect=second_recovery_meanwhile):
+            with self.assertRaises(OTCSBridgeError) as raised:
+                first.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+        self.assertEqual(raised.exception.detail, "lease until 2026-08-01T10:04:00Z")
+        self.assertEqual((client.calls, client.effects), (2, 1))
+        held = first.outbox_record(*key)
+        self.assertEqual((held["state"], held["lease_until"]),
+                         ("CALLING", "2026-08-01T10:04:00Z"))
+
+        self.clock.advance(seconds=120)
+        self.assertEqual(first.recover(*key)["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (3, 1))
+        self.assertEqual(len(self._execution_events()), 1)
+
+    def test_an_expired_lease_still_meets_the_permit_check(self) -> None:
+        """Taking a crashed row over is recovery as before, the dead-permit refusal included.
+
+        With the default lease (120 s, inside the permit's 300 s) a recovery after both
+        have run out finds the lease expired, then the permit dead, and sends the row to
+        RECONCILIATION_REQUIRED without a call, as recovery always did. With a lease longer
+        than the permit the lease is asked first: a dead permit does not let a recovery
+        move a row whose call may still be out, and the row is reconciled only once its
+        lease has expired too. That is the cost the constructor's docstring names.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+
+        client = _CrashesReadingItsFirstAnswer(self.bundle["downstream_receipt"])
+        with self.assertRaises(_SimulatedCrash):
+            self.bridge(client).execute(
+                operation, self.bundle["intent"], self.bundle["evidence"])
+        self.clock.advance(seconds=301)
+        bridge = self.bridge(client)
+        with self.assertRaises(OTCSReconciliationRequired) as raised:
+            bridge.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_PERMIT_NOT_LIVE_ON_RECOVERY")
+        self.assertEqual(client.calls, 1)
+        stored = bridge.outbox_record(*key)
+        self.assertEqual(
+            (stored["state"], stored["rejection_code"], stored["lease_owner"]),
+            ("RECONCILIATION_REQUIRED", "PERMIT_EXPIRED", None),
+        )
+
+        # A lease longer than the permit's lifetime.
+        self.setUp()
+        client = _CrashesReadingItsFirstAnswer(self.bundle["downstream_receipt"])
+        with self.assertRaises(_SimulatedCrash):
+            OTCSBridge(
+                self.engine, client, self.outbox_path, call_lease_seconds=600
+            ).execute(operation, self.bundle["intent"], self.bundle["evidence"])
+        bridge = OTCSBridge(self.engine, client, self.outbox_path, call_lease_seconds=600)
+        crashed = bridge.outbox_record(*key)
+        self.assertEqual(crashed["lease_until"], "2026-08-01T10:10:00Z")
+        self.clock.advance(seconds=301)
+        with self.assertRaises(OTCSBridgeError) as raised:
+            bridge.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+        self.assertEqual(bridge.outbox_record(*key), crashed)
+        self.clock.advance(seconds=299)  # 600 s after the call: the lease's expiry
+        with self.assertRaises(OTCSReconciliationRequired) as raised:
+            bridge.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_PERMIT_NOT_LIVE_ON_RECOVERY")
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(bridge.outbox_record(*key)["state"], "RECONCILIATION_REQUIRED")
+
+    def test_a_worker_whose_lease_was_taken_over_moves_nothing(self) -> None:
+        """A call outlived its lease, and a second worker recovered the row meanwhile.
+
+        That is the case the lease cannot prevent, only contain: the lease must exceed the
+        port's call timeout, and here the call outlives it. The second worker takes the
+        expired lease over, re-drives the row and finishes it; the idempotent port replays,
+        so there is still one effect. Then the first worker's call returns, and whatever it
+        returned with, its move out of CALLING names a token the row no longer carries: it
+        is refused as OTCS_LEASE_LOST, the row stays exactly as the second worker left it,
+        and the engine holds the second worker's execution and no other. Driven once for
+        each way out of CALLING the first worker could take - a receipt, an exception, a
+        rejection of a first call, a receipt it cannot use, and a rejection of a retry,
+        for which the first worker is itself a recovery.
+        """
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        case = self
+
+        class OutlivesItsLease(FakeOTCSClient):
+            """The suite's idempotent port, whose next call can be made to outlive its lease."""
+
+            slow_answer = None
+            second = None
+
+            def append_event(self, request):
+                answer, self.slow_answer = self.slow_answer, None
+                if answer is None:
+                    return super().append_event(request)
+                # Still out when its lease expires; a second worker recovers the row and
+                # finishes it before this call returns.
+                case.clock.advance(seconds=121)
+                second = case.bridge(self)
+                self.second = (second.recover(*key), second.outbox_record(*key))
+                if answer == "an exception":
+                    raise ConnectionResetError("SYNTHETIC_CONNECTION_RESET")
+                if answer.startswith("a rejection"):
+                    raise OTCSAppendRejected("OTCS_STALE_HEAD")
+                receipt = super().append_event(request)
+                if answer == "a receipt it cannot use":
+                    receipt["allowed"] = False
+                return receipt
+
+        def crash_after_response(point: str) -> None:
+            if point == "after_downstream_response":
+                raise RuntimeError("SYNTHETIC_RESPONSE_LOSS")
+
+        for answer in (
+            "a receipt",
+            "an exception",
+            "a rejection of its first call",
+            "a receipt it cannot use",
+            "a rejection of its retry",
+        ):
+            with self.subTest(first_worker_answered_with=answer):
+                self.setUp()
+                client = OutlivesItsLease(self.bundle["downstream_receipt"])
+                if answer == "a rejection of its retry":
+                    # A first call that committed and lost its response: AMBIGUOUS.
+                    with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_RESPONSE_LOSS$"):
+                        self.bridge(client, fault_hook=crash_after_response).execute(
+                            operation, self.bundle["intent"], self.bundle["evidence"])
+                client.slow_answer = answer
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    if answer == "a rejection of its retry":
+                        self.bridge(client).recover(*key)
+                    else:
+                        self.bridge(client).execute(
+                            operation, self.bundle["intent"], self.bundle["evidence"])
+                self.assertEqual(raised.exception.code, "OTCS_LEASE_LOST")
+                self.assertEqual(raised.exception.detail, "actual=LOCAL_COMMITTED")
+                if answer == "an exception":
+                    self.assertIsInstance(raised.exception.__context__, ConnectionResetError)
+                recovered, left = client.second
+                self.assertEqual(recovered["status"], "COMMITTED")
+                self.assertEqual(left["state"], "LOCAL_COMMITTED")
+                self.assertEqual(self.bridge(client).outbox_record(*key), left)
+                self.assertEqual(client.effects, 1)
+                executions = self._execution_events()
+                self.assertEqual(len(executions), 1)
+                self.assertEqual(
+                    recovered["ledger_receipt"]["ledger_event_hash"],
+                    executions[0]["event_hash"],
+                )
+
+    def test_a_late_answer_cannot_settle_a_row_another_worker_holds(self) -> None:
+        """The interleaving the state check cannot see: the row is still CALLING.
+
+        The first worker's call outlives its lease, a second worker takes the row over,
+        and the first call returns WHILE the second worker's call is still out - so the
+        row is CALLING, the very state the first worker's move expects, and only the token
+        tells the two calls apart. The first worker's move names a token the row no longer
+        carries and is refused as OTCS_LEASE_LOST; the row is left CALLING under the second
+        worker's lease, and the second worker settles it with its own answer. One effect,
+        one execution. Two threads, because the first worker must return from inside the
+        second worker's call, which one thread cannot arrange.
+        """
+        import threading
+
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        first_is_out = threading.Event()
+        first_may_return = threading.Event()
+        first_returned = threading.Event()
+        seen = {}
+        outcome = {}
+        case = self
+
+        class Interleaved(FakeOTCSClient):
+            def append_event(self, request):
+                receipt = super().append_event(request)
+                if self.calls == 1:
+                    # The first worker's call: out until the second worker's call is.
+                    first_is_out.set()
+                    first_may_return.wait(timeout=10)
+                elif self.calls == 2:
+                    # The second worker's call: the first one returns meanwhile.
+                    seen["before"] = case.bridge(self).outbox_record(*key)
+                    first_may_return.set()
+                    first_returned.wait(timeout=10)
+                    seen["after"] = case.bridge(self).outbox_record(*key)
+                return receipt
+
+        client = Interleaved(self.bundle["downstream_receipt"])
+
+        def first_worker():
+            try:
+                outcome["first"] = case.bridge(client).execute(
+                    operation, case.bundle["intent"], case.bundle["evidence"])
+            except BaseException as exc:  # noqa: BLE001 - reported below, whatever it is
+                outcome["first"] = exc
+            finally:
+                first_returned.set()
+
+        worker = threading.Thread(target=first_worker, daemon=True)
+        worker.start()
+        self.assertTrue(first_is_out.wait(timeout=10), "the first call never went out")
+        self.clock.advance(seconds=121)
+        recovered = self.bridge(client).recover(*key)
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+
+        first = outcome["first"]
+        self.assertIsInstance(first, OTCSBridgeError)
+        self.assertEqual(first.code, "OTCS_LEASE_LOST")
+        self.assertEqual(first.detail, "actual=CALLING")
+        # The late answer moved nothing: the row was the second worker's before it and after.
+        self.assertEqual(seen["before"]["state"], "CALLING")
+        self.assertEqual(seen["before"]["lease_until"], "2026-08-01T10:04:01Z")
+        self.assertEqual(seen["after"], seen["before"])
+        self.assertEqual(recovered["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (2, 1))
+        executions = self._execution_events()
+        self.assertEqual(len(executions), 1)
+        self.assertEqual(
+            recovered["ledger_receipt"]["ledger_event_hash"], executions[0]["event_hash"])
+
+    def test_the_call_lease_is_refused_rather_than_coerced(self) -> None:
+        """`call_lease_seconds` is an integer from 1 to 900, or the bridge is not built.
+
+        Refused before the outbox is opened, so a refused argument leaves no file behind.
+        The controls are both bounds, and the lease a bridge writes is the one it was given.
+        """
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        refused_path = self.temporary_root / "lease-refused-outbox.sqlite"
+        for label, value in (
+            ("zero", 0),
+            ("negative", -1),
+            ("past the permit lifetime ceiling", 901),
+            ("a bool", True),
+            ("a float", 120.0),
+            ("text", "120"),
+            ("None", None),
+            ("an object that says it is an integer", _ClaimsToBeAnInteger()),
+        ):
+            with self.subTest(call_lease_seconds=label):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    OTCSBridge(self.engine, client, refused_path, call_lease_seconds=value)
+                self.assertEqual(raised.exception.code, "OTCS_CALL_LEASE_SECONDS")
+        self.assertFalse(refused_path.exists())
+
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+        for seconds, until in ((1, "2026-08-01T10:00:01Z"), (900, "2026-08-01T10:15:00Z")):
+            with self.subTest(control=seconds):
+                self.setUp()
+                client = _CrashesReadingItsFirstAnswer(self.bundle["downstream_receipt"])
+                bridge = OTCSBridge(
+                    self.engine, client, self.outbox_path, call_lease_seconds=seconds)
+                with self.assertRaises(_SimulatedCrash):
+                    bridge.execute(operation, self.bundle["intent"], self.bundle["evidence"])
+                self.assertEqual(bridge.outbox_record(*key)["lease_until"], until)
+
+    def test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable(self) -> None:
+        """An outbox an earlier version created has no lease columns, and opening it adds them.
+
+        Built as that version built it: the twelve columns it declared, holding a genuine
+        admitted row in CALLING. Opening it adds the two lease columns, NULL in every row,
+        and rewrites nothing else; the row then reads with no lease, which counts as
+        expired, so it is recovered at once as that version recovered it - one call, one
+        effect. A second opening finds the columns there. Only a table of exactly those
+        twelve columns is migrated: one that lacks a column is refused by name as before,
+        and left as it was.
+        """
+        _, client, admitted = self._prepared_admission_row()
+        key = (admitted["project_id"], admitted["idempotency_key"])
+        with closing(sqlite3.connect(self.outbox_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            stored = dict(connection.execute("SELECT * FROM otcs_bridge_outbox").fetchone())
+        twelve = [name for name in stored if name not in ("lease_owner", "lease_until")]
+        self.assertEqual(len(twelve), 12)
+
+        def legacy_outbox(name, columns):
+            path = self.temporary_root / name
+            self._write_outbox_schema(path)
+            with closing(sqlite3.connect(path)) as connection:
+                for column in set(twelve) - set(columns):
+                    connection.execute("ALTER TABLE otcs_bridge_outbox DROP COLUMN " + column)
+                connection.execute(
+                    "INSERT INTO otcs_bridge_outbox (" + ", ".join(columns) + ") VALUES ("
+                    + ", ".join("?" for _ in columns) + ")",
+                    ["CALLING" if name == "state" else stored[name] for name in columns],
+                )
+                connection.commit()
+            return path
+
+        def columns_of(path):
+            with closing(sqlite3.connect(path)) as connection:
+                return [row[1] for row in connection.execute(
+                    "PRAGMA table_info(otcs_bridge_outbox)")]
+
+        legacy = legacy_outbox("legacy-outbox.sqlite", twelve)
+        self.assertEqual(columns_of(legacy), twelve)
+        bridge = OTCSBridge(self.engine, client, legacy)
+        self.assertEqual(columns_of(legacy), list(stored))
+        self.assertEqual(bridge.outbox_record(*key), dict(admitted, state="CALLING"))
+        OTCSBridge(self.engine, client, legacy)
+        self.assertEqual(columns_of(legacy), list(stored))
+
+        result = bridge.recover(*key)
+        self.assertEqual(result["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (1, 1))
+
+        # The other side of "exactly": eleven of the twelve is not that version's table.
+        eleven = [name for name in twelve if name != "last_error"]
+        short = legacy_outbox("legacy-outbox-short.sqlite", eleven)
+        with self.assertRaises(OTCSBridgeError) as raised:
+            OTCSBridge(self.engine, client, short)
+        self.assertEqual(raised.exception.code, "OTCS_OUTBOX_COLUMNS")
+        self.assertEqual(raised.exception.detail, "missing last_error,lease_owner,lease_until")
+        self.assertEqual(columns_of(short), eleven)
+
+    def test_a_stored_lease_this_module_did_not_write_is_refused_by_name(self) -> None:
+        """The two lease columns are read as the pair this module writes, or refused.
+
+        Both or neither; a `secrets.token_hex(16)` token; a time with its zone; and only on
+        a row that is CALLING, since every move out of CALLING clears them. Anything else is
+        refused as OTCS_OUTBOX_ROW_TEXT with the detail naming what is wrong - on the public
+        read and on recovery, before any call - rather than read as a lease that is, or is
+        not, live. The transition's own transaction reads the two columns raw and refuses
+        the same way, writing nothing. The control is the pair this module writes, read
+        back, refused while live and taken over once expired.
+        """
+        bridge, client, admitted = self._prepared_admission_row()
+        key = (admitted["project_id"], admitted["idempotency_key"])
+        token = "0123456789abcdef" * 2
+
+        def plant(state, owner, until):
+            with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
+                connection.execute(
+                    "UPDATE otcs_bridge_outbox SET state = ?, lease_owner = ?, lease_until = ?",
+                    (state, owner, until))
+
+        for label, state, owner, until, detail in (
+            ("an owner without an expiry", "CALLING", token, None,
+             "lease: one of its two columns is null"),
+            ("an expiry without an owner", "CALLING", None, "2026-08-01T10:02:00Z",
+             "lease: one of its two columns is null"),
+            ("an owner that is not a token", "CALLING", "not-a-token", "2026-08-01T10:02:00Z",
+             "lease_owner: not a lease token"),
+            ("an owner in upper case", "CALLING", token.upper(), "2026-08-01T10:02:00Z",
+             "lease_owner: not a lease token"),
+            ("an expiry that is not a time", "CALLING", token, "soon",
+             "lease_until: not a timestamp"),
+            ("an expiry without a zone", "CALLING", token, "2026-08-01T10:02:00",
+             "lease_until: not a timestamp"),
+            ("a lease on a row that is not CALLING", "AMBIGUOUS", token,
+             "2026-08-01T10:02:00Z", "lease: on a row that is not CALLING"),
+        ):
+            plant(state, owner, until)
+            for surface, read in (("outbox_record", bridge.outbox_record),
+                                  ("recover", bridge.recover)):
+                with self.subTest(stored=label, surface=surface):
+                    with self.assertRaises(OTCSBridgeError) as raised:
+                        read(*key)
+                    self.assertEqual(raised.exception.code, "OTCS_OUTBOX_ROW_TEXT")
+                    self.assertEqual(raised.exception.detail, detail)
+        self.assertEqual(client.calls, 0)
+
+        plant("CALLING", "not-a-token", "2026-08-01T10:02:00Z")
+        with self.assertRaises(OTCSBridgeError) as raised:
+            bridge._outbox.transition(*key, {"CALLING"}, "AMBIGUOUS", now=self.clock.now())
+        self.assertEqual(raised.exception.code, "OTCS_OUTBOX_ROW_TEXT")
+        with closing(sqlite3.connect(self.outbox_path)) as connection:
+            self.assertEqual(
+                connection.execute("SELECT state, lease_owner FROM otcs_bridge_outbox").fetchone(),
+                ("CALLING", "not-a-token"))
+
+        # Control: the pair this module writes.
+        plant("CALLING", token, "2026-08-01T10:02:00Z")
+        self.assertEqual(bridge.outbox_record(*key)["lease_owner"], token)
+        with self.assertRaises(OTCSBridgeError) as raised:
+            bridge.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+        self.clock.advance(seconds=120)
+        self.assertEqual(bridge.recover(*key)["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (1, 1))
 
 
 if __name__ == "__main__":

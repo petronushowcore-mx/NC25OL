@@ -199,7 +199,7 @@ def live_surface() -> dict:
         declaration,
         signing_key=b"synthetic-reference-signing-key",
         clock=FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc)),
-    )
+        runtime_mode="demonstration")
     engine.activate(
         declaration["governance"]["approval_owner_id"],
         "evidence://synthetic/declaration-activation",
@@ -887,7 +887,7 @@ def _adapter_fixture(evidence_resolver=None, control_resolver=None):
         clock=FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc)),
         evidence_resolver=evidence_resolver,
         control_resolver=control_resolver,
-    )
+        runtime_mode="demonstration")
     return UniversalConnectionHttpAdapter(engine), grant, intent, evidence
 
 

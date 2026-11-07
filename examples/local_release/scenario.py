@@ -95,7 +95,7 @@ class DocumentSession:
             resolved['intent_id'] = intent['intent_id']
             return resolved
         return UniversalConnectionLedger(self.profile, self.declaration, self.signing_key, clock=self.clock,
-            state_path=self.path / 'ledger.sqlite', evidence_resolver=evidence, control_resolver=controls)
+            state_path=self.path / 'ledger.sqlite', evidence_resolver=evidence, control_resolver=controls, runtime_mode="demonstration")
 
     def activate(self):
         self.engine.activate(self.declaration['governance']['approval_owner_id'],

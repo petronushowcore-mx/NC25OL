@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,13 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
+# Frozen public literals: the exporter emits V2, and the reader still reads V1.
+V1 = "nc25ol-observer-export/v1"
+V2 = "nc25ol-observer-export/v2"
 
 from nc25_universal_ledger import (  # noqa: E402
     ContractViolation,
+    DeclarationLineage,
     Ed25519DetachedSigner,
     FixedClock,
     IntegrityViolation,
@@ -31,8 +36,15 @@ from nc25_universal_ledger import (  # noqa: E402
     build_observer_export,
     canonical_json,
     load_json,
+    sha256_hex,
+    utc_text,
 )
-from nc25ol_reader import ReaderError, main, verify_export  # noqa: E402
+from nc25ol_reader import (  # noqa: E402
+    ReaderError,
+    main,
+    verify_export,
+    verify_extension,
+)
 
 
 class ReaderTests(unittest.TestCase):
@@ -57,7 +69,7 @@ class ReaderTests(unittest.TestCase):
             cls.declaration,
             signing_key=b"synthetic-reference-signing-key",
             clock=FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        )
+            runtime_mode="demonstration")
         cls.engine.activate(
             cls.declaration["governance"]["approval_owner_id"],
             "evidence://synthetic/declaration-activation",
@@ -97,6 +109,92 @@ class ReaderTests(unittest.TestCase):
             cls.engine, cls.signer, actor_scope=ROLE_ARCHITECT
         )
         cls.pin = cls.bundle["public_key"]["fingerprint_sha256"]
+        cls.bound_grant, cls.bound_intent = bound_grant, bound_intent
+        cls.revoking_engine = cls.revoking_ledger()
+        cls.revoked_bundle = build_observer_export(
+            cls.revoking_engine, cls.signer, actor_scope=ROLE_ARCHITECT
+        )
+
+    @classmethod
+    def later_intent(cls, name: str) -> tuple[dict, dict]:
+        """Another intent under the fixture grant, with identifiers of its own."""
+        intent = copy.deepcopy(cls.bound_intent)
+        intent["intent_id"] = "synthetic-intent-reader-" + name
+        intent["idempotency_key"] = "synthetic-idempotency-reader-" + name
+        evidence = copy.deepcopy(cls.evidence)
+        evidence["intent_id"] = intent["intent_id"]
+        return intent, evidence
+
+    @classmethod
+    def allow_and_commit(
+        cls, engine: UniversalConnectionLedger, intent: dict, evidence: dict
+    ) -> None:
+        result = engine.evaluate_intent(intent, evidence, actor_scope="nc25.operator")
+        if result["disposition"] != "ALLOW":
+            raise AssertionError("live engine did not authorize the fixture intent")
+        engine.commit_execution(
+            {
+                "message_type": "execution_request",
+                "permit_hash": result["permit_hash"],
+                "connector_id": intent["connector_id"],
+                "binding": intent["binding"],
+                "state_anchor_hash": intent["state_anchor_hash"],
+                "outcome": "COMMITTED",
+                "downstream_receipt_hash": "9" * 64,
+                "committed_at": utc_text(engine.clock.now()),
+            },
+            actor_scope="nc25.executor", route_permit_hash=result["permit_hash"],
+        )
+
+    @classmethod
+    def revoke_fixture_grant(cls, engine: UniversalConnectionLedger) -> None:
+        engine.revoke_grant(
+            {
+                "message_type": "authority_revocation",
+                "grant_id": cls.bound_grant["grant_id"],
+                "declaration_hash": engine.declaration_hash,
+                "revoked_at": utc_text(engine.clock.now()),
+                "revoked_by": cls.declaration["governance"]["authority_issuer_id"],
+                "reason_code": "COMPROMISED",
+                "evidence_ref": "evidence://synthetic/grant-revocation",
+            },
+            actor_scope="nc25.governance",
+        )
+
+    @classmethod
+    def new_ledger(
+        cls, clock: FixedClock, state_path: Path | None = None
+    ) -> UniversalConnectionLedger:
+        return UniversalConnectionLedger(
+            cls.profile, cls.declaration,
+            signing_key=b"synthetic-reference-signing-key",
+            clock=clock, state_path=state_path,
+            runtime_mode="demonstration")
+
+    @classmethod
+    def activate_with_grant(cls, engine: UniversalConnectionLedger) -> None:
+        engine.activate(
+            cls.declaration["governance"]["approval_owner_id"],
+            "evidence://synthetic/declaration-activation",
+            actor_scope="nc25.governance",
+        )
+        engine.issue_grant(cls.bound_grant, actor_scope="nc25.governance")
+
+    @classmethod
+    def revoking_ledger(cls) -> UniversalConnectionLedger:
+        """Authorize and commit, revoke the grant, then refuse a later intent."""
+        clock = FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc))
+        engine = cls.new_ledger(clock)
+        cls.activate_with_grant(engine)
+        cls.allow_and_commit(engine, *cls.later_intent("before-revocation"))
+        clock.advance(seconds=5)
+        cls.revoke_fixture_grant(engine)
+        clock.advance(seconds=5)
+        intent, evidence = cls.later_intent("after-revocation")
+        refusal = engine.evaluate_intent(intent, evidence, actor_scope="nc25.operator")
+        if refusal["message_code"] != "EXECUTION_DENIED":
+            raise AssertionError("live engine did not refuse under the revoked grant")
+        return engine
 
     def assert_refused(self, bundle: dict, expected: str) -> None:
         with self.assertRaises(ReaderError) as caught:
@@ -107,9 +205,14 @@ class ReaderTests(unittest.TestCase):
         result = verify_export(self.bundle, expected_fingerprint=self.pin)
         self.assertTrue(result["verified"])
         self.assertTrue(result["signature_valid"])
+        self.assertEqual(result["format"], V2)
         self.assertEqual(result["authorized"], 1)
         self.assertEqual(result["executed"], 1)
         self.assertEqual(result["refused_by_code"], {"EXECUTION_DENIED": 1})
+        # A v2 result always carries the governance counts, here without any.
+        self.assertEqual(
+            (result["revoked_grants"], result["superseded_declarations"]), (0, 0)
+        )
         self.assertEqual(
             [event["record"]["message_code"] for event in self.bundle["events"]],
             ["EXECUTION_AUTHORIZED", "EXECUTION_COMMITTED", "EXECUTION_DENIED"],
@@ -152,7 +255,8 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(report["loaded"], [], "the reader process loaded engine modules")
 
     def test_format_and_genesis_match_frozen_public_literals(self) -> None:
-        self.assertEqual(self.bundle["format"], "nc25ol-observer-export/v1")
+        self.assertEqual(self.bundle["format"], "nc25ol-observer-export/v2")
+        self.assertEqual(self.revoked_bundle["format"], "nc25ol-observer-export/v2")
         self.assertEqual(self.bundle["events"][0]["previous_hash"], "0" * 64)
 
     def test_unpinned_signature_is_not_authenticated(self) -> None:
@@ -160,13 +264,16 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(result["signature_valid"])
         self.assertFalse(result["verified"])
 
-    def assert_projection_mismatch(self, altered: list[dict]) -> None:
-        with patch.object(self.engine, "observer_projection", return_value=altered):
+    def assert_projection_mismatch(
+        self, altered: list[dict], engine: UniversalConnectionLedger | None = None
+    ) -> None:
+        engine = self.engine if engine is None else engine
+        with patch.object(engine, "observer_projection", return_value=altered):
             with self.assertRaisesRegex(
                 IntegrityViolation, "^OBSERVER_EXPORT_PROJECTION_MISMATCH"
             ):
                 build_observer_export(
-                    self.engine, self.signer, actor_scope=ROLE_ARCHITECT
+                    engine, self.signer, actor_scope=ROLE_ARCHITECT
                 )
 
     def test_equal_length_projection_reorder_refused(self) -> None:
@@ -269,7 +376,7 @@ class ReaderTests(unittest.TestCase):
         )
         engine = UniversalConnectionLedger(
             narrow, declaration, signing_key=b"synthetic-reference-signing-key"
-        )
+        , runtime_mode="demonstration")
         with self.assertRaisesRegex(ContractViolation, "^OBSERVER_EXPORT_FIELDS"):
             build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
 
@@ -300,6 +407,409 @@ class ReaderTests(unittest.TestCase):
         with patch("nc25ol_reader.MAX_EXPORT_BYTES", bound - 1):
             with self.assertRaisesRegex(ContractViolation, "^OBSERVER_EXPORT_BYTE_LIMIT(:|$)"):
                 build_observer_export(self.engine, self.signer, actor_scope=ROLE_ARCHITECT)
+
+    def signed_export(self, records: list[dict], export_format: str | None = None) -> dict:
+        """Chain and sign public records with the test key, as the exporter does.
+
+        The format defaults to the one the exporter emits; V1 builds an export
+        the earlier exporter could have signed.
+        """
+        export_format = self.bundle["format"] if export_format is None else export_format
+        events = []
+        previous = "0" * 64
+        for index, record in enumerate(records):
+            body = {"index": index, "previous_hash": previous, "record": copy.deepcopy(record)}
+            event_hash = hashlib.sha256(canonical_json(body)).hexdigest().upper()
+            events.append({**body, "event_hash": event_hash})
+            previous = event_hash
+        head = {"event_count": len(events), "head_hash": previous}
+        public_key = copy.deepcopy(self.bundle["public_key"])
+        statement = {"format": export_format, "head": head, "public_key": public_key}
+        return {
+            "format": export_format,
+            "events": events,
+            "head": head,
+            "public_key": public_key,
+            "signature": dict(self.signer.sign(canonical_json(statement))),
+        }
+
+    def records(self, bundle: dict | None = None) -> list[dict]:
+        bundle = self.bundle if bundle is None else bundle
+        return [copy.deepcopy(event["record"]) for event in bundle["events"]]
+
+    def test_signed_helper_reproduces_the_exporter(self) -> None:
+        self.assertEqual(self.signed_export(self.records()), self.bundle)
+
+    def test_signed_commit_without_earlier_authorization_refused(self) -> None:
+        records = self.records()
+        records[0]["subject_ref"] = "a-different-subject"
+        self.assert_refused(
+            self.signed_export(records), "RECORD_COMMIT_WITHOUT_AUTHORIZATION"
+        )
+        commit_first = [records[1], records[0], records[2]]
+        commit_first[1]["subject_ref"] = commit_first[0]["subject_ref"]
+        self.assert_refused(
+            self.signed_export(commit_first), "RECORD_COMMIT_WITHOUT_AUTHORIZATION"
+        )
+
+    def test_later_honest_export_extends_retained_export(self) -> None:
+        later = self.records() + [{
+            "channel": "REFUSAL",
+            "message_code": "HUMAN_REVIEW_REQUIRED",
+            "event_time": "2026-08-01T10:00:05Z",
+            "subject_ref": "synthetic-intent-reader-later",
+        }]
+        result = verify_extension(
+            self.bundle, self.signed_export(later), expected_fingerprint=self.pin
+        )
+        self.assertTrue(result["extends_previous"])
+        self.assertEqual(
+            (result["previous_event_count"], result["event_count"]), (3, 4)
+        )
+        same = verify_extension(self.bundle, self.bundle, expected_fingerprint=self.pin)
+        self.assertTrue(same["extends_previous"])
+
+    def test_forked_later_export_refused(self) -> None:
+        forked = self.records()
+        forked[2]["subject_ref"] = "a-subject-after-a-rollback"
+        forked.append(copy.deepcopy(forked[2]))
+        later = self.signed_export(forked)
+        self.assertTrue(verify_export(later, expected_fingerprint=self.pin)["verified"])
+        with self.assertRaises(ReaderError) as caught:
+            verify_extension(self.bundle, later, expected_fingerprint=self.pin)
+        self.assertEqual(caught.exception.code, "EXTENSION_FORKS_PREVIOUS")
+
+    def test_shorter_later_export_refused(self) -> None:
+        shorter = self.signed_export(self.records()[:2])
+        with self.assertRaises(ReaderError) as caught:
+            verify_extension(self.bundle, shorter, expected_fingerprint=self.pin)
+        self.assertEqual(caught.exception.code, "EXTENSION_SHORTER_THAN_PREVIOUS")
+
+    def test_extension_requires_the_pinned_key_on_both_exports(self) -> None:
+        foreign = Ed25519DetachedSigner.generate("another-export-key")
+        other = build_observer_export(self.engine, foreign, actor_scope=ROLE_ARCHITECT)
+        with self.assertRaises(ReaderError) as caught:
+            verify_extension(other, self.bundle, expected_fingerprint=self.pin)
+        self.assertEqual(caught.exception.code, "KEY_UNEXPECTED")
+        with self.assertRaises(ReaderError) as caught:
+            verify_extension(self.bundle, self.bundle, expected_fingerprint=None)
+        self.assertEqual(caught.exception.code, "EXPECTED_FINGERPRINT_INVALID")
+
+    def test_cli_previous_export_check(self) -> None:
+        reader = Path(os.environ.get(
+            "NC25_READER_MUTANT", str(ROOT / "sdk" / "python" / "nc25ol_reader.py")
+        ))
+        forked = self.records()
+        forked[2]["subject_ref"] = "a-subject-after-a-rollback"
+        with tempfile.TemporaryDirectory(prefix="reader-extension-") as folder:
+            previous = Path(folder) / "previous.json"
+            previous.write_bytes(canonical_json(self.bundle))
+            fork = Path(folder) / "fork.json"
+            fork.write_bytes(canonical_json(self.signed_export(forked)))
+            for current, status, code in ((previous, 0, None), (fork, 2, "EXTENSION_FORKS_PREVIOUS")):
+                with self.subTest(current=current.name):
+                    done = subprocess.run(
+                        [sys.executable, "-B", str(reader), str(current),
+                         "--expect-fingerprint", self.pin, "--previous", str(previous)],
+                        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=30, check=False,
+                    )
+                    self.assertEqual(done.returncode, status, done.stderr)
+                    payload = json.loads(done.stdout)
+                    if code is None:
+                        self.assertTrue(payload["extends_previous"])
+                    else:
+                        self.assertEqual(payload["code"], code)
+
+    def test_v1_export_still_verifies_under_v1_rules(self) -> None:
+        # An export signed by the earlier v1 exporter stays readable. Without a
+        # governance event the two formats chain the same records to the same
+        # hashes; only the signed statement names another format.
+        v1 = self.signed_export(self.records(), V1)
+        self.assertEqual(
+            [event["event_hash"] for event in v1["events"]],
+            [event["event_hash"] for event in self.bundle["events"]],
+        )
+        result = verify_export(v1, expected_fingerprint=self.pin)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["format"], V1)
+        self.assertEqual(
+            (result["authorized"], result["executed"], result["refused_by_code"]),
+            (1, 1, {"EXECUTION_DENIED": 1}),
+        )
+        # v1 projects no governance event, so its result claims no count of one.
+        self.assertNotIn("revoked_grants", result)
+        self.assertNotIn("superseded_declarations", result)
+        # The format is signed: relabelling an export without the key fails at
+        # the signature, and a label the reader does not know fails at once.
+        relabelled = copy.deepcopy(self.bundle)
+        relabelled["format"] = V1
+        self.assert_refused(relabelled, "HEAD_SIGNATURE_INVALID")
+        relabelled["format"] = "nc25ol-observer-export/v3"
+        self.assert_refused(relabelled, "FORMAT_UNSUPPORTED")
+
+    def test_live_revocation_is_projected_as_a_governance_record(self) -> None:
+        records = self.records(self.revoked_bundle)
+        grant_id = self.bound_grant["grant_id"]
+        revocations = [
+            event for event in self.revoking_engine.ledger.events_copy()
+            if event["event_type"] == "AUTHORITY_REVOKED"
+        ]
+        self.assertEqual([event["subject_ref"] for event in revocations], [grant_id])
+        # In chain order: after the commit it follows, before the refusal it causes.
+        self.assertEqual(
+            [(record["channel"], record["message_code"], record["subject_ref"])
+             for record in records],
+            [
+                ("OUTPUT", "EXECUTION_AUTHORIZED", "synthetic-intent-reader-before-revocation"),
+                ("OUTPUT", "EXECUTION_COMMITTED", "synthetic-intent-reader-before-revocation"),
+                ("GOVERNANCE", "AUTHORITY_REVOKED", grant_id),
+                ("REFUSAL", "EXECUTION_DENIED", "synthetic-intent-reader-after-revocation"),
+            ],
+        )
+        self.assertEqual(records[2]["event_time"], revocations[0]["event_time"])
+        result = verify_export(self.revoked_bundle, expected_fingerprint=self.pin)
+        self.assertTrue(result["verified"])
+        self.assertEqual((result["format"], result["event_count"]), (V2, 4))
+        self.assertEqual(
+            (result["revoked_grants"], result["superseded_declarations"]), (1, 0)
+        )
+        self.assertEqual(
+            (result["authorized"], result["executed"], result["refused_by_code"]),
+            (1, 1, {"EXECUTION_DENIED": 1}),
+        )
+        # The observer surface is unchanged: the revocation is an export record only.
+        self.assertEqual(
+            self.revoking_engine.observer_projection(actor_scope=ROLE_ARCHITECT),
+            [
+                {**record, "message_code": "EXECUTION_AUTHORIZED"}
+                if record["message_code"] == "EXECUTION_COMMITTED" else record
+                for record in records if record["channel"] != "GOVERNANCE"
+            ],
+        )
+
+    def test_projection_guard_compares_only_rows_with_a_counterpart(self) -> None:
+        # The governance row has no observer counterpart and is left out of the
+        # comparison; the rows on both sides of it are still compared in order.
+        original = self.revoking_engine.observer_projection(actor_scope=ROLE_ARCHITECT)
+        self.assertEqual(len(original), 3)
+        with patch.object(
+            self.revoking_engine, "observer_projection",
+            return_value=copy.deepcopy(original),
+        ):
+            self.assertEqual(
+                build_observer_export(
+                    self.revoking_engine, self.signer, actor_scope=ROLE_ARCHITECT
+                ),
+                self.revoked_bundle,
+            )
+        substituted = copy.deepcopy(original)
+        substituted[2]["subject_ref"] = "substituted-public-subject"
+        self.assert_projection_mismatch(substituted, self.revoking_engine)
+        reordered = copy.deepcopy([original[0], original[2], original[1]])
+        self.assert_projection_mismatch(reordered, self.revoking_engine)
+
+    def test_v1_export_with_a_governance_record_refused(self) -> None:
+        records = self.records(self.revoked_bundle)
+        self.assertEqual(self.signed_export(records), self.revoked_bundle)
+        self.assert_refused(self.signed_export(records, V1), "RECORD_DECISION_INVALID")
+
+    def test_v2_unknown_governance_pair_refused(self) -> None:
+        records = self.records(self.revoked_bundle)
+        for channel, code in (
+            ("GOVERNANCE", "AUTHORITY_GRANTED"),
+            ("GOVERNANCE", "DECLARATION_ACTIVATED"),
+            ("GOVERNANCE", "EXECUTION_DENIED"),
+            ("OUTPUT", "AUTHORITY_REVOKED"),
+            ("REFUSAL", "DECLARATION_SUPERSEDED"),
+        ):
+            with self.subTest(channel=channel, code=code):
+                changed = copy.deepcopy(records)
+                changed[2].update(channel=channel, message_code=code)
+                self.assert_refused(self.signed_export(changed), "RECORD_DECISION_INVALID")
+
+    def test_v2_counts_each_governance_code(self) -> None:
+        # Signed here so both governance codes sit in one export; a live
+        # DECLARATION_SUPERSEDED export is in test_live_supersession_is_exported.
+        records = self.records(self.revoked_bundle) + [{
+            "channel": "GOVERNANCE",
+            "message_code": "DECLARATION_SUPERSEDED",
+            "event_time": self.revoked_bundle["events"][-1]["record"]["event_time"],
+            "subject_ref": self.declaration["declaration_id"],
+        }]
+        result = verify_export(self.signed_export(records), expected_fingerprint=self.pin)
+        self.assertEqual(result["event_count"], 5)
+        self.assertEqual(
+            (result["revoked_grants"], result["superseded_declarations"]), (1, 1)
+        )
+        self.assertEqual(
+            (result["authorized"], result["executed"], result["refused_by_code"]),
+            (1, 1, {"EXECUTION_DENIED": 1}),
+        )
+
+    def test_live_supersession_is_exported(self) -> None:
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        engine = UniversalConnectionLedger(
+            self.profile,
+            self.declaration,
+            signing_key=b"synthetic-reference-signing-key",
+            clock=FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc)),
+            lineage=lineage,
+            runtime_mode="demonstration")
+        engine.activate(
+            self.declaration["governance"]["approval_owner_id"],
+            "evidence://synthetic/declaration-activation",
+            actor_scope="nc25.governance",
+        )
+        successor = copy.deepcopy(engine.declaration)
+        successor["declaration_version"] = "9.0.0"
+        successor["revision"] = {
+            "revision_index": 1,
+            "predecessor_declaration_hash": engine.declaration_hash,
+            "revision_budget": engine.declaration["revision"]["revision_budget"],
+        }
+        closed = engine.close_for_revision(sha256_hex(successor), actor_scope="nc25.governance")
+        export = build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
+        records = self.records(export)
+        self.assertEqual(
+            [(record["channel"], record["message_code"], record["subject_ref"]) for record in records],
+            [("GOVERNANCE", "DECLARATION_SUPERSEDED", self.declaration["declaration_id"])],
+        )
+        supersession = [
+            event for event in engine.ledger.events_copy()
+            if event["event_type"] == "DECLARATION_SUPERSEDED"
+        ]
+        self.assertEqual(records[0]["event_time"], supersession[0]["event_time"])
+        self.assertEqual(supersession[0]["payload"]["carried_capacity"], closed["carried_capacity"])
+        result = verify_export(export, expected_fingerprint=self.pin)
+        self.assertTrue(result["verified"])
+        self.assertEqual(
+            (result["revoked_grants"], result["superseded_declarations"]), (0, 1)
+        )
+
+    def test_commit_invariant_ignores_governance_records(self) -> None:
+        # A governance record names a grant or a declaration. Even under an
+        # identifier equal to an intent's, it is neither a commit...
+        authorized, committed, denied = self.records()
+        governance = {
+            "channel": "GOVERNANCE",
+            "message_code": "AUTHORITY_REVOKED",
+            "event_time": authorized["event_time"],
+            "subject_ref": authorized["subject_ref"],
+        }
+        result = verify_export(
+            self.signed_export([authorized, governance, committed, denied]),
+            expected_fingerprint=self.pin,
+        )
+        self.assertEqual(
+            (result["authorized"], result["executed"], result["revoked_grants"]),
+            (1, 1, 1),
+        )
+        # ...nor an authorization.
+        self.assert_refused(
+            self.signed_export([governance, committed]),
+            "RECORD_COMMIT_WITHOUT_AUTHORIZATION",
+        )
+
+    def test_extension_across_formats_refused(self) -> None:
+        # Signed as v1, the same records chain to the same hashes as the v2
+        # bundle, so only the format differs, and the reader still will not
+        # compare: once a governance event exists the two formats chain
+        # different record sequences.
+        v1 = self.signed_export(self.records(), V1)
+        self.assertEqual(
+            verify_extension(v1, v1, expected_fingerprint=self.pin)["format"], V1
+        )
+        for previous, current in ((v1, self.bundle), (self.bundle, v1)):
+            with self.subTest(previous=previous["format"], current=current["format"]):
+                with self.assertRaises(ReaderError) as caught:
+                    verify_extension(previous, current, expected_fingerprint=self.pin)
+                self.assertEqual(caught.exception.code, "EXTENSION_FORMAT_MISMATCH")
+        reader = Path(os.environ.get(
+            "NC25_READER_MUTANT", str(ROOT / "sdk" / "python" / "nc25ol_reader.py")
+        ))
+        with tempfile.TemporaryDirectory(prefix="reader-extension-format-") as folder:
+            previous_path = Path(folder) / "previous-v1.json"
+            previous_path.write_bytes(canonical_json(v1))
+            current_path = Path(folder) / "current-v2.json"
+            current_path.write_bytes(canonical_json(self.bundle))
+            done = subprocess.run(
+                [sys.executable, "-B", str(reader), str(current_path),
+                 "--expect-fingerprint", self.pin, "--previous", str(previous_path)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=30, check=False,
+            )
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["code"], "EXTENSION_FORMAT_MISMATCH")
+
+    def test_cold_start_rollback_of_a_revocation_is_visible(self) -> None:
+        # A genuine older state file restored before a cold start loses only the
+        # grant revocation, and the revoked grant authorizes again; the engine
+        # cannot tell (README, persisted state). An export retained after the
+        # revocation now shows it, because v2 projects the revocation.
+        clock = FixedClock(datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc))
+        with tempfile.TemporaryDirectory(prefix="reader-revocation-rollback-") as folder:
+            state = Path(folder) / "state.sqlite"
+            saved = Path(folder) / "saved"
+            saved.mkdir()
+            engine = self.new_ledger(clock, state)
+            self.activate_with_grant(engine)
+            self.allow_and_commit(engine, *self.later_intent("before-rollback"))
+            del engine
+            for path in Path(folder).glob("state.sqlite*"):
+                shutil.copy2(path, saved / path.name)
+
+            engine = self.new_ledger(clock, state)
+            clock.advance(seconds=5)
+            self.revoke_fixture_grant(engine)
+            retained = build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
+            intent, evidence = self.later_intent("refused-before-rollback")
+            refused = engine.evaluate_intent(intent, evidence, actor_scope="nc25.operator")
+            honest = build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
+            del engine
+            for path in Path(folder).glob("state.sqlite*"):
+                path.unlink()
+            for path in saved.iterdir():
+                shutil.copy2(path, Path(folder) / path.name)
+
+            engine = self.new_ledger(clock, state)
+            clock.advance(seconds=5)
+            restored = build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
+            intent, evidence = self.later_intent("allowed-after-rollback")
+            allowed = engine.evaluate_intent(intent, evidence, actor_scope="nc25.operator")
+            rolled_back = build_observer_export(engine, self.signer, actor_scope=ROLE_ARCHITECT)
+            del engine
+        self.assertEqual(
+            (refused["disposition"], allowed["disposition"]), ("REFUSAL", "ALLOW")
+        )
+        self.assertEqual(
+            [record["message_code"] for record in self.records(retained)],
+            ["EXECUTION_AUTHORIZED", "EXECUTION_COMMITTED", "AUTHORITY_REVOKED"],
+        )
+        self.assertTrue(
+            verify_extension(retained, honest, expected_fingerprint=self.pin)["extends_previous"]
+        )
+        for later, code in (
+            (restored, "EXTENSION_SHORTER_THAN_PREVIOUS"),
+            (rolled_back, "EXTENSION_FORKS_PREVIOUS"),
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(verify_export(later, expected_fingerprint=self.pin)["verified"])
+                with self.assertRaises(ReaderError) as caught:
+                    verify_extension(retained, later, expected_fingerprint=self.pin)
+                self.assertEqual(caught.exception.code, code)
+
+        # The same two ledgers under the v1 projection, which has no governance
+        # record: the rolled-back export extends the retained one. That was the gap.
+        def as_v1(bundle: dict) -> dict:
+            return self.signed_export(
+                [record for record in self.records(bundle) if record["channel"] != "GOVERNANCE"],
+                V1,
+            )
+
+        self.assertTrue(verify_extension(
+            as_v1(retained), as_v1(rolled_back), expected_fingerprint=self.pin
+        )["extends_previous"])
 
 if __name__ == "__main__":
     unittest.main()

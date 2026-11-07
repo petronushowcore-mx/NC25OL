@@ -22,15 +22,15 @@
       "id": "CORE-EFFECT-SPACE",
       "source_lines": "389-404, 542-552",
       "core_object": "Admissibility relation, action alphabet, and structural effect-space",
-      "universal_use": "Typed action, effect, and forbidden-effect declarations in every profile.",
-      "constraint": "Action, admissible subset, effect class, and forbidden effect remain distinct types."
+      "universal_use": "Typed action and effect declarations in every profile; a forbidden action, effect or target is expressed by omission from the declaration's admissible scope, and a forbidden condition within an admitted action by a hard-block or manual-review flag.",
+      "constraint": "Action, admissible subset, and effect class remain distinct types. The package has no distinct forbidden-effect type; that obligation of the core remains with the core."
     },
     {
       "id": "A28-HISTORY",
       "source_lines": "1174-1184",
       "core_object": "Axiom 28 and Structural Exclusion vs Runtime Enforcement",
-      "universal_use": "History and state anchors on every intent and permit.",
-      "constraint": "A restored operational state does not erase structural history. The reference SQLite guard protects history and terminal facts already observed by a running instance. It cannot detect a genuine older snapshot restored before a cold start; meeting the history requirement across restarts needs an independent monotonic anchor and restore verification in production storage."
+      "universal_use": "History and state anchors on every intent; the permit seals the state anchor and binds the history anchor only through its request hash. The engine checks the history anchor for form only.",
+      "constraint": "A restored operational state does not erase structural history. Working mode compares the complete state and lineage against a fresh signed independent witness head, refusing cold rollback and terminal-fact loss. Demonstration SQLite protects only facts already observed by that process. Neither mode protects against resetting the trusted witness together with local state; independent storage and restore authority remain deployment obligations."
     },
     {
       "id": "A29-A33-GATE",
@@ -64,8 +64,8 @@
       "id": "A53-A59-REVISION",
       "source_lines": "1687-1837, 5686-6055",
       "core_object": "Revision cost, finite authorized revision, query budget, and Evidence Isolation",
-      "universal_use": "Authorized version change and isolated evidence references.",
-      "constraint": "No unlimited micro-revision and no post-failure rule rescue."
+      "universal_use": "Authorized version change counted in a per-connector revision lineage, and isolated evidence references.",
+      "constraint": "The lineage registry admits only the next revision within the genesis budget, after predecessor closure, carrying at most its remaining structural capacity. Working mode makes that registry mandatory in the witnessed state bundle and refuses a second genesis for the same connector. This finite integer budget is not the core's strictly descending Lyapunov functional. Demonstration mode may omit the registry; changing the trusted connector identity or resetting the witness is outside the guarantee."
     },
     {
       "id": "A60-A61-BUDGET",
@@ -85,15 +85,15 @@
       "id": "T67-HALT",
       "source_lines": "7057-7148",
       "core_object": "Enforcement Necessity for Coordination Invariants",
-      "universal_use": "Commit guard with halt authority and append-only local state.",
-      "constraint": "A detector without halt authority does not prevent propagation."
+      "universal_use": "Commit guard and authenticated local state. Profile-seal, declaration-seal and event-chain failures are rechecked on operations. Working mode additionally refuses operations when protected state and the fresh witness disagree or the witness is unavailable. Permit-level integrity failures refuse the call that meets them; there is no general persistent halt latch.",
+      "constraint": "A detector without halt authority does not prevent propagation. For permit-level integrity failures the reference is such a detector; halting the instance is a production duty."
     },
     {
       "id": "T69-BIFURCATION",
       "source_lines": "7374-7468",
       "core_object": "Gate Bifurcation",
       "universal_use": "Permit/refusal witness without direct gate geometry or reason-code exposure.",
-      "constraint": "The connector receives only a coarse disposition. A production adapter must rate-limit distinct probes of that unavoidable decision bit per connector and alert on systematic boundary-seeking sequences."
+      "constraint": "The connector receives only a coarse disposition. A production adapter must rate-limit distinct probes of that unavoidable decision bit per connector and alert on systematic boundary-seeking sequences. Across time the bit tells a structural refusal from a window refusal, because windows age out and the budget does not; resubmissions count as probes."
     },
     {
       "id": "T98-FRAMEWORK-CORE",
@@ -106,7 +106,7 @@
       "id": "T107-T108-TRANSFER",
       "source_lines": "12995-13065",
       "core_object": "Forgetful Separation, cost-bounded selector, viability-transfer defect, minimal repair",
-      "universal_use": "Explicit profile mapping witness for each domain.",
+      "universal_use": "Explicit profile mapping witness for each domain; its hash binds it to the profile_id and domain_name it witnesses.",
       "constraint": "Connection or API similarity does not license viability transfer."
     },
     {

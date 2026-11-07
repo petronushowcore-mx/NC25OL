@@ -30,10 +30,10 @@ with the pinned `jsonschema` validator before any engine validation or mutation.
 A schema-invalid body receives BODY_SCHEMA with its field path; domain checks
 run only after the body satisfies its schema. If the
 validator, its date-time checker or packaged schemas are unavailable, POST requests fail closed. The engine it
-wraps is standard-library on every default path; only the optional Ed25519
-signers need the pinned `cryptography` wheel. It is a REFERENCE: production
+wraps requires the pinned `cryptography` wheel in working mode for its state
+witness. Explicit HMAC demonstrations can run on the standard library alone. It is a REFERENCE: production
 replaces the scope header with mutual TLS plus scoped OAuth derived from a
-verified workload identity, and adds durable transactional storage.
+verified workload identity, and provisions independent witness storage and durable bridge outboxes.
 """
 
 from __future__ import annotations

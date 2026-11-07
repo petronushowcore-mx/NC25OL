@@ -95,7 +95,7 @@ class Cases(unittest.TestCase):
         profile, declaration, _, _ = bind_fixture(*(raw[k] for k in ('profile', 'declaration', 'grant', 'intent')))
         return UniversalConnectionLedger(profile, declaration, b'synthetic-observation-key-32-bytes',
             clock=FixedClock(datetime(2026, 8, 1, 10, tzinfo=timezone.utc)),
-            state_path=self.folder/'ledger.sqlite')
+            state_path=self.folder/'ledger.sqlite', runtime_mode="demonstration")
 
     def session(self, engine=None, nonce='1'*64):
         if not hasattr(self, 'snapshot_mock'):

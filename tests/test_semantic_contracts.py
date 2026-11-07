@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import sqlite3
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +15,7 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 from nc25_universal_ledger import (  # noqa: E402
     CORE_ANCHOR,
     ContractViolation,
+    DeclarationLineage,
     FixedClock,
     IntegrityViolation,
     UniversalConnectionLedger,
@@ -71,6 +74,73 @@ class SemanticContractTests(unittest.TestCase):
         changed["mapping_witness"]["method"] += " Tampered."
         with self.assertRaisesRegex(IntegrityViolation, "^WITNESS_HASH_MISMATCH(:|$)"):
             validate_profile(changed)
+
+    def test_witness_is_bound_to_its_profile(self) -> None:
+        # Transfer by similarity in its most literal form: a profile for another
+        # domain that reuses the action and effect identifiers and carries the
+        # banking witness unchanged. Before 01.09.04 the witness hash covered the
+        # witness alone and this profile validated.
+        for field, value in (
+            ("profile_id", "insurance.claims.v1"),
+            ("domain", {**self.profile["domain"], "domain_name": "Insurance claims payout"}),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(self.profile)
+                changed[field] = value
+                with self.assertRaisesRegex(IntegrityViolation, "^WITNESS_HASH_MISMATCH(:|$)"):
+                    validate_profile(changed)
+
+    def test_effectful_action_cannot_be_free(self) -> None:
+        changed = copy.deepcopy(self.profile)
+        for action in changed["action_alphabet"]:
+            if action["action_id"] == "BANK_PAYMENT_POST":
+                action["structural_cost"] = 0
+        with self.assertRaisesRegex(
+            ContractViolation, "^EFFECTFUL_ACTION_ZERO_COST(:|$)"
+        ):
+            validate_profile(changed)
+
+    def test_lineage_registry_configuration_is_refused_by_name(self) -> None:
+        for code, call in (
+            ("LINEAGE_KEY_REQUIRED", lambda: DeclarationLineage(b"")),
+            ("LINEAGE_KEY_REQUIRED", lambda: DeclarationLineage("text-key")),
+            ("LINEAGE_PATH", lambda: DeclarationLineage(b"k", ":memory:")),
+            ("LINEAGE_PATH", lambda: DeclarationLineage(b"k", True)),
+        ):
+            with self.subTest(code=code):
+                with self.assertRaises(ContractViolation) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, code)
+
+    def test_lineage_registry_persists_and_refuses_altered_records(self) -> None:
+        genesis_hash = "A" * 64
+        with tempfile.TemporaryDirectory(prefix="nc25-lineage-") as folder:
+            path = Path(folder) / "lineage.sqlite"
+            first = DeclarationLineage(b"synthetic-lineage-key", path)
+            self.assertEqual(first.admit("synthetic-connector", genesis_hash, 0, 2, None, 500), 500)
+            self.assertEqual(first.close("synthetic-connector", genesis_hash, "B" * 64, 300), 300)
+            reopened = DeclarationLineage(b"synthetic-lineage-key", path)
+            record = reopened.record("synthetic-connector")
+            self.assertEqual(
+                (record["state"], record["successor_declaration_hash"], record["carried_capacity"]),
+                ("CLOSED", "B" * 64, 300),
+            )
+            self.assertEqual(reopened.admit("synthetic-connector", "B" * 64, 1, 2, genesis_hash, 900), 300)
+            with sqlite3.connect(path) as connection:
+                connection.execute(
+                    "UPDATE declaration_lineage SET record_json = replace(record_json, '300', '900')"
+                )
+            with self.assertRaises(IntegrityViolation) as caught:
+                reopened.record("synthetic-connector")
+            self.assertEqual(caught.exception.code, "LINEAGE_MAC_FAILURE")
+            text, mac = reopened._seal({"connector_id": "synthetic-connector", "state": "OPEN"})
+            with sqlite3.connect(path) as connection:
+                connection.execute(
+                    "UPDATE declaration_lineage SET record_json = ?, record_mac = ?", (text, mac)
+                )
+            with self.assertRaises(IntegrityViolation) as caught:
+                reopened.record("synthetic-connector")
+            self.assertEqual(caught.exception.code, "LINEAGE_SHAPE")
 
     def test_witness_must_cover_every_action(self) -> None:
         changed = copy.deepcopy(self.profile)
@@ -155,7 +225,7 @@ class SemanticContractTests(unittest.TestCase):
             clock=FixedClock(
                 datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
             ),
-        )
+            runtime_mode="demonstration")
         engine.activate(
             "synthetic-approval-owner",
             "evidence://synthetic/declaration-activation",
@@ -223,7 +293,7 @@ class SemanticContractTests(unittest.TestCase):
             clock=FixedClock(
                 datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
             ),
-        )
+            runtime_mode="demonstration")
         engine.activate(
             "synthetic-approval-owner",
             "evidence://synthetic/declaration-activation",

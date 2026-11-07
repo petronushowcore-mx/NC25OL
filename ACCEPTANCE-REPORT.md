@@ -1,8 +1,8 @@
 # NC25OL Acceptance Report
 
-Version: `01.09.03`
+Version: `01.09.04`
 
-Verification date: `2026-11-01 UTC`
+Verification date: `2026-11-07 UTC`
 
 Status: `PASS`
 
@@ -17,18 +17,20 @@ python -B tests/run_acceptance.py
 Required terminal result:
 
 ```text
-ACCEPTANCE_STEPS=9/9 PASS
+ACCEPTANCE_STEPS=11/11 PASS
 ```
 
 | Gate | Recorded result |
 |---|---:|
-| Functional behavior across all three reference profiles | `111/111 PASS` |
-| Semantic contracts | `15/15 PASS` |
+| Functional behavior across all three reference profiles | `123/123 PASS` |
+| Semantic contracts | `19/19 PASS` |
 | Named safety mutations | `51/51 PASS` |
 | JSON Schema and OpenAPI conformance | `65/65 PASS` |
 | Declaration field census | `11/11 PASS` |
-| Contract regression cases | `131/131 PASS` |
-| OTCS bridge behaviour and refusal vocabulary | `71/71 PASS` |
+| Contract regression cases | `133/133 PASS` |
+| OTCS bridge behaviour and refusal vocabulary | `85/85 PASS` |
+| Independent state witness and recovery | `25/25 PASS` |
+| State-witness causal mutations | `18/18 PASS` |
 | Failure-surface ratchet | `1/1 PASS` |
 | Package integrity checks | `69/69 PASS` |
 
@@ -57,9 +59,9 @@ fail-closed behavior.
 ## Bound bytes
 
 This report was generated for one exact tree. The manifest entries it
-certifies, every entry except this report, digest to `56502F7AE9391FC5FCBFFC067899A5EFA231386EFC75F1E9C1A67B11DDE3FB3C`
+certifies, every entry except this report, digest to `EA71F9BE8E548BE05BDC2A898D86263FA31AB2D932D7018314F283EE9589E220`
 as path-ordered (path, SHA-256, byte length) triples; the specification
-document the geometry below describes has SHA-256 `E0F56769F6C33855DCFFEB084F3FD2CC82F11ACEF6CE6826BEBBED215C488F76`.
+document the geometry below describes has SHA-256 `0AFD2D3862CB4B17AE2EE280AF78962C8B17CE4CC6E89975549C40A10121AD42`.
 The package verifier recomputes both from the shipped bytes and refuses
 this report when either differs.
 
@@ -73,7 +75,7 @@ verification passed.
 
 The core is not shipped with this package, so a run without it reports
 `PACKAGE_CHECKS=64/64` and `EXTERNAL_SOURCE_CHECKS=NOT_RUN` while the
-overall verdict stays `ACCEPTANCE_STEPS=9/9 PASS`. The package-integrity figure
+overall verdict stays `ACCEPTANCE_STEPS=11/11 PASS`. The package-integrity figure
 recorded in the table above is the release configuration, with the bound
 local core file supplied through `NC25_SOURCES_ROOT`. This revision
 is not part of the public deposit; the DOI identifies the core line,
@@ -82,11 +84,11 @@ not the availability of this exact file.
 ## Failure-surface figures
 
 The failure-surface step measured, for the exact bytes this report
-certifies: 294 engine refusal codes and 18 wire error codes in the
-closed world; raise and helper-emission points all=655, static=619, dynamic=36;
-292 engine refusal codes constructed and 292 witnessed during the
+certifies: 340 engine refusal codes and 18 wire error codes in the
+closed world; raise and helper-emission points all=764, static=714, dynamic=50;
+338 engine refusal codes constructed and 338 witnessed during the
 recorded run; 2 codes unwitnessed; 0 codes re-emitted by the
-translation site belonging to neither vocabulary; and 73 OTCS bridge refusal codes in a closed world of their own. Each figure is a property
+translation site belonging to neither vocabulary; and 77 OTCS bridge refusal codes in a closed world of their own. Each figure is a property
 of the named procedure recorded in the baseline, not of the engine in the
 abstract, and the committed baseline is a no-growth debt ratchet, not a
 completeness claim.
@@ -97,7 +99,7 @@ completeness claim.
 shipped deterministic builder; with the locked dependencies its bytes
 reproduce on any operating system under the same Python and zlib.
 Its headless LibreOffice PDF render contains
-23 pages and uses 1 page geometry. The machine-readable
+25 pages and uses 1 page geometry. The machine-readable
 geometry gate reported `GREEN`, 0 hard findings, and
 0 non-blocking warnings. Both counts come from the automated geometry
 audit, which runs outside the package, and cover only the issue classes that audit checks.

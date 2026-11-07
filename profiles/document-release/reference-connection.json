@@ -110,7 +110,7 @@
         "DOCUMENT_STATE_MUTATION",
         "NO_EFFECT"
       ],
-      "witness_hash": "B2D6C3EE0FF57105E276E695A999901A4637A935964EC6245B373F4801547214"
+      "witness_hash": "764AE05FA69878CB14859975670011F417F4A2B2A931F204F55D4FF3C540CEA1"
     },
     "roles": {
       "governance_scope": "nc25.governance",
@@ -174,7 +174,7 @@
     "profile_binding": {
       "profile_id": "document.release.reference.v1",
       "profile_version": "1.2.0",
-      "profile_hash": "A320B14B3759BB9BD93088DBBCF4965FD92ABA1DE824A246C4869F3551FD7F1E"
+      "profile_hash": "49C9D50231EC0555412BC63D9D42571A986F0E9990A3BF05F3D6C47CE1BE2D52"
     },
     "connector": {
       "connector_id": "synthetic-document-release-connector"
@@ -212,6 +212,11 @@
     "structural_budget": {
       "capacity": 400
     },
+    "revision": {
+      "revision_index": 0,
+      "predecessor_declaration_hash": null,
+      "revision_budget": 3
+    },
     "resource_limits": [
       {
         "resource_id": "document_units",
@@ -236,7 +241,7 @@
     },
     "mapping_witness_binding": {
       "witness_id": "document-release-reference-witness-v1",
-      "witness_hash": "B2D6C3EE0FF57105E276E695A999901A4637A935964EC6245B373F4801547214"
+      "witness_hash": "764AE05FA69878CB14859975670011F417F4A2B2A931F204F55D4FF3C540CEA1"
     }
   },
   "grant": {
@@ -247,10 +252,10 @@
     "binding": {
       "profile_id": "document.release.reference.v1",
       "profile_version": "1.2.0",
-      "profile_hash": "A320B14B3759BB9BD93088DBBCF4965FD92ABA1DE824A246C4869F3551FD7F1E",
+      "profile_hash": "49C9D50231EC0555412BC63D9D42571A986F0E9990A3BF05F3D6C47CE1BE2D52",
       "declaration_id": "synthetic.document.release.connection",
       "declaration_version": "1.2.0",
-      "declaration_hash": "D3342D331E6E118165723996A9065C20D9D9A203BED0DAB8F73C6B225D1EBB6D"
+      "declaration_hash": "39453F68EA1B0CE602AFC1215D5157582AEF274CA39EA84D2240E56AB247E9F2"
     },
     "permitted_action_ids": [
       "DOCUMENT_RELEASE",
@@ -275,10 +280,10 @@
     "binding": {
       "profile_id": "document.release.reference.v1",
       "profile_version": "1.2.0",
-      "profile_hash": "A320B14B3759BB9BD93088DBBCF4965FD92ABA1DE824A246C4869F3551FD7F1E",
+      "profile_hash": "49C9D50231EC0555412BC63D9D42571A986F0E9990A3BF05F3D6C47CE1BE2D52",
       "declaration_id": "synthetic.document.release.connection",
       "declaration_version": "1.2.0",
-      "declaration_hash": "D3342D331E6E118165723996A9065C20D9D9A203BED0DAB8F73C6B225D1EBB6D"
+      "declaration_hash": "39453F68EA1B0CE602AFC1215D5157582AEF274CA39EA84D2240E56AB247E9F2"
     },
     "action_id": "DOCUMENT_RELEASE",
     "target_system_id": "document-sandbox-repository",

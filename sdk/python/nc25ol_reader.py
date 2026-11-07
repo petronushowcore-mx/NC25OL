@@ -1,4 +1,4 @@
-"""Independent verifier for the public NC25OL observer export, version 1.
+"""Independent verifier for the public NC25OL observer export, versions 1 and 2.
 
 This module deliberately does not import the ledger engine. It verifies a
 separate chain of projected public records, not the engine's private ledger.
@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 
-FORMAT = "nc25ol-observer-export/v1"
+FORMAT_V1 = "nc25ol-observer-export/v1"
+# The format the shipped exporter emits; v1 exports remain readable.
+FORMAT_V2 = "nc25ol-observer-export/v2"
 GENESIS = "0" * 64
 MAX_EXPORT_BYTES = 32 * 1024 * 1024
 MAX_EVENTS = 100_000
@@ -28,6 +30,18 @@ _MESSAGE_CHANNELS = {
     "EXECUTION_COMMITTED": "OUTPUT",
     "EXECUTION_DENIED": "REFUSAL",
     "HUMAN_REVIEW_REQUIRED": "REFUSAL",
+}
+# Format v2 also publishes governance records. Their subject_ref is the revoked
+# grant_id or the superseded declaration_id, never an intent identifier.
+GOVERNANCE_CHANNEL = "GOVERNANCE"
+_GOVERNANCE_CHANNELS = {
+    "AUTHORITY_REVOKED": GOVERNANCE_CHANNEL,
+    "DECLARATION_SUPERSEDED": GOVERNANCE_CHANNEL,
+}
+# The only (message_code, channel) pairs each format allows.
+_FORMAT_CHANNELS = {
+    FORMAT_V1: _MESSAGE_CHANNELS,
+    FORMAT_V2: {**_MESSAGE_CHANNELS, **_GOVERNANCE_CHANNELS},
 }
 
 
@@ -78,11 +92,11 @@ def _sha(value: Any) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest().upper()
 
 
-def _record(value: Any) -> dict[str, Any]:
+def _record(value: Any, channels: dict[str, str]) -> dict[str, Any]:
     record = _exact(value, _RECORD_FIELDS, "RECORD_FIELDS_INVALID")
     actual_channel = _text(record["channel"], "RECORD_DECISION_INVALID")
     actual_message = _text(record["message_code"], "RECORD_DECISION_INVALID")
-    if _MESSAGE_CHANNELS.get(actual_message) != actual_channel:
+    if channels.get(actual_message) != actual_channel:
         raise ReaderError("RECORD_DECISION_INVALID")
     _text(record["event_time"], "RECORD_TIME_INVALID")
     _text(record["subject_ref"], "RECORD_SUBJECT_INVALID")
@@ -123,13 +137,19 @@ def verify_export(
 
     A caller must pin expected_fingerprint out of band to authenticate a known
     operator key. Without that pin, this proves only control of the included key.
+    Both formats share every rule except the record pairs they allow. A v2 result
+    also counts the governance records; a v1 result has no such keys, because v1
+    does not project governance events and a zero would claim an absence it cannot
+    show.
     """
     bundle = _exact(
         value, {"format", "events", "head", "public_key", "signature"},
         "EXPORT_FIELDS_INVALID",
     )
-    if bundle["format"] != FORMAT:
+    export_format = bundle["format"]
+    if type(export_format) is not str or export_format not in _FORMAT_CHANNELS:
         raise ReaderError("FORMAT_UNSUPPORTED")
+    channels = _FORMAT_CHANNELS[export_format]
     key, raw_key = _key(bundle["public_key"], expected_fingerprint)
     head = _exact(bundle["head"], {"event_count", "head_hash"}, "HEAD_FIELDS_INVALID")
     count = head["event_count"]
@@ -158,7 +178,7 @@ def verify_export(
     previous = GENESIS
     codes: Counter[str] = Counter()
     for event in events:
-        record = _record(event["record"])
+        record = _record(event["record"], channels)
         _hex(event["previous_hash"], "EVENT_PREVIOUS_HASH_INVALID")
         _hex(event["event_hash"], "EVENT_HASH_INVALID")
         if event["previous_hash"] != previous:
@@ -193,17 +213,18 @@ def verify_export(
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError as exc:
         raise ReaderError("CRYPTO_UNAVAILABLE") from exc
-    statement = {"format": FORMAT, "head": head, "public_key": key}
+    statement = {"format": export_format, "head": head, "public_key": key}
     try:
         Ed25519PublicKey.from_public_bytes(raw_key).verify(
             signature, _canonical(statement)
         )
     except (InvalidSignature, ValueError) as exc:
         raise ReaderError("HEAD_SIGNATURE_INVALID") from exc
-    return {
+    _require_authorized_commits(events)
+    result = {
         "signature_valid": True,
         "verified": expected_fingerprint is not None,
-        "format": FORMAT,
+        "format": export_format,
         "event_count": count,
         "head_hash": previous,
         "key_fingerprint_sha256": key["fingerprint_sha256"],
@@ -213,6 +234,80 @@ def verify_export(
             code: codes[code] for code in ("EXECUTION_DENIED", "HUMAN_REVIEW_REQUIRED")
             if codes[code]
         },
+    }
+    if export_format == FORMAT_V2:
+        result["revoked_grants"] = codes["AUTHORITY_REVOKED"]
+        result["superseded_declarations"] = codes["DECLARATION_SUPERSEDED"]
+    return result
+
+
+def _require_authorized_commits(events: list[dict[str, Any]]) -> None:
+    """Refuse a signed export in which a commit has no earlier authorization.
+
+    The exporter projects a permit issue as EXECUTION_AUTHORIZED and its committed
+    execution as EXECUTION_COMMITTED under the same subject_ref (the intent
+    identifier), and the permit is always issued earlier in the same chain. So in
+    every export the exporter produces, for each subject and at every position, the
+    commits so far never outnumber the authorizations so far. A signed export that
+    breaks this was not produced from one append-only ledger by the shipped
+    exporter. The check runs after the signature, so it reports an inconsistent
+    signed statement, not a forgery. It is a necessary condition only: a key holder
+    who rewrites the projection consistently is not detected by it. Governance
+    records (v2) take no part: their subject_ref names a grant or a declaration,
+    not an intent, so one never counts as an authorization or a commit, even when
+    its identifier happens to equal an intent identifier.
+    """
+    authorized: Counter[str] = Counter()
+    committed: Counter[str] = Counter()
+    for event in events:
+        record = event["record"]
+        if record["channel"] == GOVERNANCE_CHANNEL:
+            continue
+        subject = record["subject_ref"]
+        if record["message_code"] == "EXECUTION_AUTHORIZED":
+            authorized[subject] += 1
+        elif record["message_code"] == "EXECUTION_COMMITTED":
+            committed[subject] += 1
+            if committed[subject] > authorized[subject]:
+                raise ReaderError("RECORD_COMMIT_WITHOUT_AUTHORIZATION")
+
+
+def verify_extension(
+    previous: Any, current: Any, *, expected_fingerprint: str
+) -> dict[str, Any]:
+    """Verify that a later export extends an earlier export of the same key.
+
+    The exporter always rebuilds the projected chain from genesis and has no
+    pagination, so the export of an honestly appended ledger is a prefix extension
+    of every earlier export: the first event_count events are identical and the
+    later chain passes through the earlier head. A retained earlier export is
+    therefore an external record against which a rolled-back or forked private
+    ledger becomes visible, provided the divergence touches a projected event.
+    Format v2 projects grant revocations, so a rollback that removes one is
+    visible between two v2 exports. Ledger events neither format projects (grants,
+    activation, failed or aborted executions) are not covered, nor are permit
+    signing-key revocations, which append no ledger event: a rollback that only
+    removes them is invisible here. Both exports must verify under the same pinned
+    key and carry the same format: the two formats chain different record
+    sequences once a governance event exists, so a comparison across them could
+    not tell a format change from a fork.
+    """
+    if expected_fingerprint is None:
+        raise ReaderError("EXPECTED_FINGERPRINT_INVALID")
+    older = verify_export(previous, expected_fingerprint=expected_fingerprint)
+    newer = verify_export(current, expected_fingerprint=expected_fingerprint)
+    if older["format"] != newer["format"]:
+        raise ReaderError("EXTENSION_FORMAT_MISMATCH")
+    count = older["event_count"]
+    if newer["event_count"] < count:
+        raise ReaderError("EXTENSION_SHORTER_THAN_PREVIOUS")
+    if count and current["events"][count - 1]["event_hash"] != older["head_hash"]:
+        raise ReaderError("EXTENSION_FORKS_PREVIOUS")
+    return {
+        **newer,
+        "extends_previous": True,
+        "previous_event_count": count,
+        "previous_head_hash": older["head_hash"],
     }
 
 
@@ -232,6 +327,21 @@ def _reject_constant(_value: str) -> None:
 def read_export(
     path: str | Path, *, expected_fingerprint: str | None = None
 ) -> dict[str, Any]:
+    return verify_export(
+        _load_export(path), expected_fingerprint=expected_fingerprint
+    )
+
+
+def read_extension(
+    previous_path: str | Path, path: str | Path, *, expected_fingerprint: str
+) -> dict[str, Any]:
+    return verify_extension(
+        _load_export(previous_path), _load_export(path),
+        expected_fingerprint=expected_fingerprint,
+    )
+
+
+def _load_export(path: str | Path) -> Any:
     source = Path(path)
     if source.stat().st_size > MAX_EXPORT_BYTES:
         raise ReaderError("EXPORT_TOO_LARGE")
@@ -249,18 +359,29 @@ def read_export(
         raise
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise ReaderError("JSON_INVALID") from exc
-    return verify_export(value, expected_fingerprint=expected_fingerprint)
+    return value
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
     parser.add_argument("--expect-fingerprint", required=True)
+    parser.add_argument(
+        "--previous", type=Path,
+        help="an earlier export of the same key and format that this export must extend",
+    )
     args = parser.parse_args()
     try:
-        print(json.dumps(read_export(
-            args.export, expected_fingerprint=args.expect_fingerprint
-        ), sort_keys=True))
+        if args.previous is None:
+            result = read_export(
+                args.export, expected_fingerprint=args.expect_fingerprint
+            )
+        else:
+            result = read_extension(
+                args.previous, args.export,
+                expected_fingerprint=args.expect_fingerprint,
+            )
+        print(json.dumps(result, sort_keys=True))
         return 0
     except (ReaderError, OSError) as exc:
         code = exc.code if isinstance(exc, ReaderError) else "EXPORT_READ_FAILED"

@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE_PATH = ROOT / "sdk" / "python" / "nc25_universal_ledger.py"
+WITNESS_PATH = ROOT / "sdk" / "python" / "nc25_state_witness.py"
 ADAPTER_PATH = ROOT / "sdk" / "python" / "nc25_universal_adapter.py"
 BRIDGE_PATH = ROOT / "sdk" / "python" / "nc25_otcs_bridge.py"
 BASELINE_PATH = ROOT / "tests" / "failure-surface-baseline.json"
@@ -42,7 +43,7 @@ BASELINE_FORMAT = "nc25-failure-surface/v2"
 # SELECTION_FIELDS instead.
 PROCEDURES = {
     "engine_refusal_codes": (
-        "Closed world over the engine source: string constants at raise sites"
+        "Closed world over the engine and its state-witness dependency: string constants at raise sites"
         " outside the pinned helpers, literal code arguments at pinned-helper"
         " call sites, pinned-helper code parameter defaults, and the code sets"
         " of the pinned dynamic raise sites, each derived from the sites that"
@@ -81,7 +82,7 @@ PROCEDURES = {
     ),
     "emission_points_all": (
         "Every raise statement outside the pinned helper bodies plus every"
-        " pinned-helper call site, over the engine, the adapter AND the bridge."
+        " pinned-helper call site, over the engine, state witness, adapter and bridge."
         " Procedure coverage pairs figure names with procedure names; it does"
         " not validate the wording of this description. This counts"
         " RAISE SITES, not refusal sites: the few that raise TypeError carry no"
@@ -296,7 +297,7 @@ TYPE_ERROR_OWNERS = frozenset(
     {"_scope_reader", "_state_locked", "_state_read_locked"}
 )
 
-# The recorded run: the SIX unittest suites plus the two script suites, minus
+# The recorded run: the unittest and script suites listed below, minus
 # the FOUR cases named in RUNTIME_EXCLUDED_SUFFIXES - two self-referential (one
 # re-runs this tool, one re-runs the verifier fleet) and two that install this
 # tool's own observation machinery, which must not nest. Every unittest and
@@ -314,9 +315,10 @@ UNITTEST_SUITE_MODULES = (
     # the recorded run only through an import inside the regressions, so its
     # constructions were credited to a suite that does not own them.
     "test_otcs_bridge",
+    "test_state_witness",
     "test_reader",
 )
-SCRIPT_SUITE_MODULES = ("test_contract_conformance", "test_safety_mutations")
+SCRIPT_SUITE_MODULES = ("test_contract_conformance", "test_safety_mutations", "test_state_witness_mutations")
 # Recorded-run suites no acceptance step runs. Their verdicts would otherwise
 # only ever be taken under observation, so every one of their methods is also
 # run here without it (_observation_changed_verdicts).
@@ -325,6 +327,7 @@ RECORDED_ONLY_MODULES = frozenset({"test_reader"})
 # unanchored search returns the first hit, which is not necessarily the run's
 # terminal verdict.
 SCRIPT_SUITE_MARKERS = {
+    "test_state_witness_mutations": re.compile(r"^STATE_WITNESS_MUTATIONS=(\d+/\d+) PASS$", re.M),
     "test_contract_conformance": re.compile(
         r"^CONTRACT_CONFORMANCE=(\d+/\d+) PASS$", re.M
     ),
@@ -339,7 +342,7 @@ RUNTIME_EXCLUDED_SUFFIXES = (
     ".test_a_crashing_check_reports_blocked_rather_than_vanishing",
 )
 _SDK_MODULE_NAMES = frozenset(
-    {"nc25_universal_ledger", "nc25_universal_adapter", "nc25_otcs_bridge"}
+    {"nc25_universal_ledger", "nc25_universal_adapter", "nc25_otcs_bridge", "nc25_state_witness"}
 )
 
 
@@ -826,6 +829,7 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
     engine_tree = ast.parse(
         ENGINE_PATH.read_text(encoding="utf-8"), filename=str(ENGINE_PATH)
     )
+    witness_tree = ast.parse(WITNESS_PATH.read_text(encoding="utf-8"), filename=str(WITNESS_PATH))
     adapter_tree = ast.parse(
         ADAPTER_PATH.read_text(encoding="utf-8"), filename=str(ADAPTER_PATH)
     )
@@ -874,6 +878,7 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
     sources = (
         (ENGINE_PATH, engine_tree, helper_specs, PINNED_EXCEPTION_HELPERS,
          REFUSAL_CALLEES, engine_codes, True),
+        (WITNESS_PATH, witness_tree, {}, frozenset(), REFUSAL_CALLEES, engine_codes, False),
         (ADAPTER_PATH, adapter_tree, helper_specs, PINNED_EXCEPTION_HELPERS,
          REFUSAL_CALLEES, engine_codes, True),
         (BRIDGE_PATH, bridge_tree, bridge_specs, BRIDGE_PINNED_HELPERS,
@@ -895,6 +900,9 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
                     # it adds nothing to a closed world, but it is a raise
                     # statement and is counted and named like every other.
                     dynamic_sites.append(name_dynamic_site(relative, owner, "re-raise"))
+                    continue
+                if path == WITNESS_PATH and isinstance(node.exc, ast.Name) and node.exc.id == "failure" and owner == "invoke":
+                    dynamic_sites.append(name_dynamic_site(relative, owner, "re-raise-captured-contract"))
                     continue
                 if not isinstance(node.exc, ast.Call):
                     unclassified.append(f"{relative}:{node.lineno}:raise-expression")
@@ -953,6 +961,11 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
                         unclassified.append(
                             f"{relative}:{node.lineno}:dynamic-wire:{owner}"
                         )
+                elif path == WITNESS_PATH and callee == "ValueError" and owner in {"_read", "_exchange", "do_POST"}:
+                    # Local parsing sentinels are caught in these same methods;
+                    # they become PROTECTED_STATE_INTEGRITY, WITNESS_UNAVAILABLE
+                    # or a service HTTP refusal, and carry no additional code.
+                    dynamic_sites.append(name_dynamic_site(relative, owner, "caught-parser-sentinel"))
                 elif callee == "TypeError" and owner in TYPE_ERROR_OWNERS:
                     dynamic_sites.append(
                         name_dynamic_site(relative, owner, "type-error-no-code")
@@ -1532,6 +1545,16 @@ def _out_of_world(observation: _Observation) -> list[str]:
     return problems
 
 
+def _run_script_main(module):
+    """Call a script as its own entry point; inventory CLI arguments are unrelated."""
+    saved_argv = sys.argv
+    try:
+        sys.argv = [str(module.__file__)]
+        return module.main()
+    finally:
+        sys.argv = saved_argv
+
+
 def runtime_snapshot(
     engine_universe: set[str],
     wire_universe: set[str],
@@ -1545,6 +1568,7 @@ def runtime_snapshot(
     ledger_module = importlib.import_module("nc25_universal_ledger")
     adapter_module = importlib.import_module("nc25_universal_adapter")
     bridge_module = importlib.import_module("nc25_otcs_bridge")
+    witness_module = importlib.import_module("nc25_state_witness")
     unittest_modules = [
         importlib.import_module(name) for name in UNITTEST_SUITE_MODULES
     ]
@@ -1577,6 +1601,7 @@ def runtime_snapshot(
         # or shadowed sys.modules entry would let the static inventory and
         # the runtime observation describe two different bridges.
         (bridge_module, BRIDGE_PATH),
+        (witness_module, WITNESS_PATH),
     ):
         imported = Path(getattr(module, "__file__", "") or "")
         try:
@@ -1626,7 +1651,7 @@ def runtime_snapshot(
             failure: str | None = None
             try:
                 with contextlib.redirect_stdout(buffer):
-                    script_modules[name].main()
+                    _run_script_main(script_modules[name])
             except SystemExit as exc:
                 if exc.code not in (None, 0):
                     failure = f"exit={exc.code!r}"

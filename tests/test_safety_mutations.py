@@ -99,7 +99,7 @@ def ungranted_engine(
         bound_declaration,
         signing_key=SIGNING_KEY,
         clock=clock(),
-    )
+        runtime_mode="demonstration")
     engine.activate(
         "synthetic-approval-owner",
         "evidence://synthetic/declaration-activation",
@@ -119,7 +119,7 @@ def draft_engine() -> UniversalConnectionLedger:
         bound_declaration,
         signing_key=SIGNING_KEY,
         clock=clock(),
-    )
+        runtime_mode="demonstration")
 
 
 def ready_engine(
@@ -837,7 +837,7 @@ def main() -> None:
         bound_declaration,
         signing_key=SIGNING_KEY,
         clock=clock(),
-    )
+        runtime_mode="demonstration")
     assert_code(
         lambda: activation_engine.activate(
             "synthetic-approval-owner",
@@ -887,7 +887,7 @@ def main() -> None:
         bound_declaration,
         signing_key=SIGNING_KEY,
         clock=NaiveClock(),
-    )
+        runtime_mode="demonstration")
     assert_code(
         lambda: atomic_engine.activate(
             "synthetic-approval-owner",

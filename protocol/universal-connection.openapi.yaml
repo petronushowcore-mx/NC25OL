@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NC25OL - Navigational Cybernetics 2.5 Open Ledger API
-  version: 01.09.03
+  version: 01.09.04
   description: >-
     Role-separated reference contract for activating one connection
     declaration, issuing and revoking workload authority, evaluating bound
@@ -653,8 +653,10 @@ components:
             - DECLARATION_ID
             - DECLARATION_NOT_ACTIVE
             - DECLARATION_OUTSIDE_VALIDITY
+            - DECLARATION_REVISION
             - DECLARATION_SCHEMA_VERSION
             - DECLARATION_SEAL_FAILURE
+            - DECLARATION_SUPERSEDED
             - DECLARATION_TIME_ORDER
             - DECLARATION_VERSION
             - DOWNSTREAM_RECEIPT_FORBIDDEN
@@ -668,6 +670,7 @@ components:
             - ED25519_PRIVATE_KEY_REQUIRED
             - ED25519_PUBLIC_KEY
             - ED25519_UNAVAILABLE
+            - EFFECTFUL_ACTION_ZERO_COST
             - EMPTY_SCOPE_CONSTRAINTS
             - EVENT_SIGNER_INVALID
             - EVENT_SIGNER_REQUIRED
@@ -734,6 +737,11 @@ components:
             - JSON_OBJECT_REQUIRED
             - JSON_VALUE_TYPE
             - LEDGER_CHAIN_FAILURE
+            - LINEAGE_INVALID
+            - LINEAGE_KEY_REQUIRED
+            - LINEAGE_MAC_FAILURE
+            - LINEAGE_PATH
+            - LINEAGE_SHAPE
             - LIVE_GATE_OVERRIDE
             - MANUAL_REVIEW_FLAGS
             - MANUAL_REVIEW_IDS
@@ -794,6 +802,9 @@ components:
             - PROFILE_VERSION
             - PROFILE_VERSION_MISMATCH
             - PROFILE_WITNESS_HASH
+            - PROTECTED_STATE_INTEGRITY
+            - PROTECTED_STATE_REQUIRED
+            - PROTECTED_STATE_UNAVAILABLE
             - PUBLIC_MESSAGE_CODE_INVALID
             - REGISTRY_ACTIVATED_AT
             - REGISTRY_CONNECTOR_ID
@@ -829,7 +840,21 @@ components:
             - RESOURCE_UNIT
             - RESOURCE_WINDOW_LIMIT
             - RESOURCE_WINDOW_SECONDS
+            - REVISION_ALREADY_CLOSED
             - REVISION_AUTHORITIES
+            - REVISION_BUDGET
+            - REVISION_BUDGET_CHANGED
+            - REVISION_BUDGET_EXHAUSTED
+            - REVISION_INDEX
+            - REVISION_INDEX_NOT_NEXT
+            - REVISION_LINEAGE_EXISTS
+            - REVISION_LINEAGE_REQUIRED
+            - REVISION_LINEAGE_UNKNOWN
+            - REVISION_NOT_HEAD
+            - REVISION_PREDECESSOR
+            - REVISION_PREDECESSOR_NOT_CLOSED
+            - REVISION_PREDECESSOR_NOT_HEAD
+            - REVISION_SUCCESSOR_HASH
             - REVOCATION_ACTOR
             - REVOCATION_ACTOR_UNAUTHORIZED
             - REVOCATION_DECLARATION_HASH
@@ -842,6 +867,7 @@ components:
             - REVOCATION_REASON
             - ROLE_SCOPE_DEFINITION
             - ROLE_SCOPE_MISMATCH
+            - RUNTIME_MODE
             - SAFE_FALLBACK_ID
             - SAFE_FALLBACK_NOT_ZERO_EFFECT
             - SAFE_FALLBACK_UNKNOWN
@@ -901,18 +927,38 @@ components:
             - UNKNOWN_DISPOSITION
             - UNKNOWN_EFFECT_CLASS
             - UNKNOWN_RESOURCE_ID
+            - WITNESS_ACTION
             - WITNESS_ACTIONS
             - WITNESS_ACTION_COVERAGE
+            - WITNESS_ALREADY_STARTED
             - WITNESS_BINDING
             - WITNESS_BINDING_MISMATCH
+            - WITNESS_CAS_CONFLICT
+            - WITNESS_CLIENT_SIGNATURE
+            - WITNESS_COMMIT_BINDING
             - WITNESS_EFFECTS
             - WITNESS_EFFECT_COVERAGE
+            - WITNESS_ENDPOINT
             - WITNESS_EVIDENCE
             - WITNESS_HASH
             - WITNESS_HASH_MISMATCH
             - WITNESS_ID
+            - WITNESS_IDENTITY_BINDING
+            - WITNESS_IDENTITY_EXISTS
+            - WITNESS_IDENTITY_UNKNOWN
             - WITNESS_ID_MISMATCH
             - WITNESS_METHOD
+            - WITNESS_REPLAY_CONFLICT
+            - WITNESS_RESPONSE
+            - WITNESS_RESPONSE_BINDING
+            - WITNESS_SHAPE
+            - WITNESS_SIGNATURE
+            - WITNESS_SIGNER
+            - WITNESS_STATE_ADVANCED
+            - WITNESS_STATE_MISMATCH
+            - WITNESS_TIMEOUT
+            - WITNESS_TLS_REQUIRED
+            - WITNESS_UNAVAILABLE
         message:
           type: string
   responses:

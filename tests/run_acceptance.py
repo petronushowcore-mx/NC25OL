@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import runpy
+import tempfile
+import time
 import os
 import re
 import subprocess
@@ -10,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REQUIRED_ACCEPTANCE_STEP_COUNT = 9
+REQUIRED_ACCEPTANCE_STEP_COUNT = 11
 EXPECTED_STEP_PATHS = {
     'functional_behaviour': 'tests/test_universal_connection.py',
     'semantic_contracts': 'tests/test_semantic_contracts.py',
@@ -19,6 +23,8 @@ EXPECTED_STEP_PATHS = {
     'declaration_field_census': 'tests/test_declaration_field_census.py',
     'contract_regressions': 'tests/test_contract_regressions.py',
     'otcs_bridge': 'tests/test_otcs_bridge.py',
+    'state_witness': 'tests/test_state_witness.py',
+    'state_witness_mutations': 'tests/test_state_witness_mutations.py',
     'failure_surface_ratchet': 'tests/check_failure_surface.py',
     'package_verifier': 'tests/verify_package.py',
 }
@@ -34,11 +40,11 @@ REBIND_MARKER = (
     "report are certified only once acceptance passes and the report is regenerated."
 )
 
-# The five unittest steps require a bare `OK` line as well as the count. The
+# The unittest steps require a bare `OK` line as well as the count. The
 # count is taken from `Ran N tests`, and that line does not change when a test
 # is skipped - unittest reports the skip on the verdict line instead, as
 # `OK (skipped=N)`, and still exits zero. Requiring `^OK$` is what makes a
-# silently skipped test visible to this runner. The other four steps print no
+# silently skipped test visible to this runner. The script steps print no
 # such line and carry their own explicit PASS markers.
 STEPS = (
     ("functional_behaviour", "tests/test_universal_connection.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
@@ -50,6 +56,8 @@ STEPS = (
     # Run the bridge separately so its failures keep their own step name
     # and its tests are counted once.
     ("otcs_bridge", "tests/test_otcs_bridge.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
+    ("state_witness", "tests/test_state_witness.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
+    ("state_witness_mutations", "tests/test_state_witness_mutations.py", (r"STATE_WITNESS_MUTATIONS=\d+/\d+ PASS",), r"STATE_WITNESS_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
     ("failure_surface_ratchet", "tests/check_failure_surface.py", (r"FAILURE_SURFACE_RATCHET=1/1 PASS",), r"FAILURE_SURFACE_RATCHET=(?P<passed>\d+)/(?P<total>\d+) PASS"),
     ("package_verifier", "tests/verify_package.py", (r"PACKAGE_CHECKS=\d+/\d+ PASS",), r"PACKAGE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
 )
@@ -153,120 +161,144 @@ def declared_test_count(relative_path: str, environment: dict[str, str]) -> int:
     return int(count[0])
 
 
+def write_json(path: Path, payload: dict) -> None:
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8', newline='\n')
+    temporary.replace(path)
+
+
+def run_step(relative_path: str, runtime_output: Path) -> None:
+    """Record this direct step's actual interpreter, then execute its unchanged script.
+
+    This record describes this process, not every descendant it may start.
+    """
+    if relative_path not in EXPECTED_STEP_PATHS.values():
+        raise SystemExit('ACCEPTANCE_UNKNOWN_STEP')
+    target = ROOT / relative_path
+    runtime = require_external_output(runtime_output)
+    write_json(runtime, {'executable': sys.executable, 'version': sys.version,
+                         'optimize': sys.flags.optimize, 'dont_write_bytecode': sys.dont_write_bytecode,
+                         'target': str(target.resolve())})
+    sys.argv = [str(target)]
+    sys.path.insert(0, str(target.parent))
+    runpy.run_path(str(target), run_name='__main__')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--json-output", type=Path)
+    parser.add_argument('--json-output', type=Path)
+    parser.add_argument('--run-step')
+    parser.add_argument('--runtime-output', type=Path)
+    parser.add_argument('--step-timeout', type=float)
     args = parser.parse_args()
+    if args.run_step:
+        if args.runtime_output is None:
+            parser.error('--run-step requires --runtime-output')
+        run_step(args.run_step, args.runtime_output)
+        return
+    if args.runtime_output is not None:
+        parser.error('--runtime-output requires --run-step')
+    if args.step_timeout is not None and (not math.isfinite(args.step_timeout) or args.step_timeout <= 0):
+        parser.error('--step-timeout must be finite and positive')
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     validate_step_manifest(STEPS)
-    # The run with --json-output is the one whose results regenerate the report.
-    environment = acceptance_environment(
-        dict(os.environ), regenerates_report=args.json_output is not None
-    )
-    completed: list[dict[str, object]] = []
-    external_core: dict[str, str] = {"source_mode": "", "external_source_checks": ""}
-    for step_id, relative_path, required_markers, count_pattern in STEPS:
-        command = [sys.executable, "-B", str(ROOT / relative_path)]
-        result = subprocess.run(
-            command,
-            cwd=ROOT,
-            env=environment,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
-        combined = "\n".join(
-            part for part in (result.stdout, result.stderr) if part
-        )
-        if combined:
-            print(combined.rstrip())
-        if result.returncode != 0:
-            raise SystemExit(
-                f"ACCEPTANCE_STEP_FAIL {step_id} exit={result.returncode}"
-            )
-        missing = [
-            marker for marker in required_markers
-            if re.search(marker, combined) is None
-        ]
-        if missing:
-            raise SystemExit(
-                f"ACCEPTANCE_MARKER_MISSING {step_id} patterns={missing}"
-            )
-        declared = (
-            declared_test_count(relative_path, environment)
-            if "(?P<total>" not in count_pattern else None
-        )
-        passed, total = extract_step_count(step_id, combined, count_pattern, declared)
-        completed.append(
-            {"id": step_id, "status": "PASS", "passed": passed, "total": total}
-        )
-        if step_id == "package_verifier":
-            # The package verifier prints its external NC2.5-core binding status.
-            # A release-grade acceptance record must carry it verbatim so the
-            # acceptance report can disclose (and require) that the core was bound.
-            mode = re.search(r"^SOURCE_MODE=(\S+)$", combined, re.MULTILINE)
-            status = re.search(
-                r"^EXTERNAL_SOURCE_CHECKS=(\S+)$", combined, re.MULTILINE
-            )
-            if mode is None or status is None:
-                raise SystemExit("ACCEPTANCE_EXTERNAL_CORE_MARKER_MISSING")
-            external_core = {
-                "source_mode": mode.group(1),
-                "external_source_checks": status.group(1),
-            }
-        print(f"PASS ACCEPTANCE_STEP {step_id}")
-    print(
-        f"ACCEPTANCE_STEPS={len(completed)}/"
-        f"{REQUIRED_ACCEPTANCE_STEP_COUNT} PASS"
-    )
-    if args.json_output is not None:
-        output = require_external_output(args.json_output)
+    environment = acceptance_environment(dict(os.environ), regenerates_report=args.json_output is not None)
+    # -O belongs to this invocation; explicitly preserve it in direct children.
+    environment['PYTHONOPTIMIZE'] = str(sys.flags.optimize)
+    environment['PYTHONUNBUFFERED'] = '1'
+    output = require_external_output(args.json_output) if args.json_output is not None else None
+    if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        # The bytes this run certifies, named: a digest of every manifest
-        # entry except the acceptance report (the report's own regeneration
-        # changes its entry, so binding it would bind nothing) and the digest
-        # of the specification document. The report carries both, and the
-        # package verifier recomputes them from the shipped bytes, so a report
-        # left from a different tree - or from a document rebuilt after it was
-        # generated - is refused. The binding proves which bytes a report
-        # names, not that its figures came from them: the --rebind-only
-        # bootstrap of build_acceptance_report.py writes exactly these two
-        # digests without a run, so after a rebind the figures are certified
-        # only once acceptance passes and the generator rewrites the report.
-        # The bootstrap therefore also writes REBIND_MARKER; the rewrite removes
-        # it, and the package verifier refuses it in every run but this one.
-        manifest = json.loads(
-            (ROOT / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8")
-        )
-        bound_manifest_digest, bound_document_sha256 = bound_bytes(manifest)
-        payload = {
-            "format": "nc25-acceptance-results/v1",
-            "bound_manifest_digest": bound_manifest_digest,
-            "bound_document_sha256": bound_document_sha256,
-            "completed_utc": datetime.now(timezone.utc)
-            .replace(microsecond=0)
-            .isoformat()
-            .replace("+00:00", "Z"),
-            "status": "PASS",
-            "acceptance_steps": {
-                "passed": len(completed),
-                "total": REQUIRED_ACCEPTANCE_STEP_COUNT,
-            },
-            "external_core": external_core,
-            "steps": completed,
-        }
-        temporary = output.with_name(output.name + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        temporary.replace(output)
-        print(f"ACCEPTANCE_JSON={output}")
+    directory = Path(tempfile.mkdtemp(prefix='nc25-acceptance-', dir=output.parent if output else None))
+    journal = directory / 'progress.json'
+    payload = {'format': 'nc25-acceptance-results/v1', 'status': 'RUNNING',
+               'started_utc': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+               'journal': str(journal), 'runtime_scope': 'direct acceptance steps only',
+               'acceptance_steps': {'passed': 0, 'total': REQUIRED_ACCEPTANCE_STEP_COUNT},
+               'external_core': {'source_mode': '', 'external_source_checks': ''},
+               'steps': [{'id': step[0], 'status': 'NOT_RUN'} for step in STEPS]}
+
+    def save():
+        write_json(journal, payload)
+        if output is not None:
+            write_json(output, payload)
+
+    save()
+    print(f'ACCEPTANCE_PROGRESS={journal}', flush=True)
+    current = None
+    started = None
+    try:
+        for index, (step_id, relative_path, required_markers, count_pattern) in enumerate(STEPS):
+            current = payload['steps'][index]
+            stdout_path = directory / (step_id + '.stdout.txt')
+            stderr_path = directory / (step_id + '.stderr.txt')
+            runtime_path = directory / (step_id + '.runtime.json')
+            command = [sys.executable, '-B', str(Path(__file__).resolve()), '--run-step', relative_path, '--runtime-output', str(runtime_path)]
+            started = time.monotonic()
+            current.update(status='RUNNING', started_utc=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+                           command=command, stdout=str(stdout_path), stderr=str(stderr_path), runtime_file=str(runtime_path))
+            save()
+            print(f'START ACCEPTANCE_STEP {step_id}', flush=True)
+            with stdout_path.open('wb') as stdout, stderr_path.open('wb') as stderr:
+                result = subprocess.run(
+                    command,
+                    cwd=ROOT,
+                    env=environment,
+                    stdout=stdout,
+                    stderr=stderr,
+                    check=False,
+                    timeout=args.step_timeout,
+                )
+            current['exit'] = result.returncode
+            current['duration_seconds'] = round(time.monotonic() - started, 3)
+            current['completed_utc'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            combined = '\n'.join(path.read_text(encoding='utf-8', errors='replace') for path in (stdout_path, stderr_path))
+            if combined.strip():
+                print(combined.rstrip(), flush=True)
+            if result.returncode != 0:
+                raise SystemExit(f'ACCEPTANCE_STEP_FAIL {step_id} exit={result.returncode}')
+            runtime = json.loads(runtime_path.read_text(encoding='utf-8'))
+            current['runtime'] = runtime
+            if (runtime.get('target') != str((ROOT / relative_path).resolve())
+                    or runtime.get('optimize') != sys.flags.optimize or runtime.get('dont_write_bytecode') is not True):
+                raise SystemExit(f'ACCEPTANCE_RUNTIME_MISMATCH {step_id}')
+            missing = [marker for marker in required_markers if re.search(marker, combined) is None]
+            if missing:
+                raise SystemExit(f'ACCEPTANCE_MARKER_MISSING {step_id} patterns={missing}')
+            declared = declared_test_count(relative_path, environment) if '(?P<total>' not in count_pattern else None
+            passed, total = extract_step_count(step_id, combined, count_pattern, declared)
+            if step_id == 'package_verifier':
+                mode = re.search(r'^SOURCE_MODE=(\S+)$', combined, re.MULTILINE)
+                status = re.search(r'^EXTERNAL_SOURCE_CHECKS=(\S+)$', combined, re.MULTILINE)
+                if mode is None or status is None:
+                    raise SystemExit('ACCEPTANCE_EXTERNAL_CORE_MARKER_MISSING')
+                payload['external_core'] = {'source_mode': mode.group(1), 'external_source_checks': status.group(1)}
+            current.update(status='PASS', passed=passed, total=total)
+            payload['acceptance_steps']['passed'] += 1
+            save()
+            print(f'PASS ACCEPTANCE_STEP {step_id} seconds={current["duration_seconds"]}', flush=True)
+            current = None
+        manifest = json.loads((ROOT / 'PACKAGE-MANIFEST.json').read_text(encoding='utf-8'))
+        payload['bound_manifest_digest'], payload['bound_document_sha256'] = bound_bytes(manifest)
+        payload['status'] = 'PASS'
+    except BaseException as exc:
+        status = ('TIMEOUT' if isinstance(exc, subprocess.TimeoutExpired) else
+                  'INTERRUPTED' if isinstance(exc, KeyboardInterrupt) else 'FAIL' if isinstance(exc, SystemExit) else 'ERROR')
+        payload['status'] = status
+        payload['error'] = type(exc).__name__ + ': ' + str(exc)
+        if current is not None:
+            current['status'] = status
+            current['duration_seconds'] = round(time.monotonic() - started, 3)
+            current['completed_utc'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        raise
+    finally:
+        payload['completed_utc'] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        save()
+    print(f'ACCEPTANCE_STEPS={payload["acceptance_steps"]["passed"]}/{REQUIRED_ACCEPTANCE_STEP_COUNT} PASS', flush=True)
+    if output is not None:
+        print(f'ACCEPTANCE_JSON={output}', flush=True)
 
 
 def bound_bytes(manifest: dict) -> tuple[str, str]:

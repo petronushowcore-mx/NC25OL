@@ -39,7 +39,7 @@ class DeclarationFieldCensusTests(unittest.TestCase):
 
     def test_current_inventory_and_document(self) -> None:
         self.assertEqual([], self.check())
-        self.assertEqual(31, len(census.schema_leaves(self.declaration)))
+        self.assertEqual(34, len(census.schema_leaves(self.declaration)))
         self.assertEqual(16, len(census.schema_leaves(self.registry)))
         self.assertEqual(17, len(census.REMOVED_DECLARATION))
         self.assertEqual(
@@ -97,15 +97,15 @@ class DeclarationFieldCensusTests(unittest.TestCase):
         )
 
     def test_status_comment_cannot_mask_wider_executable_check(self) -> None:
-        marker = 'record["status"] not in {\n                "DRAFT", "ACTIVE",\n'
+        marker = 'record["status"] not in {\n                "DRAFT", "ACTIVE", "SUPERSEDED",\n'
         self.assertIn(marker, self.engine)
         broken = self.engine.replace(
             marker,
-            'record["status"] not in {\n                "DRAFT", "ACTIVE", "SUSPENDED",\n',
+            'record["status"] not in {\n                "DRAFT", "ACTIVE", "SUPERSEDED", "SUSPENDED",\n',
             1,
         )
         broken = (
-            '# record["status"] not in {"DRAFT", "ACTIVE"}\n' + broken
+            '# record["status"] not in {"DRAFT", "ACTIVE", "SUPERSEDED"}\n' + broken
         )
         self.assertEqual("REGISTRY_ENGINE_STATUS_MISMATCH", self.check(engine=broken)[0])
 
@@ -133,9 +133,9 @@ class DeclarationFieldCensusTests(unittest.TestCase):
         # The census reads the restore path's status test where it runs, in
         # _restore_checked_state: widening it must be named, as widening the
         # registry projection's test is.
-        marker = 'state["status"] not in {"DRAFT", "ACTIVE"}'
+        marker = 'state["status"] not in {"DRAFT", "ACTIVE", "SUPERSEDED"}'
         self.assertIn(marker, self.engine)
-        broken = self.engine.replace(marker, 'state["status"] not in {"DRAFT", "ACTIVE", "SUSPENDED"}', 1)
+        broken = self.engine.replace(marker, 'state["status"] not in {"DRAFT", "ACTIVE", "SUPERSEDED", "SUSPENDED"}', 1)
         self.assertEqual(["REGISTRY_ENGINE_STATUS_MISMATCH"], self.check(engine=broken)[:1], "RESTORE_WIDENING_UNNAMED")
 
     def test_unused_definition_does_not_claim_a_declaration_field(self) -> None:

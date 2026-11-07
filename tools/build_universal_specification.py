@@ -78,7 +78,7 @@ def _core_anchor() -> dict:
 
 CORE_ANCHOR = _core_anchor()
 SPEC_VERSION_MAJOR_MINOR = ".".join(SPEC_VERSION.split(".")[:2])
-SPEC_DATE_TEXT = "22 October 2026"
+SPEC_DATE_TEXT = "3 November 2026"
 
 CONFORMANCE_CHECK_COUNT = literal_collection_size(ROOT / "tests" / "test_contract_conformance.py", "EXPECTED_CONFORMANCE_IDS")
 # The two sets are counted apart, because the acceptance report names them
@@ -705,7 +705,7 @@ def add_nc25_relationship(doc: Document, crosswalk: dict) -> None:
             "The hash-chained event ledger is an immutable append-only record of the declared event types: genealogy, not load. Permit-state changes that append no event (reservation expiry; grant-validity invalidation at commit or evaluation replay; state-anchor and window-limit invalidation at commit; invalidation by permit signing-key revocation) are visible in permit state only. Key custody itself appends no event: the revoked key set is held in engine state, and signer rotation is process-local runtime configuration reflected only in the key_id of later permit signatures.",
             "The structural budget is a monotone committed-action counter read by the gate. It debits committed actions only; standing pressure, refusals, and failed commits are not accounted, so it is narrower than the core's structural-pressure accounting.",
             "Resource limits are sliding windows; committed amounts age out, so they are rate boundaries, not burden.",
-            "A new declaration version starts a new accounting instance. No burden crosses versions, and a cross-version continuation claim requires an external ledger.",
+            "Revisions are counted and do not replenish the structural budget. Each declaration carries its revision index, its predecessor's hash and the lineage's revision budget; with the lineage registry, a successor activates only after its predecessor was closed for it, as the next index within the budget, with at most the capacity the predecessor carried (its remaining capacity less active reservations). This holds the core's separation of execution and revision budgets for one connector (core v2.1, Theorem 59). Working mode requires one protected bundle containing the lineage and all declaration states, confirmed by an independent monotonic witness; it refuses a missing, empty or stale local registry. Explicit demonstration mode retains the optional registry and does not provide this rollback guarantee. Resource windows are rate boundaries and start empty in a successor.",
             "The declaration enforces a non-negative capacity but does not encode its empirical origin. Any calibration or load-model evidence belongs to an external governance record; this package does not bind it.",
         ],
     )
@@ -796,7 +796,7 @@ def add_contract_objects(doc: Document) -> None:
             ("Resource catalog", "Unit, claim rule, reservation requirement", "Makes domain capacity explicit"),
             ("Controls", "Prerequisites, hard blocks, review flags, safe fallback", "Separates gate logic from workflow routing"),
             ("Evidence requirements", "Action coverage and evidence types", "Prevents unsupported mapping"),
-            ("Mapping witness", "Method, evidence, full action/effect coverage, hash", "Blocks transfer-by-similarity"),
+            ("Mapping witness", "Method, evidence, full action/effect coverage, hash bound to profile_id and domain_name", "A witness cannot be carried unchanged into another profile; whether its mapping holds for a domain remains a review obligation"),
             ("Roles and failure posture", "Scopes, forbidden operator fields, non-executable outcomes", "Preserves interface separation"),
         ],
         [1900, 4250, 3210],
@@ -811,6 +811,7 @@ def add_contract_objects(doc: Document) -> None:
             "identifies one connector; runtime workload identity and permitted environments require external identity and transport enforcement;",
             "narrows actions, effects, targets, explicit action-target bindings, and scope values;",
             "declares a non-negative structural capacity independently from domain resource limits; capacity provenance is outside this schema;",
+            "states its place in the connector's revision lineage: revision index, predecessor hash and revision budget, checked at activation against the lineage registry;",
             "declares resource limits per intent and per time window;",
             "names approval and authority issuers, revision authorities, a no-live-override constraint, and off-limits systems; other ownership and service-separation facts require external governance;",
             "binds the mapping witness; declaration-level approval-evidence references are outside this schema.",
@@ -839,7 +840,7 @@ def add_contract_objects(doc: Document) -> None:
         [
             "bytes = UTF8(JSON(value, sort_keys=true, separators=(',', ':'), ensure_ascii=false))",
             "object_hash = UPPERCASE_HEX(SHA256(bytes))",
-            "witness_hash = SHA256(canonical witness object with witness_hash omitted)",
+            "witness_hash = SHA256(canonical {mapping_witness: witness object with witness_hash omitted, profile_id, domain_name})",
         ],
     )
     doc.add_paragraph(
@@ -855,14 +856,15 @@ def add_state_machine(doc: Document) -> None:
         ["State", "Entry condition", "Permitted transition"],
         [
             ("DRAFT", "Profile and declaration validate but are not activated", "ACTIVE after governance approval of exact hashes"),
-            ("ACTIVE", "Reference status is ACTIVE, current time is valid, and the chain is intact", "No additional reference-engine lifecycle command"),
+            ("ACTIVE", "Reference status is ACTIVE, current time is valid, and the chain is intact", "SUPERSEDED by close_for_revision for one named successor"),
+            ("SUPERSEDED", "The lineage registry closed this declaration for a successor", "None; permits issued before may still commit, new grants and evaluations are refused"),
             ("OUTSIDE VALIDITY (guard)", "Current time is before effective_from or at/after expires_at", "Execution is blocked; use a new approved version or a production governance transition"),
         ],
         [1200, 4710, 3450],
         font_size=8,
     )
     doc.add_paragraph(
-        "The reference engine and registry expose only DRAFT and ACTIVE plus validity blocking. Suspension, connector-wide revocation, and expiry transitions require an external governance adapter; they are not states of this registry interface."
+        "The reference engine and registry expose DRAFT, ACTIVE and SUPERSEDED plus validity blocking. Suspension, connector-wide revocation, and expiry transitions require an external governance adapter; they are not states of this registry interface."
     )
 
     doc.add_heading("6.2 Evaluation order", level=2)
@@ -930,7 +932,7 @@ def add_state_machine(doc: Document) -> None:
         "The operator message code is fixed by disposition: ALLOW maps to EXECUTION_AUTHORIZED, REFUSAL to EXECUTION_DENIED, and MANUAL_REVIEW to HUMAN_REVIEW_REQUIRED. It never identifies the failed gate, threshold, margin, or limit. Detailed reason codes remain architect-only."
     )
     doc.add_paragraph(
-        "The disposition itself is an unavoidable one-bit decision channel. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences."
+        "The disposition itself is an unavoidable one-bit decision channel. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Read across time, the channel carries more than one bit per request: the structural budget is never restored within a declaration while resource windows age out, so one ordinary resubmission after window_seconds tells a structural refusal from a window refusal. The rate limit and the alerting therefore cover resubmissions as well as distinct probes, and window parameters must be treated as known to the connector."
     )
 
 
@@ -950,6 +952,8 @@ def add_integrity_revision(doc: Document) -> None:
             "COMMITTED records the declared debits and consumes the permit.",
             "FAILED or ABORTED consumes the permit but releases the reservation without debit.",
             "The executor must present the same connector, profile hash, declaration hash, and state anchor.",
+            "The engine compares the state anchor the executor presents with the anchor sealed in the permit. It has no view of the downstream state and never retires an anchor after a commit: two permits issued for one anchor can both commit, and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. In the shipped integrations the executor derives both sides from one value, so STATE_ANCHOR_CHANGED cannot arise there.",
+            "The executor's committed_at is checked against the trusted clock but not stored: the receipt and the event carry the trusted commit time, and the submitted time survives only inside the execution-request hash.",
             "An expired, changed, revoked, or tampered permit blocks a new commit. A state-anchor mismatch invalidates the permit and releases its reservation; restoring the old anchor cannot revive it. After a successful commit, an exact canonical retry returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work.",
         ],
     )
@@ -969,7 +973,8 @@ def add_integrity_revision(doc: Document) -> None:
         doc,
         [
             "Every event carries an index, UTC time, event type, role, subject reference, payload, previous-event hash, event hash, and signature.",
-            "A profile, declaration, permit, signature, or chain mismatch halts execution.",
+            "A profile-seal, declaration-seal, or event-chain mismatch blocks every later operation while the damage remains. A permit-hash or permit-signature mismatch refuses only the call that meets it; later calls proceed and the chain records nothing (see 12.1).",
+            "The event chain verifies under one event key_id from genesis. There is no rotation for the event signer: replacing the event key starts a new chain, and therefore a new state, so a compromised event key cannot be retired inside an existing history.",
             "Raw secrets and reusable credentials must not enter even the local reference ledger, and keeping them out is the integrator's obligation: the engine refuses a mapping key that reads as a credential field name but does not inspect values, and three free-text references reach signed events after only a non-empty and length check: approval_evidence_ref on declaration activation and on an authority grant, and evidence_ref on a revocation.",
             "Production storage must provide transactional append-only or WORM behavior and independent restore evidence.",
         ],
@@ -1098,8 +1103,8 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
             ("Admissibility", "NC2.5 ledger", "Only the active profile/declaration and local evaluator can issue an executable permit"),
             ("Domain facts", "OTCS", "RFC 8785 digests and the expected project head are treated as typed, opaque evidence"),
             ("External mutation", "OTCS", "One project-scoped idempotent compare-and-swap append under the supplied permit"),
-            ("Execution receipt", "NC2.5 ledger", "The exact OTCS receipt digest is sealed into the EXECUTION_RECORDED event"),
-            ("Crash recovery", "Local SQLite outbox", "A dead PREPARED permit stops before OTCS; CALLING or AMBIGUOUS replays only with a live permit, otherwise RECONCILIATION_REQUIRED; committed effects are never re-authorized"),
+            ("Execution receipt", "NC2.5 ledger", "The OTCS receipt digest is sealed into the EXECUTION_RECORDED event in the engine's canonical uppercase form; the bridge keeps it exactly as OTCS returned it"),
+            ("Crash recovery", "Local SQLite outbox", "A dead PREPARED permit stops before OTCS. A consumed permit gives RECONCILIATION_REQUIRED. Other dead PREPARED permits give NOT_EXECUTED. CALLING or AMBIGUOUS replays only with a live permit. A dead permit or definitive rejection on retry gives RECONCILIATION_REQUIRED. Committed effects are never re-authorized."),
         ],
         [2100, 1900, 5360],
         font_size=8,
@@ -1112,7 +1117,7 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
             "Bind the complete append operation into the evidence submitted for local evaluation.",
             "Evaluate locally; only on ALLOW persist the permitted request with its original intent/evidence snapshot. Otherwise stop without contacting OTCS.",
             "Before execution or recovery, verify that snapshot and operation against the durable engine's authenticated submitted decision and recheck their agreement under the bridge's intent and evidence rules. Recheck every transition snapshot; exclude local admission data from the OTCS request.",
-            "Immediately before a first OTCS call, revalidate the row's profile/declaration binding and permit; a dead PREPARED permit becomes NOT_EXECUTED without an external call.",
+            "Before calling OTCS, revalidate the PREPARED row's profile, declaration and permit. A consumed permit gives RECONCILIATION_REQUIRED because an earlier call may have taken effect. Any other dead permit in PREPARED gives NOT_EXECUTED. Neither outcome issues a new OTCS call.",
             "Ask OTCS to compare-and-swap the expected head. The production port verifies the receipt signature and inclusion proof before returning it.",
             "After an ambiguous CALLING state, replay the exact request only with a live permit. For CALLING or AMBIGUOUS with a dead permit, stop in RECONCILIATION_REQUIRED without another OTCS call.",
             "Bind the OTCS receipt digest into the local execution event; route a late local-finalization failure to reconciliation instead of inventing a new authorization.",
@@ -1121,7 +1126,7 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
     add_callout(
         doc,
         "AUTHORITY BOUNDARY",
-        "Legacy outbox rows without an admission snapshot are refused with OTCS_OUTBOX_ADMISSION and require operator reconciliation. The binding trusts the durable engine and its authentication keys; it is not a MAC over all outbox state or a downstream receipt seal. A stale OTCS head is an execution failure against changed state, not a new OTCS admission decision. A retry must obtain a fresh state anchor and pass NC2.5 evaluation again.",
+        "Legacy outbox rows without an admission snapshot are refused with OTCS_OUTBOX_ADMISSION and require operator reconciliation. The binding trusts the durable engine and its authentication keys; it is not a MAC over all outbox state or a downstream receipt seal. A stale OTCS head is an execution failure against changed state, not a new OTCS admission decision. A retry must obtain a fresh state anchor and pass NC2.5 evaluation again. These guarantees require a port that answers a known project-scoped idempotency key with its original receipt before any head comparison; the public otcs-registry governance log provides neither idempotency nor a head compare-and-swap. A downstream call holds its outbox row under a lease of call_lease_seconds, default 120 and at most 900; recover refuses a row whose lease is live with OTCS_CALL_IN_FLIGHT, and a worker whose lease was taken over writes nothing and raises OTCS_LEASE_LOST. The lease must exceed the port's call timeout, because a call still running when its lease expires can be re-driven; expiry is judged by each worker's own clock; no MAC covers the lease; and a CALLING row written by an earlier version has no lease and counts as expired. Receipt-signature and inclusion-proof verification must complete within the permit lifetime of at most 900 seconds; anchoring that takes hours cannot, and a report finalized after expiry is not debited.",
         fill=AMBER,
         label_color="7F6000",
     )
@@ -1158,12 +1163,12 @@ def add_api(doc: Document) -> None:
             "Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values.",
             "The executor consume route requires the path permit_hash to equal execution_request.permit_hash. The adapter passes the path value as route_permit_hash to commit_execution; mismatch fails with EXECUTION_PERMIT_MISMATCH before lookup, replay, consumption, or debit.",
             "The registry route passes its connector_id path selector to registry_record. A different or unknown selector fails with CONNECTOR_NOT_FOUND and maps to HTTP 404; the active connector record is never substituted.",
-            "If an in-process exception interrupts reference commit, the engine restores its pre-call ledger, debit, permit, receipt, and replay state before re-raising, except for the four commit refusals that invalidate the permit on purpose (an AUTHORITY_* grant failure, PERMIT_EXPIRED, STATE_ANCHOR_CHANGED, and RESOURCE_WINDOW_LIMIT): they keep the invalidation, and a later commit with that permit is refused with the same code. With state_path configured, SQLite serializes writers with BEGIN IMMEDIATE, commits permit consumption, debit, receipt, replay state, reservations, and the local event chain atomically for one node, and reloads one verified snapshot under the local lock for every public read.",
-            "The reference SQLite snapshot MAC authenticates bytes, not their place in time. A running instance refuses a shorter or forked event history, a missing row, or loss of a signing-key revocation or terminal permit invalidation it has observed. Honest newer history and terminal facts from another instance remain acceptable. A genuine older snapshot restored before a cold start is not detected: production storage must provide an independent monotonic anchor and restore verification. A counter inside the same rewritable snapshot does not provide that protection.",
+            "If an in-process exception interrupts reference commit, the engine restores its pre-call ledger, debit, permit, receipt, and replay state before re-raising, except for the four commit refusals that invalidate the permit on purpose (an AUTHORITY_* grant failure, PERMIT_EXPIRED, STATE_ANCHOR_CHANGED, and RESOURCE_WINDOW_LIMIT): they keep the invalidation, and a later commit with that permit is refused with the same code. Working mode persists the full state and lineage as a local pending bundle before independent CAS, then promotes the confirmed bundle. Recovery checks the exact operation identity and current signed head. Demonstration mode retains the older single-node SQLite transaction.",
+            "A snapshot MAC authenticates bytes, not their place in time. Working mode requires an independent signed monotonic witness outside the local rollback authority; startup and public operations verify a fresh head. Cold rollback and terminal-fact loss are refused even without an event change. Missing state is not auto-created. Resetting both stores, replacing trusted runtime configuration or selecting demonstration mode is outside this guarantee. The witness stores commitments, not a backup: recovery needs the matching full state. Provisioning, failure recovery and deployment limits are specified in STATE-WITNESS.md.",
             "Signer configuration is external runtime configuration. Reopening a state_path whose event chain contains Ed25519 envelopes requires a verifier-compatible event_signer with the same key_id; SQLite deliberately persists neither signer configuration nor private keys. Omitting the verifier, or supplying one that declares both an algorithm and a key_id and differs from the persisted envelope in either, fails closed with EVENT_SIGNER_REQUIRED. The EventSigner protocol requires only sign and verify, so a signer that does not declare both cannot be compared against the envelope at all; for such a signer the mismatch is not distinguished and reaches the caller as a chain verdict. A signer declaring the same key_id with different key material likewise cannot be told apart from a forged chain and so fails full-chain integrity verification.",
             "External JSON Schema references define profile, declaration, and runtime payloads.",
             "The HTTP adapter wraps the reference engine's primitive declaration and grant hashes into the response objects defined by OpenAPI.",
-            "A reference WSGI adapter (sdk/python/nc25_universal_adapter.py) implements every route and validates each POST body against the packaged JSON Schemas with pinned jsonschema before calling the engine. It reads the reference X-Workload-Scope header rather than the body; that header does not authenticate a principal. Production derives role and requester from verified workload identity. It binds the posted activation profile and declaration to the engine's sealed hashes, requires the Idempotency-Key header to equal intent.idempotency_key, binds the path permit hash to the body, and maps engine outcomes to the declared HTTP statuses. The engine's default paths are standard-library only; the optional Ed25519 signers require the pinned cryptography wheel and fail closed without it. Production replaces the scope header with mTLS plus scoped OAuth.",
+            "A reference WSGI adapter (sdk/python/nc25_universal_adapter.py) implements every route and validates each POST body against the packaged JSON Schemas with pinned jsonschema before calling the engine. It reads the reference X-Workload-Scope header rather than the body; that header does not authenticate a principal. Production derives role and requester from verified workload identity. It binds the posted activation profile and declaration to the engine's sealed hashes, requires the Idempotency-Key header to equal intent.idempotency_key, binds the path permit hash to the body, and maps engine outcomes to the declared HTTP statuses. Working mode uses Ed25519 for the state witness and requires the pinned cryptography wheel; demonstration mode can use standard-library HMAC signers. Production replaces the scope header with mTLS plus scoped OAuth.",
             "A contract error is distinct from a normalized non-executable business result.",
             "Integrity failure returns no permit and requires an operational halt.",
         ],
@@ -1212,11 +1217,11 @@ def add_production(doc: Document) -> None:
             ("Connector-supplied evidence claims", "Inject an authoritative evidence resolver; exceptions, malformed output, and intent mismatch fail closed", "Override, malformed-output, and request/state binding tests"),
             ("Connector-supplied control and ambiguity flags", "Inject an authoritative control resolver (shipped injection point); derived results replace the intent flags and bind into the permit request hash; failures fail closed", "Independent control-derivation and spoofed-control-rejection tests"),
             ("In-memory event list", "Transactional append-only or WORM storage", "Retention configuration and restore test"),
-            ("Optional single-node SQLite idempotency", "Independent monotonic restore anchor, retained history, and a replay-safe result store; replication where multi-node availability is required", "Genuine older-snapshot restore refusal, concurrency, restart, and failover tests"),
+            ("Working-mode witnessed SQLite state", "Deploy the witness outside local rollback rights; retain matching full state and provide replication where required", "Genuine older-snapshot restore refusal, concurrency, restart, and failover tests"),
             ("In-memory execution replay", "Store execution request hash and receipt atomically with permit consumption", "Lost-response retry and changed-retry conflict tests"),
             ("Required local OTCS SQLite outbox", "Transactional replicated outbox or workflow store preserving exact requests, receipts, and reconciliation state", "Crash-before-call, ambiguous-response, and failover tests"),
             ("Project-idempotent OTCS append port", "Authenticated expected-head compare-and-swap client with signature and inclusion-proof verification", "Duplicate suppression, stale-head, signature, proof, and replay tests"),
-            ("Optional SQLite committed_resources history", "Managed windowed aggregate with pruning or compaction, replication where required, and trusted time", "Window-boundary, restart, retention, and failover tests"),
+            ("Persisted committed_resources history (optional in demonstration mode)", "Managed windowed aggregate with pruning or compaction, replication where required, and trusted time", "Window-boundary, restart, retention, and failover tests"),
             ("In-process RLock", "Database or distributed serialization across reservation, debit, and receipt creation", "Concurrent oversubscription and multi-process tests"),
             ("Full-chain verification per operation", "Indexed or checkpointed hot-path verification plus independent full-chain audits", "Scale benchmark and historical tamper tests"),
             ("Process clock", "Trusted UTC source with drift monitoring", "Clock source, thresholds, and alert evidence"),
@@ -1239,7 +1244,9 @@ def add_production(doc: Document) -> None:
             "The connector has no write path to profile, declaration, gate, or architect store.",
             "Operator and observer surfaces never expose gate internals.",
             "Grant revocation and expiry, permit expiry, permit signing-key revocation, and declaration validity are checked again at commit, not only at evaluation. Evidence status and derived controls are not re-resolved at commit, so a permit can be committed on the resolver state at its issuance for up to its sealed lifetime of at most 900 seconds; a shorter configured permit TTL narrows that window.",
-            "A profile-seal, declaration-seal, or event-chain failure is detected again on every operation and blocks every later operation while the damage remains; any other integrity failure, such as a permit hash or signature failure, refuses only the calls that meet it. The reference keeps no halt latch and records no integrity refusal, so production must stop the instance on any integrity failure until it is investigated.",
+            "A profile-seal, declaration-seal, or event-chain failure is detected again on every operation and blocks every later operation while the damage remains; working mode also checks protected state against a fresh witness and refuses operations on mismatch or unavailability. Permit-level integrity failures refuse the calls that meet them. The reference keeps no halt latch and records no integrity refusal, so production must stop the instance on any integrity failure until it is investigated.",
+            "Resolvers run only after the authorization checks, so response time can show how far a request got. A production evaluator must keep the operator's response time independent of the stage that decided.",
+            "Commit refusals reach the executor with their codes, including RESOURCE_WINDOW_LIMIT and STATE_ANCHOR_CHANGED, which name a gate. An integration that holds both the operator and the executor role must not pass those codes back to the connector.",
             "Logs and evidence use enterprise data-classification, retention, and access controls.",
         ],
     )
@@ -1253,7 +1260,7 @@ def add_production(doc: Document) -> None:
         [
             "Both posture values are required, non-executable, and fixed: missing_required_data is REFUSAL and ambiguity is MANUAL_REVIEW.",
             "Integrity failures remain raised hard errors because a compromised seal or ledger cannot safely author a new disposition.",
-            "This reference has no downstream caller or independent rule-conflict detector, so integrity_failure, downstream_unavailable, and rule_conflict are not decorative configuration fields.",
+            "The base evaluator has no domain execution caller or independent rule-conflict detector. The OTCS bridge and state witness have explicit failure paths; integrity_failure, downstream_unavailable and rule_conflict are not configurable profile fields.",
             "A production extension adds a reviewed runtime branch and a new schema version before adding another configurable failure condition.",
             "Every inbound profile, declaration, and runtime message has a normative JSON Schema, exercised by the shipped conformance suite. The reference adapter validates each POST body before the engine and refuses with SCHEMA_VALIDATION_UNAVAILABLE if jsonschema or the packaged schemas are absent or invalid. The engine enforces its semantic contract; integrators must enforce the same schema boundary on any other ingress path.",
             "The conformance suite activates date-time format checking and carries negative probes for malformed formats and overlong strings.",
@@ -1286,6 +1293,8 @@ def acceptance_rows() -> list[tuple[str, str, str]]:
         "declaration_field_census": ("Declaration field census", f"{CENSUS_TEST_COUNT} tests holding each fixed declaration and registry field to its classification in DECLARATION-FIELDS.md and to the engine line that consumes it", "The inventory and the document agree; a new field or a removed engine consumer is the first failure"),
         "contract_regressions": ("Contract regressions", f"{EXTERNAL_REGRESSION_COUNT} focused tests derived from the executable suite", "Each pins one contract fact: a defect the engine once had, or a refusal code that no other check witnessed"),
         "otcs_bridge": ("OTCS bridge", f"{OTCS_BRIDGE_TEST_COUNT} tests over the permit-gated append seam, including every declared refusal code of its own vocabulary", "Each refusal answers with its own code, and the declared vocabulary equals the measured one"),
+        "state_witness": ("Independent state witness", "Authenticated full-state commitments, cold rollback refusal, exact CAS recovery and lineage carry", "All scenarios pass"),
+        "state_witness_mutations": ("State witness mutations", "Causal changes to the model and a false-refusal control", "Each named scenario detects its corresponding change"),
         "failure_surface_ratchet": ("Failure-surface ratchet", "Layered closed-world vocabularies, both emission-point counts with the dynamic gap enumerated, runtime-observed witnesses, and architect decisions", "No unclassified emission path, no silent runtime sink, no unacknowledged baseline delta"),
         "package_verifier": ("Package integrity", "Sources, schemas, API routes, hashes, registry, document", "All package checks pass"),
     }
@@ -1360,7 +1369,7 @@ def add_new_domain(doc: Document) -> None:
             ("The new API looks like the banking API", "Provide a new domain mapping witness"),
             ("The old action name is reused", "Declare its effect class and resources in the new domain"),
             ("The adapter already has approvals", "Bind immutable evidence and exact authority to the new declaration"),
-            ("A manual reviewer can override refusal", "Create a new approved version or proceed outside the automated path"),
+            ("A manual reviewer can override refusal", "Proceed outside the automated path, or create a new approved version: through the connector's lineage registry it is counted against the revision budget and starts with at most the structural capacity its predecessor carried, so it cannot rescue an exhausted budget"),
             ("A central ledger can keep all details", "Keep full evidence local and publish only the hash-only projection"),
         ],
         [4100, 5260],
@@ -1401,7 +1410,7 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("README.md", "Reader entry point and claim boundary"),
             ("SOURCE-MANIFEST.json", "Immutable external-input hashes"),
             ("PACKAGE-MANIFEST.json", "SHA-256 and byte-length coverage of shipped package files"),
-            ("requirements-lock.txt", "Pinned schema, YAML, and DOCX tool dependencies, plus the optional cryptography runtime"),
+            ("requirements-lock.txt", "Pinned schema, YAML and DOCX dependencies; cryptography is required in working mode"),
             ("LICENSE", "Per-file documentation and code licensing"),
             ("core/nc25-core-crosswalk.json", "Exact core source anchors"),
             ("core/schemas/profile.schema.json", "Domain profile contract"),
@@ -1412,7 +1421,10 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("sdk/python/nc25_universal_ledger.py", "Reference state machine"),
             ("sdk/python/nc25_universal_adapter.py", "Reference WSGI HTTP adapter enforcing the wire contract"),
             ("sdk/python/nc25_otcs_bridge.py", "Permit-gated OTCS append bridge with durable recovery outbox"),
-            ("sdk/python/nc25ol_reader.py", "Independent, fingerprint-pinned observer-export reader"),
+            ("sdk/python/nc25ol_reader.py", "Independent, fingerprint-pinned observer-export reader; checks that a later export extends a retained one"),
+            ("sdk/python/nc25_state_witness.py", "Signed independent state commitments and pending-operation recovery"),
+            ("tools/state_witness_service.py", "Explicit enrolment and reference witness service"),
+            ("STATE-WITNESS.md", "Provisioning, working/demonstration modes and trust boundary"),
             ("profiles/PROFILE-AUTHORING-CHECKLIST.md", "Required profile authoring gates"),
             ("profiles/banking/", "Bank profile and questionnaire crosswalk"),
             ("profiles/document-release/reference-connection.json", "Second executable reference profile"),

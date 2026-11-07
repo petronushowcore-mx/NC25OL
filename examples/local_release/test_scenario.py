@@ -204,7 +204,7 @@ class Cases(unittest.TestCase):
         changed = copy.deepcopy(a.declaration)
         changed['expires_at'] = '2027-07-28T00:00:00Z'
         # A valid other engine, not corruption that its integrity check rejects first.
-        a.engine = s.UniversalConnectionLedger(a.profile, changed, a.signing_key, clock=a.clock)
+        a.engine = s.UniversalConnectionLedger(a.profile, changed, a.signing_key, clock=a.clock, runtime_mode="demonstration")
         try:
             with self.assertRaisesRegex(ValueError, '^PROJECTION_ENGINE_MISMATCH$'):
                 a.observe()

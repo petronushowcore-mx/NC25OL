@@ -58,7 +58,7 @@ class Cases(unittest.TestCase):
             resolved['intent_id'] = intent['intent_id']
             return resolved
         return UniversalConnectionLedger(self.profile, self.declaration, self.signing_key, clock=self.clock,
-            state_path=self.path/'ledger.sqlite', evidence_resolver=evidence, control_resolver=controls)
+            state_path=self.path/'ledger.sqlite', evidence_resolver=evidence, control_resolver=controls, runtime_mode="demonstration")
 
     def start(self, drop=False, fault=lambda p: None):
         self.process = subprocess.Popen([sys.executable, '-B', '-u', str(Path(dr.__file__))], stdin=subprocess.PIPE,

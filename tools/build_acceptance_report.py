@@ -54,6 +54,8 @@ GATE_ROWS = {
     "declaration_field_census": "Declaration field census",
     "contract_regressions": "Contract regression cases",
     "otcs_bridge": "OTCS bridge behaviour and refusal vocabulary",
+    "state_witness": "Independent state witness and recovery",
+    "state_witness_mutations": "State-witness causal mutations",
     "failure_surface_ratchet": "Failure-surface ratchet",
     "package_verifier": "Package integrity checks",
 }

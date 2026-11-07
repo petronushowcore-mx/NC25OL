@@ -16,6 +16,123 @@ the README title and every other version field carry all three.
 Versions up to 0.0.11 are pre-release; in them the second digit is not used,
 and each entry is a patch.
 
+## 01.09.04
+
+Working mode is the default and requires protected state and an independent signed state witness. Configure both before upgrading an existing connector. A working-mode invocation without protected state is refused with `PROTECTED_STATE_REQUIRED`. Demonstration mode is an explicit choice for examples. See [State witness](STATE-WITNESS.md) for configuration and recovery.
+
+Rollback protection assumes independent administration of the witness and its keys. Anyone able to roll back local storage must also be unable to use the engine's `signing_key`, which authenticates local state. A writer with that key can present an older state as a new pending update.
+
+If restoring an outbox backup brings back a `PREPARED` row whose permit was already consumed, the bridge now records `RECONCILIATION_REQUIRED`. Check the outcome in OTCS before attempting the operation again. Other dead permits in `PREPARED` still give `NOT_EXECUTED`.
+
+Paired with Spectrum `v00.09.02`. This Ledger-only revision answers an
+independent review of 01.09.03: it closes the defects the review reproduced
+and states the limits it found.
+
+Upgrading from 01.09.03: every declaration must carry `revision`
+(`revision_index`, `predecessor_declaration_hash`, `revision_budget`); a
+declaration without it is refused with `DECLARATION_FIELDS`. Give an existing
+declaration `{"revision_index": 0, "predecessor_declaration_hash": null,
+"revision_budget": <the number of revisions its connector may ever have>}`.
+The mapping witness hash now covers the witness
+together with the `profile_id` and `domain.domain_name` of its profile, so every
+profile's `witness_hash` changes, and with it the profile hash, the
+declaration's `profile_binding.profile_hash` and
+`mapping_witness_binding.witness_hash`, the declaration hash, and the
+`binding` of grants and intents. Recompute the witness hash with
+`mapping_witness_hash(profile)`. State persisted under the former hashes is not
+restored. A profile that gives an action whose effect class mutates external
+state a structural cost of zero is now refused with
+`EFFECTFUL_ACTION_ZERO_COST`.
+
+- Counts declaration revisions and stops them from replenishing the
+  structural budget. A new `DeclarationLineage` registry holds one lineage per
+  connector: the genesis opens it and fixes `revision_budget`, a second
+  genesis is refused, `close_for_revision` closes the head for one named
+  successor and records `DECLARATION_SUPERSEDED` with the capacity it carries
+  (remaining capacity less active reservations), and the successor activates
+  only as the next index after a closed head that names it, under the same
+  budget and within it, with at most the carried capacity. A superseded
+  declaration (new registry and engine state `SUPERSEDED`) admits no new grant
+  or evaluation; permits issued before may still commit. Without the registry
+  only a genesis activates, and a re-versioned declaration that presents
+  itself as a new genesis still starts with its full capacity: the counter
+  binds only the declarations admitted through one shared registry, which the
+  deployment must use for every engine of the connector. Before this, a new declaration version restored
+  the full capacity at no revision cost, which the core's two-budget closure
+  forbids; crosswalk `A53-A59-REVISION` and section 14 now describe the
+  mechanism. New refusals: `DECLARATION_REVISION`, `REVISION_INDEX`,
+  `REVISION_BUDGET`, `REVISION_BUDGET_EXHAUSTED`, `REVISION_PREDECESSOR`,
+  `REVISION_LINEAGE_REQUIRED`, `REVISION_LINEAGE_EXISTS`,
+  `REVISION_LINEAGE_UNKNOWN`, `REVISION_PREDECESSOR_NOT_HEAD`,
+  `REVISION_INDEX_NOT_NEXT`, `REVISION_BUDGET_CHANGED`,
+  `REVISION_PREDECESSOR_NOT_CLOSED`, `REVISION_NOT_HEAD`,
+  `REVISION_ALREADY_CLOSED`, `REVISION_SUCCESSOR_HASH`,
+  `DECLARATION_SUPERSEDED`, `LINEAGE_INVALID`, `LINEAGE_KEY_REQUIRED`,
+  `LINEAGE_PATH`, `LINEAGE_MAC_FAILURE`, `LINEAGE_SHAPE`.
+- Binds the mapping witness to its profile. A witness copied unchanged into a
+  profile with another identifier or domain name used to validate; it now
+  fails as `WITNESS_HASH_MISMATCH` until it is hashed for that profile. Whether
+  the mapping holds for a domain remains a review obligation.
+- Refuses an externally mutating action with zero structural cost, which
+  committed without ever touching the structural budget, so a declaration with
+  capacity zero admitted it without limit.
+- Lets the independent reader check that a later observer export extends a
+  retained one (`verify_extension`, `--previous`), refusing a shorter export
+  with `EXTENSION_SHORTER_THAN_PREVIOUS` and a forked one with
+  `EXTENSION_FORKS_PREVIOUS`. A retained export is a partial external anchor
+  against a rolled-back or forked private ledger; READING.md states its limits.
+- Moves the observer export to format `nc25ol-observer-export/v2`: each grant
+  revocation and declaration supersession becomes a `GOVERNANCE` record
+  (`AUTHORITY_REVOKED`, `DECLARATION_SUPERSEDED`) with the event's own time and
+  subject, so a cold-start rollback that removes an exported revocation is
+  visible to the extension check. The reader verifies v1 and v2, counts
+  `revoked_grants` and `superseded_declarations` for v2, and refuses an
+  extension across formats with `EXTENSION_FORMAT_MISMATCH`. Permit
+  signing-key revocations append no event and are not projected. Grant and
+  declaration identifiers become public in the export.
+- Refuses a signed export in which a committed execution has no earlier
+  authorization under the same `subject_ref`
+  (`RECORD_COMMIT_WITHOUT_AUTHORIZATION`).
+- OTCS bridge: a definitive rejection of a retry from `CALLING` or `AMBIGUOUS`
+  can no longer be recorded as a failed execution or as `NOT_EXECUTED`: the
+  earlier call may have committed, so the row goes to
+  `RECONCILIATION_REQUIRED` with `OTCS_REJECTED_AFTER_PRIOR_CALL`. The port
+  contract requires a known project-scoped key to be answered with its
+  original receipt before any head comparison. OTCS digests travel on the wire
+  and stay in the stored receipt exactly as OTCS supplied them; comparisons
+  ignore case.
+- OTCS bridge: a downstream call holds its outbox row under a lease (new
+  columns `lease_owner` and `lease_until`; constructor argument
+  `call_lease_seconds`, default 120, at most 900). `recover` refuses a row
+  whose lease is live with `OTCS_CALL_IN_FLIGHT` and takes over only an
+  expired one; a worker whose lease was taken over writes nothing and raises
+  `OTCS_LEASE_LOST`. Before this, a recovery run during an in-flight call made
+  a second downstream call, and with a port without idempotent replay a second
+  effect. The lease must exceed the port's call timeout. New refusals:
+  `OTCS_CALL_IN_FLIGHT`, `OTCS_CALL_LEASE_SECONDS`, `OTCS_LEASE_LOST`.
+  Upgrading: the constructor adds the two columns to an outbox of 01.09.03,
+  and an outbox so migrated is refused by 01.09.03; a `CALLING` row written by
+  01.09.03 has no lease and counts as expired, so drain 01.09.03 workers before
+  01.09.04 workers run recovery.
+- States, in the README, the specification, the runbook, the authoring
+  checklist and the core crosswalk: that across time the disposition tells a structural
+  refusal from a window refusal, so resubmissions count as probes; that the
+  engine never retires a state anchor and the downstream compare-and-swap is
+  the load-bearing state check; the two meanings of halt and the permit-level
+  integrity failures that halt only their own call (section 7.4 corrected,
+  crosswalk `T67-HALT` aligned); that the event key cannot rotate within a
+  chain; that commit refusals name a gate to the executor; that response time
+  can reveal the stage; that the submitted `committed_at` is not stored; that
+  `intent_id` is not unique and is published by the observer export; the OTCS
+  port the bridge requires and how the public OTCS registry differs from it;
+  and the forbidden-effect and history wording of the crosswalk.
+- READING.md says what `OBSERVER_EXPORT_PROJECTION_MISMATCH` actually guards
+  (two copies of one mapping diverging, not tampering) and that the signed
+  statement carries no time and the export key has no revocation in the format.
+- The declaration field census classifies `interfaces.off_limits_system_ids` as
+  a declaration-consistency binding, not a runtime refusal, and records what a
+  seal establishes and what the intent's history fields do.
+
 ## 01.09.03
 
 Paired with Spectrum `v00.09.02`. This Ledger-only revision retains the recorded

@@ -45,7 +45,10 @@ DECLARATION = {
     "instance_scope.target_system_ids": ("G", 'scope["target_system_ids"]', "allowlisted targets"),
     "instance_scope.action_target_bindings": ("G", 'scope["action_target_bindings"]', "action-to-target restriction"),
     "instance_scope.scope_constraints": ("G", 'scope["scope_constraints"]', "named scope dimensions"),
-    "structural_budget.capacity": ("G", 'structural["capacity"]', "finite structural capacity"),
+    "structural_budget.capacity": ("G", 'structural["capacity"]', "finite structural capacity; a successor's is capped by the capacity its predecessor carried"),
+    "revision.revision_index": ("G", 'self.declaration["revision"]["revision_index"]', "lineage position: working mode requires the protected registry; explicit demonstration mode alone permits genesis without it; successors follow the closed head"),
+    "revision.predecessor_declaration_hash": ("G", 'self.declaration["revision"]["predecessor_declaration_hash"]', "the closed lineage head that names this declaration as its successor"),
+    "revision.revision_budget": ("G", 'self.declaration["revision"]["revision_budget"]', "finite revision count fixed by the genesis; a head at the budget cannot be closed"),
     "resource_limits[].resource_id": ("G", 'limit["resource_id"]', "catalogue resource identity"),
     "resource_limits[].max_per_intent": ("G", 'limit["max_per_intent"]', "per-intent limit"),
     "resource_limits[].max_committed_per_window": ("G", 'limit["max_committed_per_window"]', "window commitment limit"),
@@ -54,7 +57,7 @@ DECLARATION = {
     "governance.authority_issuer_id": ("G", 'self.declaration["governance"]["authority_issuer_id"]', "grant issuer actor"),
     "governance.revision_authority_ids": ("G", 'governance["revision_authority_ids"]', "grant revokers; no revision permission"),
     "governance.no_live_gate_override": ("B", 'governance["no_live_gate_override"] is not True', "constant true; no external governance proof"),
-    "interfaces.off_limits_system_ids": ("G", 'interfaces["off_limits_system_ids"]', "target overlap refusal"),
+    "interfaces.off_limits_system_ids": ("B", 'interfaces["off_limits_system_ids"]', "declaration consistency only: targets are allowlisted, so the list adds no runtime refusal"),
     "mapping_witness_binding.witness_id": ("B", 'witness_binding["witness_id"] != profile["mapping_witness"]["witness_id"]', "mapping witness identity binding"),
     "mapping_witness_binding.witness_hash": ("B", 'witness_binding["witness_hash"]', "mapping witness digest binding"),
 }
@@ -94,6 +97,11 @@ RETIRED_FORMAT_REFUSALS = (
     "STRUCTURAL_UNIT",
     "WORKLOAD_IDENTITY_ISSUER",
 )
+
+# The lifecycle states the engine creates and restores, in the order the three
+# places that name them list them: the registry schema enum, the registry
+# projection's check and the restore path's check.
+ENGINE_STATES = ("DRAFT", "ACTIVE", "SUPERSEDED")
 
 REGISTRY = (
     "schema_version", "connector_id", "profile_id", "profile_version",
@@ -260,7 +268,7 @@ def audit(root: Path = ROOT, *, declaration_schema: dict | None = None,
     for name in REGISTRY:
         if name not in registry_leaves:
             errors.append(f"MISSING_REGISTRY_FIELD:{name}")
-    if tuple(registry_schema["properties"]["status"].get("enum", ())) != ("DRAFT", "ACTIVE"):
+    if tuple(registry_schema["properties"]["status"].get("enum", ())) != ENGINE_STATES:
         errors.append("REGISTRY_STATUS_OUTSIDE_ENGINE_STATES")
     start = engine_code.find("def validate_declaration(")
     end = engine_code.find("\nclass SystemClock:", start)
@@ -285,8 +293,8 @@ def audit(root: Path = ROOT, *, declaration_schema: dict | None = None,
         leaf = name.rsplit(".", 1)[-1]
         if f'"{leaf}":' not in registry_block:
             errors.append(f"MISSING_REGISTRY_PROJECTION:{name}")
-    if (_status_states(engine_code, "_assert_registry_projection", "record") != ("DRAFT", "ACTIVE")
-            or _status_states(engine_code, "_restore_checked_state", "state") != ("DRAFT", "ACTIVE")):
+    if (_status_states(engine_code, "_assert_registry_projection", "record") != ENGINE_STATES
+            or _status_states(engine_code, "_restore_checked_state", "state") != ENGINE_STATES):
         errors.append("REGISTRY_ENGINE_STATUS_MISMATCH")
     return errors
 
@@ -333,9 +341,17 @@ def render_document(root: Path = ROOT) -> str:
         "does not retire the published engine vocabulary or replace its domain guards.",
         "The baseline retains the earlier loss record and its original explanation",
         "alongside this separately stated wire-observation change.",
-        "", "The registry retains 16 fixed fields. Its `status` domain is `DRAFT` and",
-        "`ACTIVE`, the only states created and restored by the engine. `revoked` reports",
-        "whether any grant was revoked; it is not a connector-level `REVOKED` state.",
+        "", "The registry retains 16 fixed fields. Its `status` domain is `DRAFT`,",
+        "`ACTIVE` and `SUPERSEDED`, the only states created and restored by the engine;",
+        "`SUPERSEDED` follows `close_for_revision`. `revoked` reports whether any grant",
+        "was revoked; it is not a connector-level `REVOKED` state.",
+        "", "`predecessor_declaration_hash` left the declaration in 01.09.03 as a",
+        "format-only leaf. It returns in 01.09.04 under `revision`, with a runtime",
+        "consumer: activation checks it, with `revision_index` and `revision_budget`,",
+        "against the lineage registry (`DeclarationLineage`), which refuses a second",
+        "genesis for a connector, admits a successor only after its predecessor was",
+        "closed for it, bounds the number of revisions and caps the successor's",
+        "structural capacity at the capacity the predecessor carried.",
         "", "| Registry field | Decision | Engine reference |",
         "|---|---|---|",
     ])
@@ -345,6 +361,20 @@ def render_document(root: Path = ROOT) -> str:
         reference = f"`{ENGINE}:{number}`" if number is not None else "MISSING"
         lines.append(f"| `{name}` | retain projection | {reference} |")
     lines.extend([
+        "", "A seal in this package fixes bytes: the profile, declaration, permit and",
+        "event hashes show that an object has not changed since it was hashed. A seal",
+        "does not show that an object existed before an event. Precedence needs an",
+        "ordered record outside the object; for a declaration that record is the",
+        "`DECLARATION_ACTIVATED` event of the local chain, and for a published file an",
+        "independent timestamp. A self-declared flag such as `frozen_before_event` is a",
+        "format check by the rule that retired the fields above.",
+        "", "The same rule applied to the intent: `payload_hash` and",
+        "`history_summary_hash` are checked by the engine for SHA-256 form only and",
+        "otherwise enter only the whole-object request hash; no engine decision reads",
+        "them. The permit body carries `state_anchor_hash` but no history field, so the",
+        "history reaches the permit only through its request hash. The OTCS bridge and",
+        "the local document gateway bind both fields to their own operation; an",
+        "integration without such a binding gets no history check from the engine.",
         "", "The inventory check rejects a new unclassified schema leaf before checking",
         "source anchors. A source anchor proves that a field reaches a named code path;",
         "behavioral suites must separately establish refusal and binding semantics.",

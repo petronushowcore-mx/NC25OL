@@ -3,17 +3,27 @@
 ## Scope
 
 This repository is a reference and conformance package. Its security-relevant
-surface is the reference engine (`sdk/python/nc25_universal_ledger.py`), the
-reference WSGI adapter (`sdk/python/nc25_universal_adapter.py`), the JSON
-Schemas under `core/schemas/`, and the wire contract in
-`protocol/universal-connection.openapi.yaml`.
+surface includes the reference engine (`sdk/python/nc25_universal_ledger.py`),
+the WSGI adapter (`sdk/python/nc25_universal_adapter.py`), the state-witness
+client, service and protected store (`sdk/python/nc25_state_witness.py` and
+`tools/state_witness_service.py`), the OTCS bridge and outbox
+(`sdk/python/nc25_otcs_bridge.py`), the JSON Schemas under `core/schemas/`,
+and the wire contract in `protocol/universal-connection.openapi.yaml`.
 
-The package authenticates no calling principal and provides no production
-identity, transport, key custody, or distributed-state layer; those are the
-responsibility of a deployment and are documented as out of scope in the
-README "Boundary of the claim". A report that requires spoofing an
-authenticated principal, leaking a bearer permit handle, or otherwise
-substituting the production identity and transport layer is out of scope.
+The reference application adapter does not authenticate a calling principal.
+The witness protocol does authenticate signed requests and pinned responses;
+it does not authenticate application roles or judge admissibility. Production
+identity, TLS termination, key custody, independent storage administration and
+backup/restore authority remain deployment responsibilities. See STATE-WITNESS.md
+and README "Boundary of the claim". The outbox admission binding is not a MAC
+on all outbox state or a seal over downstream receipts.
+
+Reports about failure of the shipped witness authentication, freshness, CAS,
+recovery or local rollback checks are in scope under their stated trust model.
+Reports that require replacing trusted code, configured identities or keys,
+rolling back the independent witness with local state, or compromising an
+unshipped production identity/transport layer must state that prerequisite;
+they do not demonstrate failure within the reference guarantee.
 
 In scope: any input, ordering, or state under which a declared fail-closed
 surface fails open; any path to a committed effect outside the granted action,

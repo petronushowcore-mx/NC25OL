@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
 from nc25_universal_ledger import (  # noqa: E402
     ContractViolation,
+    DeclarationLineage,
     FixedClock,
     IntegrityViolation,
     ROLE_ARCHITECT,
@@ -238,6 +239,10 @@ UNROUTED_BY_DESIGN = {
         "an in-process check the bridge makes before a downstream call; the wire "
         "contract exposes the permit view, not a verification verdict"
     ),
+    "close_for_revision": (
+        "a governance act on the lineage registry, made out of band like key "
+        "custody; the wire contract mounts activation, not supersession"
+    ),
 }
 
 
@@ -366,6 +371,7 @@ class ConnectionSuite:
         evidence_resolver=None,
         permit_signer=None,
         control_resolver=None,
+        lineage=None,
     ) -> tuple[UniversalConnectionLedger, dict, dict]:
         bound = bind_fixture(
             profile or self.profile,
@@ -383,7 +389,8 @@ class ConnectionSuite:
             evidence_resolver=evidence_resolver,
             permit_signer=permit_signer,
             control_resolver=control_resolver,
-        )
+            lineage=lineage,
+            runtime_mode="demonstration")
         engine.activate(
             self.fx.approval_owner,
             "evidence://synthetic/declaration-activation",
@@ -537,7 +544,7 @@ class ConnectionSuite:
                 signing_key=b"synthetic-reference-signing-key",
                 clock=self.clock,
                 permit_ttl_seconds=901,
-            )
+                runtime_mode="demonstration")
 
     def test_permit_expiry_is_the_earliest_of_its_three_bounds(self) -> None:
         # A permit expires at the earliest of its TTL, its grant's validity,
@@ -1027,7 +1034,7 @@ class ConnectionSuite:
                             engine.profile, engine.declaration,
                             signing_key=b"synthetic-reference-signing-key", clock=self.clock,
                             state_path=state_path,
-                        )
+                            runtime_mode="demonstration")
                         engine.activate(self.fx.approval_owner, "evidence://synthetic/activation", actor_scope="nc25.governance")
                         engine.issue_grant(grant, actor_scope="nc25.governance")
                     result = engine.evaluate_intent(intent, self.evidence, actor_scope="nc25.operator")
@@ -1054,7 +1061,7 @@ class ConnectionSuite:
                     self.assertEqual(engine.structural_remaining, capacity)
                     self.assertEqual(engine.receipt_hashes, receipts)
                     if persistent:
-                        reopened = UniversalConnectionLedger(engine.profile, engine.declaration, signing_key=b"synthetic-reference-signing-key", clock=self.clock, state_path=state_path)
+                        reopened = UniversalConnectionLedger(engine.profile, engine.declaration, signing_key=b"synthetic-reference-signing-key", clock=self.clock, state_path=state_path, runtime_mode="demonstration")
                         with self.assertRaisesRegex(ContractViolation, "^STATE_ANCHOR_CHANGED(:|$)"):
                             reopened.commit_execution(self.execution_request(reopened, result, intent), actor_scope="nc25.executor", route_permit_hash=result["permit_hash"])
                     fresh_intent, fresh_evidence = unique_intent(intent, self.evidence, "fresh-after-anchor")
@@ -1244,7 +1251,7 @@ class ConnectionSuite:
         # cannot say whether a role is the RIGHT owner - only that it is the
         # one the method happens to demand. The adapter's route table is an
         # independent author of that judgement, so the two sources are made to
-        # agree. The four methods with no route are named with their reason
+        # agree. The five methods with no route are named with their reason
         # rather than skipped silently: "no second source" is a fact worth
         # asserting, and a route appearing for one of them must be noticed.
         roles = harvested_surface_roles()
@@ -1280,7 +1287,7 @@ class ConnectionSuite:
         # Without it the list absorbs the loss quietly, which is how an
         # exemption field returns after being refused entry.
         self.assertEqual(
-            len(UNROUTED_BY_DESIGN), 4,
+            len(UNROUTED_BY_DESIGN), 5,
             "the exempt list changed size - an operation left the routed set",
         )
         # The other way work escapes every sweep: mount it on the adapter and
@@ -1352,6 +1359,165 @@ class ConnectionSuite:
                 actor_scope="nc25.operator",
             )
 
+    # ---- revision lineage -------------------------------------------------
+    def successor_declaration(
+        self, predecessor: UniversalConnectionLedger, **revision: object
+    ) -> dict:
+        """The next declaration version in the predecessor's lineage."""
+        successor = copy.deepcopy(predecessor.declaration)
+        major, minor, patch = successor["declaration_version"].split(".")
+        successor["declaration_version"] = f"{major}.{minor}.{int(patch) + 1}"
+        successor["revision"] = {
+            "revision_index": predecessor.declaration["revision"]["revision_index"] + 1,
+            "predecessor_declaration_hash": predecessor.declaration_hash,
+            "revision_budget": predecessor.declaration["revision"]["revision_budget"],
+            **revision,
+        }
+        return successor
+
+    def lineage_intent(self, intent: dict, suffix: str) -> tuple[dict, dict]:
+        fresh = copy.deepcopy(intent)
+        fresh["intent_id"] = f"lineage-intent-{suffix}"
+        fresh["idempotency_key"] = f"lineage-key-{suffix}"
+        evidence = copy.deepcopy(self.evidence)
+        evidence["intent_id"] = fresh["intent_id"]
+        return fresh, evidence
+
+    def test_revision_carries_remaining_capacity_and_closes_the_predecessor(self) -> None:
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, _ = self.engine(lineage=lineage)
+        connector_id = first.declaration["connector"]["connector_id"]
+        genesis_hash = first.declaration_hash
+        committed = first.evaluate_intent(intent, self.evidence, actor_scope=ROLE_OPERATOR)
+        first.commit_execution(
+            self.execution_request(first, committed, intent),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=committed["permit_hash"],
+        )
+        pending_intent, pending_evidence = self.lineage_intent(intent, "pending")
+        pending = first.evaluate_intent(pending_intent, pending_evidence, actor_scope=ROLE_OPERATOR)
+        self.assertEqual(pending["disposition"], "ALLOW")
+        carried = self.fx.capacity - 2 * self.fx.action_cost
+
+        successor = self.successor_declaration(first)
+        successor_hash = sha256_hex(successor)
+        closed = first.close_for_revision(successor_hash, actor_scope=ROLE_GOVERNANCE)
+        self.assertEqual(closed["carried_capacity"], carried)
+        self.assertEqual(closed["successor_declaration_hash"], successor_hash)
+        self.assertEqual(
+            first.close_for_revision(successor_hash.lower(), actor_scope=ROLE_GOVERNANCE),
+            closed, "a repeated close for the same successor is answered from the record",
+        )
+        self.assertEqual(first.ledger.events_copy()[-1]["event_type"], "DECLARATION_SUPERSEDED")
+        self.assertEqual(
+            first.registry_record(connector_id, actor_scope=ROLE_ARCHITECT)["status"], "SUPERSEDED"
+        )
+        later_intent, later_evidence = self.lineage_intent(intent, "after-close")
+        with self.assertRaises(ContractViolation) as caught:
+            first.evaluate_intent(later_intent, later_evidence, actor_scope=ROLE_OPERATOR)
+        self.assertEqual(caught.exception.code, "DECLARATION_SUPERSEDED")
+        # The permit issued before the close still commits here: its reservation
+        # was left out of the carried capacity.
+        receipt = first.commit_execution(
+            self.execution_request(first, pending, pending_intent),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=pending["permit_hash"],
+        )
+        self.assertEqual(receipt["outcome"], "COMMITTED")
+
+        second, second_intent, _ = self.engine(declaration=successor, lineage=lineage)
+        self.assertEqual(second.declaration_hash, successor_hash)
+        self.assertEqual(second.structural_remaining, carried)
+        activation = second.ledger.events_copy()[0]["payload"]
+        self.assertEqual(
+            (activation["revision_index"], activation["predecessor_declaration_hash"],
+             activation["structural_capacity"]),
+            (1, genesis_hash, carried),
+        )
+        record = lineage.record(connector_id)
+        self.assertEqual(
+            (record["head_declaration_hash"], record["revision_index"], record["state"]),
+            (successor_hash, 1, "OPEN"),
+        )
+        result = second.evaluate_intent(second_intent, self.evidence, actor_scope=ROLE_OPERATOR)
+        self.assertEqual(result["disposition"], "ALLOW")
+
+    def test_a_revision_never_adds_structural_capacity(self) -> None:
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, _ = self.engine(lineage=lineage)
+        committed = first.evaluate_intent(intent, self.evidence, actor_scope=ROLE_OPERATOR)
+        first.commit_execution(
+            self.execution_request(first, committed, intent),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=committed["permit_hash"],
+        )
+        successor = self.successor_declaration(first)
+        successor["structural_budget"]["capacity"] = self.fx.capacity * 10
+        first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE)
+        second, _, _ = self.engine(declaration=successor, lineage=lineage)
+        self.assertEqual(second.structural_remaining, self.fx.capacity - self.fx.action_cost)
+
+    def test_the_revision_budget_is_finite(self) -> None:
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        genesis = copy.deepcopy(self.declaration)
+        genesis["revision"]["revision_budget"] = 1
+        first, _, _ = self.engine(declaration=genesis, lineage=lineage)
+        successor = self.successor_declaration(first)
+        first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE)
+        second, _, _ = self.engine(declaration=successor, lineage=lineage)
+        third = self.successor_declaration(second)
+        with self.assertRaises(ContractViolation) as caught:
+            second.close_for_revision(sha256_hex(third), actor_scope=ROLE_GOVERNANCE)
+        self.assertEqual(caught.exception.code, "REVISION_BUDGET_EXHAUSTED")
+        self.assertEqual(second.status, "ACTIVE", "a refused close leaves the head open")
+
+    def test_revision_lineage_refuses_each_break_by_name(self) -> None:
+        def refused(code: str, call) -> None:
+            with self.subTest(code=code):
+                with self.assertRaises(ContractViolation) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, code)
+
+        # No registry: only a genesis activates, and nothing can be closed.
+        plain, _, _ = self.engine()
+        successor = self.successor_declaration(plain)
+        refused("REVISION_LINEAGE_REQUIRED",
+                lambda: plain.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE))
+        refused("REVISION_LINEAGE_REQUIRED", lambda: self.engine(declaration=successor))
+
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        refused("REVISION_LINEAGE_UNKNOWN", lambda: self.engine(declaration=successor, lineage=lineage))
+        first, intent, _ = self.engine(lineage=lineage)
+        twin, _, _ = self.engine(lineage=lineage)   # the same genesis again: idempotent
+        self.assertEqual(twin.declaration_hash, first.declaration_hash)
+        other_genesis = copy.deepcopy(self.declaration)
+        other_genesis["declaration_version"] = "9.9.9"
+        refused("REVISION_LINEAGE_EXISTS", lambda: self.engine(declaration=other_genesis, lineage=lineage))
+        successor = self.successor_declaration(first)
+        successor_hash = sha256_hex(successor)
+        refused("REVISION_PREDECESSOR_NOT_CLOSED", lambda: self.engine(declaration=successor, lineage=lineage))
+        refused("REVISION_SUCCESSOR_HASH",
+                lambda: first.close_for_revision("not-a-hash", actor_scope=ROLE_GOVERNANCE))
+        refused("REVISION_SUCCESSOR_HASH",
+                lambda: first.close_for_revision(first.declaration_hash, actor_scope=ROLE_GOVERNANCE))
+        first.close_for_revision(successor_hash, actor_scope=ROLE_GOVERNANCE)
+        refused("REVISION_ALREADY_CLOSED",
+                lambda: first.close_for_revision("A" * 64, actor_scope=ROLE_GOVERNANCE))
+        refused("REVISION_PREDECESSOR_NOT_HEAD", lambda: self.engine(
+            declaration=self.successor_declaration(first, predecessor_declaration_hash="B" * 64),
+            lineage=lineage))
+        refused("REVISION_INDEX_NOT_NEXT", lambda: self.engine(
+            declaration=self.successor_declaration(first, revision_index=2), lineage=lineage))
+        refused("REVISION_BUDGET_CHANGED", lambda: self.engine(
+            declaration=self.successor_declaration(first, revision_budget=7), lineage=lineage))
+        second, _, _ = self.engine(declaration=successor, lineage=lineage)
+        self.assertEqual(second.declaration_hash, successor_hash)
+        # The twin still believes it is ACTIVE; the registry answers for it.
+        self.assertEqual(twin.status, "ACTIVE")
+        twin_intent, twin_evidence = self.lineage_intent(intent, "twin")
+        refused("DECLARATION_SUPERSEDED",
+                lambda: twin.evaluate_intent(twin_intent, twin_evidence, actor_scope=ROLE_OPERATOR))
+        refused("REVISION_NOT_HEAD",
+                lambda: twin.close_for_revision("C" * 64, actor_scope=ROLE_GOVERNANCE))
+        refused("LINEAGE_INVALID", lambda: self.engine(lineage=object()))
+
     def test_material_change_requires_rebinding(self) -> None:
         changed = copy.deepcopy(self.profile)
         changed["domain"]["description"] += " Material revision."
@@ -1361,7 +1527,7 @@ class ConnectionSuite:
                 self.declaration,
                 signing_key=b"synthetic-reference-signing-key",
                 clock=self.clock,
-            )
+                runtime_mode="demonstration")
 
 
     def test_profile_control_classes_are_pairwise_disjoint(self) -> None:
@@ -1384,7 +1550,7 @@ class ConnectionSuite:
                 bound[1],
                 signing_key=b"synthetic-reference-signing-key",
                 clock=self.clock,
-            )
+                runtime_mode="demonstration")
 
     def test_concurrent_structural_reservation_is_serialized(self) -> None:
         declaration = copy.deepcopy(self.declaration)

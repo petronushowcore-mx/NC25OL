@@ -31,10 +31,10 @@ def in_environment_directory(relative: Path) -> bool:
 
 
 EXPECTED_PROFILE_HASH = (
-    "E47781D27DCEE82130AAD20AA5EBEC508ACECD62054DD9E3F8F18ABB9C1B687E"
+    "A6241D11E2E0ECA2215211659F2B00024C6B8E056E3CF91051BCB3635B0DB51A"
 )
 EXPECTED_DECLARATION_HASH = (
-    "CF36ED7013155C113B76C17E089CCC24FFCEB73672CC5FF57398B069F7897097"
+    "FFF1C5E7D2AB4DC0E6B10A9EC2D95E679709D5FE2FBF61FAA650F37FE35364E1"
 )
 STANDALONE_PACKAGE_CHECK_IDS = frozenset(
     {
@@ -685,6 +685,12 @@ def acceptance_report_row_mismatches() -> list[str]:
         "OTCS bridge behaviour and refusal vocabulary": counts.test_method_count(
             ROOT / "tests" / "test_otcs_bridge.py", "OTCSBridgeRegressions"
         ),
+        "Independent state witness and recovery": counts.test_method_count(
+            ROOT / "tests" / "test_state_witness.py", "ProtectedStateTests"
+        ),
+        "State-witness causal mutations": counts.literal_collection_size(
+            ROOT / "tests" / "test_state_witness_mutations.py", "MUTATIONS"
+        ),
         "Failure-surface ratchet": 1,
     }
     problems: list[str] = []
@@ -846,7 +852,7 @@ def acceptance_runner_bytecode_guarded(source: str) -> bool:
         for node in ast.walk(tree)
     )
     dash_b = any(
-        isinstance(node, ast.List) and ast.unparse(node) == "[sys.executable, '-B', str(ROOT / relative_path)]"
+        isinstance(node, ast.List) and ast.unparse(node) == "[sys.executable, '-B', str(Path(__file__).resolve()), '--run-step', relative_path, '--runtime-output', str(runtime_path)]"
         for node in ast.walk(tree)
     )
     handed_over = any(
@@ -971,6 +977,9 @@ def _run_checks(
         "sdk/python/nc25_universal_ledger.py",
         "sdk/python/nc25_universal_adapter.py",
         "sdk/python/nc25_otcs_bridge.py",
+        "sdk/python/nc25_state_witness.py",
+        "tools/state_witness_service.py",
+        "STATE-WITNESS.md",
         "sdk/python/nc25ol_reader.py",
         "profiles/PROFILE-AUTHORING-CHECKLIST.md",
         "profiles/banking/bank-profile.json",
@@ -998,6 +1007,8 @@ def _run_checks(
         "tests/test_contract_regressions.py",
         "tests/test_reader.py",
         "tests/test_otcs_bridge.py",
+        "tests/test_state_witness.py",
+        "tests/test_state_witness_mutations.py",
         "tests/verify_package.py",
         "tests/mutate_reader_json.py",
         "tools/build_acceptance_report.py",
@@ -1191,6 +1202,7 @@ def _run_checks(
         UniversalConnectionLedger,
         bind_fixture,
         load_json,
+        mapping_witness_hash,
         sha256_hex,
         validate_declaration,
         validate_profile,
@@ -1232,10 +1244,9 @@ def _run_checks(
     second = load_json(
         ROOT / "profiles" / "document-release" / "reference-connection.json"
     )
-    second_witness = dict(second["profile"]["mapping_witness"])
-    declared_witness = second_witness.pop("witness_hash")
+    declared_witness = second["profile"]["mapping_witness"]["witness_hash"]
     checks.require(
-        sha256_hex(second_witness) == declared_witness,
+        mapping_witness_hash(second["profile"]) == declared_witness,
         "second_profile_witness_hash",
     )
     second_profile_hash = sha256_hex(second["profile"])
@@ -1257,10 +1268,9 @@ def _run_checks(
     otcs = load_json(
         ROOT / "profiles" / "otcs" / "reference-connection.json"
     )
-    otcs_witness = dict(otcs["profile"]["mapping_witness"])
-    otcs_declared_witness = otcs_witness.pop("witness_hash")
+    otcs_declared_witness = otcs["profile"]["mapping_witness"]["witness_hash"]
     checks.require(
-        sha256_hex(otcs_witness) == otcs_declared_witness,
+        mapping_witness_hash(otcs["profile"]) == otcs_declared_witness,
         "otcs_profile_witness_hash",
     )
     otcs_profile_hash = sha256_hex(otcs["profile"])
@@ -1297,19 +1307,19 @@ def _run_checks(
         }
         otcs_legal = otcs_operation.legal_evidence_mapping()
         otcs_boundary_ok = (
-            otcs_operation.payload.digest == otcs["intent"]["payload_hash"].upper()
-            and otcs_operation.expected_head.history_digest.digest
+            otcs_operation.payload.canonical_digest == otcs["intent"]["payload_hash"].upper()
+            and otcs_operation.expected_head.history_digest.canonical_digest
             == otcs["intent"]["history_summary_hash"].upper()
-            and otcs_operation.expected_head.event_digest.digest
+            and otcs_operation.expected_head.event_digest.canonical_digest
             == otcs["intent"]["state_anchor_hash"].upper()
             and set(otcs_legal) == set(OTCS_LEGAL_EVIDENCE_TYPES)
             and all(
-                otcs_legal[evidence_type].digest
+                otcs_legal[evidence_type].canonical_digest
                 == otcs_evidence[evidence_type]
                 for evidence_type in OTCS_LEGAL_EVIDENCE_TYPES
             )
             and otcs_evidence[OTCS_HEAD_EVIDENCE_TYPE]
-            == otcs_operation.expected_head.event_digest.digest
+            == otcs_operation.expected_head.event_digest.canonical_digest
             and otcs["intent"]["authority_grant_id"]
             == otcs["grant"]["grant_id"]
             and "authority_grant_id" not in otcs["bridge_operation"]["legal_evidence"]
@@ -1534,7 +1544,7 @@ def _run_checks(
         clock=FixedClock(
             datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
         ),
-    )
+        runtime_mode="demonstration")
     engine.activate(
         "synthetic-approval-owner",
         "evidence://synthetic/declaration-activation",

@@ -68,7 +68,8 @@
     "status": {
       "enum": [
         "DRAFT",
-        "ACTIVE"
+        "ACTIVE",
+        "SUPERSEDED"
       ]
     },
     "activated_at": {

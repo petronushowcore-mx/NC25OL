@@ -1,4 +1,4 @@
-# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.09.03
+# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.09.04
 
 **Explicit admission. Single-use permits. Recorded execution.**
 
@@ -37,6 +37,9 @@ standardizes objects, roles, hashes, state transitions, refusal behavior,
 reservations, permits, receipts and the audit chain. Every domain must provide
 an explicit profile declaring its action alphabet, effect classes, resources,
 controls, evidence obligations and mapping witness.
+The witness hash binds the witness to the `profile_id` and domain name of the
+profile it witnesses, so a witness cannot be carried unchanged into another
+profile; whether its mapping holds for a domain remains a review obligation.
 
 | Reference profile | Included example |
 |---|---|
@@ -149,11 +152,14 @@ The boundary is:
    engine, then checks their agreement under the bridge's intent and evidence
    rules. Every transition snapshot is checked again. Before a downstream call,
    the row must also belong to the current profile and declaration, with a live
-   NC2.5 permit. A dead permit in `PREPARED` becomes `NOT_EXECUTED`; OTCS is
-   not called.
+   NC2.5 permit. A consumed permit in `PREPARED` requires reconciliation because the operation may already have reached OTCS. Other dead permits in this state produce `NOT_EXECUTED`. Recovery makes no new downstream call in either case.
 4. OTCS performs a project-scoped idempotent compare-and-swap append.
-5. The exact OTCS receipt digest is sealed into the local execution event.
-6. A stale head is recorded as failed execution with no debit. A downstream
+5. The OTCS receipt digest is sealed into the local execution event in the
+   engine's canonical uppercase form. The bridge carries every OTCS digest on
+   the wire and in its stored receipt exactly as OTCS supplied it and compares
+   digests without regard to case.
+6. A stale head on the first call is recorded as failed execution with no
+   debit; on a retry it goes to reconciliation (see below). A downstream
    commit that can no longer be finalized locally enters reconciliation; it is
    never converted into a late authorization.
 
@@ -174,6 +180,62 @@ While the permit is still live, an ambiguous retry does re-issue the same
 request, and project-scoped OTCS idempotency replays the original receipt so no
 second external effect occurs. Reconciliation is never converted into a new
 admission decision.
+
+That replay is a property the OTCS port must have, and its order matters. A
+retry carries the original expected head, and the original call may already
+have moved that head. A port that compares the head before it looks up the
+idempotency key rejects the retry "before any effect" of the retry while the
+first call's effect stands. The port contract therefore requires a known
+project-scoped key to be answered with its original receipt before any head
+comparison. The bridge does not rely on it: a definitive rejection of a retry,
+from `CALLING` or `AMBIGUOUS`, is refused with
+`OTCS_REJECTED_AFTER_PRIOR_CALL` and left `RECONCILIATION_REQUIRED`, never
+recorded as a failed execution. Only a rejection of the first call is a failed
+execution with no debit.
+
+Recovery does not re-drive a call that is still in flight. The move into
+`CALLING` records a lease in the outbox row: a random owner token and an expiry
+at the engine clock plus `call_lease_seconds` (default 120, at most 900,
+otherwise `OTCS_CALL_LEASE_SECONDS`). While the lease is live, `recover`
+refuses the row with `OTCS_CALL_IN_FLIGHT` before the permit check, with no
+downstream call and nothing written; only the read-only checks of the row's
+binding run before it. A recovery takes over only an expired lease, which is
+a worker that crashed mid-call; the worker that lost its lease then writes
+nothing, records nothing in the engine and raises `OTCS_LEASE_LOST`. The
+deployment carries four conditions:
+
+- The lease must exceed the port's own call timeout. A call still running
+  when its lease expires can be re-driven, and only the port's idempotent
+  replay keeps that second call from being a second effect.
+- Each worker judges expiry by its own engine clock, so clock skew between
+  workers shortens or lengthens the lease.
+- The lease is a plain outbox column, like the state it guards. No MAC covers
+  it, and a writer of the outbox file can forge or clear it.
+- A `CALLING` row written by an earlier version has no lease and counts as
+  expired, so drain old workers before new ones run recovery. The constructor
+  adds the two lease columns to an earlier outbox. The migration is one-way:
+  an earlier version refuses the migrated table.
+
+After a crash the row stays `CALLING` until its lease expires. A lease longer
+than the permit's remaining lifetime therefore ends in
+`RECONCILIATION_REQUIRED` instead of a resumed call.
+
+The public `otcs-registry` repository does not provide this port. Its
+governance-log append assigns its own event identifier and previous hash, has
+no idempotency key and no expected-head comparison, and accepts lowercase
+digests only. The bridge follows the separately distributed OTCS 0.2 candidate
+used by the local example. Three further differences are recorded here so a
+port author meets them deliberately. The bridge expects its own closed receipt
+field set, not the Receipt and Decision wire formats OTCS specifies. It accepts
+only the hash-profile label `RFC8785_SHA256`, while the OTCS canonical form
+orders keys by code point and normalizes strings to NFC; the bridge never
+recomputes an OTCS digest, so this concerns the label only. Receipt-signature
+and inclusion-proof verification must finish inside the permit lifetime of at
+most 900 seconds: anchoring that takes hours cannot, and a report finalized
+after expiry is not debited. Finally, the entry-content rights, Registry
+Operating Grant, consent and mark-permission receipts the profile requires are
+not issued by OTCS at the time of writing (OTCS-0004 is in deliberation), so an
+`ALLOW` of the OTCS profile rests on evidence produced elsewhere.
 
 The admission snapshot stays local; OTCS receives only the existing four-field
 append request. The reserved `NC25_OTCS_BRIDGE_OPERATION` evidence item records
@@ -204,7 +266,7 @@ Install into a virtual environment made outside the package directory, or as
 and ignored by git. An environment under any other name inside the package is
 read as package content and fails the package checks.
 
-The expected terminal result is `ACCEPTANCE_STEPS=9/9 PASS`, reported with
+The expected terminal result is `ACCEPTANCE_STEPS=11/11 PASS`, reported with
 `PACKAGE_CHECKS=64/64` and `EXTERNAL_SOURCE_CHECKS=NOT_RUN`: the NC2.5 core is a
 separate work and is not shipped here, so its five external-source checks do not
 run. Those five checks compare a core file against the file name, SHA-256, byte
@@ -282,15 +344,15 @@ so the engine is called from it only with plain, bounded data. The
 committed baseline holds all three worlds and is what the ratchet compares
 against. A fourth copy would be a second writer with no reader.
 
-The engine imports and runs on the standard library alone. The HTTP adapter
+Explicit HMAC demonstration mode runs on the standard library alone. Working
+mode requires the pinned `cryptography` wheel for its state witness. The HTTP adapter
 requires pinned `jsonschema` and its date-time dependency to validate every POST body against the packaged
 schemas before calling the engine; if the validator or schemas are unavailable,
 it refuses the request with `SCHEMA_VALIDATION_UNAVAILABLE`. The acceptance
 suite also uses `jsonschema`, `PyYAML` and `python-docx`: the specification
 builder uses `python-docx`, and three regressions import the builder: the checks
 of its archive normalizer, of the core anchor it prints and of its acceptance
-table. Optional Ed25519 signers require `cryptography` and fail
-closed when it is absent.
+table. Ed25519 signers fail closed when `cryptography` is absent.
 
 To read the whole package as a single hash-bound file rather than by navigating
 the tree, build the review bundle:
@@ -328,16 +390,16 @@ against trusted time.
 - `SOURCE-MANIFEST.json` - byte-level anchor to the immutable NC2.5 core.
 - `PACKAGE-MANIFEST.json` - exact SHA-256 and byte-length coverage of every shipped file except the manifest itself.
 - `requirements-lock.txt` - pinned `jsonschema` for the HTTP adapter and
-  acceptance suite, YAML and DOCX tooling, plus `cryptography`, the optional
-  runtime dependency of the Ed25519 signers (the default HMAC engine paths
-  need only the standard library).
+  acceptance suite, YAML and DOCX tooling, plus `cryptography` for working-mode
+  witness identities and optional Ed25519 permit/event signatures.
 - `core/nc25-core-crosswalk.json` — exact NC2.5 passages used by the package.
 - `core/schemas/` — profile, declaration, runtime, and registry contracts.
 - `protocol/universal-connection.openapi.yaml` — role-separated wire contract.
-- `sdk/python/nc25_universal_ledger.py` — standard-library reference engine
-  (imports and runs without third-party packages; the optional Ed25519
-  signers require the pinned `cryptography` wheel and fail closed with
-  `ED25519_UNAVAILABLE` when it is absent).
+- `sdk/python/nc25_universal_ledger.py` — reference engine with protected working
+  mode and an explicit demonstration mode. Ed25519 identities fail closed with
+  `ED25519_UNAVAILABLE` when the pinned `cryptography` wheel is absent.
+- `sdk/python/nc25_state_witness.py` and `STATE-WITNESS.md` — authenticated
+  state commitments, durable recovery and the independent storage boundary.
 - `sdk/python/nc25_universal_adapter.py` — reference WSGI HTTP adapter that enforces schema validation before the engine and the wire contract (scope, activation seal binding, idempotency, permit path binding, error mapping).
 - `sdk/python/nc25_otcs_bridge.py` — permit-gated OTCS append bridge with a durable SQLite recovery outbox.
 - `sdk/python/nc25ol_reader.py` — independent, fingerprint-pinned observer-export reader; [READING.md](READING.md) defines its format and limits.
@@ -385,8 +447,22 @@ disposition itself is an unavoidable one-bit decision channel; a production
 adapter MUST rate-limit distinct probes per connector and alert on systematic
 boundary-seeking sequences. The SDK exposes this closed set as the immutable
 `PUBLIC_MESSAGE_CODES`; observer projection fails closed on any code outside it.
+Read across time the channel carries more than one bit per request: the
+structural budget is never restored within a declaration while resource windows
+age out, so one ordinary resubmission after `window_seconds` tells a structural
+refusal from a window refusal. The rate limit and the alerting therefore cover
+resubmissions as well as distinct probes, and window parameters must be treated
+as known to the connector. Commit refusals reach the executor with their codes,
+including `RESOURCE_WINDOW_LIMIT` and `STATE_ANCHOR_CHANGED`, which name a gate;
+an integration that holds both the operator and the executor role, as the OTCS
+bridge and the local gateway do, must not pass those codes back to the
+connector. Resolvers run only after the authorization checks, so response time
+can show how far a request got; a production evaluator must keep the
+operator's response time independent of the stage that decided.
 - The declaration retains `structural_budget.capacity`, the finite capacity
-  of the committed-action channel. It carries no capacity-provenance field
+  of the committed-action channel. Every action whose effect class mutates
+  external state must carry a positive structural cost
+  (`EFFECTFUL_ACTION_ZERO_COST`); only a non-mutating action may be free. It carries no capacity-provenance field
   and does not attest how that capacity was established. The removed fields
   and their limits are listed in `DECLARATION-FIELDS.md`.
 - A material profile or declaration change produces a new version and hash.
@@ -394,7 +470,7 @@ boundary-seeking sequences. The SDK exposes this closed set as the immutable
   fixtures and are rebound in place when the package changes them: their hashes
   change under the same version. The version rule binds approved production
   profiles and declarations.
-- A permit is state-bound, reservation-bound, and debited at most once; its configured TTL cannot exceed 900 seconds, its expiry is capped by the authority grant and declaration, and the sealed `ttl_seconds` is that effective lifetime, so `issued_at + ttl_seconds` equals `expires_at` to the second. After a successful commit, an exact retry of the same execution request returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work. A state-anchor mismatch invalidates the permit and releases its reservation, so returning to the old anchor cannot revive it. The reference engine restores its pre-call ledger, debit, permit, receipt, and replay state if an in-process exception interrupts commit, except for the four commit refusals that invalidate the permit on purpose (an `AUTHORITY_*` grant failure, `PERMIT_EXPIRED`, `STATE_ANCHOR_CHANGED`, and `RESOURCE_WINDOW_LIMIT`): they keep the invalidation, and a later commit with that permit is refused with the same code.
+- A permit is state-bound, reservation-bound, and debited at most once; its configured TTL cannot exceed 900 seconds, its expiry is capped by the authority grant and declaration, and the sealed `ttl_seconds` is that effective lifetime, so `issued_at + ttl_seconds` equals `expires_at` to the second. After a successful commit, an exact retry of the same execution request returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work. A state-anchor mismatch invalidates the permit and releases its reservation, so returning to the old anchor cannot revive it. The engine compares the anchor the executor presents with the anchor sealed in the permit; it has no view of the downstream state and never retires an anchor after a commit, so two permits issued for one anchor can both commit and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. In the shipped integrations the executor derives both sides of the comparison from one value, so `STATE_ANCHOR_CHANGED` cannot arise there. `intent_id` is not required to be unique: the idempotency key is the request identity, the same `intent_id` can be authorized and executed under different keys, and an evidence bundle binds to its intent only by that identifier. The reference engine restores its pre-call ledger, debit, permit, receipt, and replay state if an in-process exception interrupts commit, except for the four commit refusals that invalidate the permit on purpose (an `AUTHORITY_*` grant failure, `PERMIT_EXPIRED`, `STATE_ANCHOR_CHANGED`, and `RESOURCE_WINDOW_LIMIT`): they keep the invalidation, and a later commit with that permit is refused with the same code.
 - Revocation before commit invalidates outstanding permits for the grant.
 - After binding, authority, action, declared action-target pairing, effect, target, and scope authorization,
   structurally valid negative evidence (INVALID, REVOKED, or EXPIRED)
@@ -405,9 +481,17 @@ boundary-seeking sequences. The SDK exposes this closed set as the immutable
   revocation, and receipt roots only.
 - Observer output is an out-of-band, non-mutating projection, uses the same
   disposition-bound public message codes as the operator surface, and is not
-  an authority principal. The draft observer export is the one exception to
-  the shared codes: it records a committed execution under the export-only
-  code `EXECUTION_COMMITTED` (see [READING.md](READING.md)).
+  an authority principal. The draft observer export is the exception to the
+  shared codes: format `nc25ol-observer-export/v2` records a committed
+  execution under the export-only code `EXECUTION_COMMITTED`, and each grant
+  revocation and declaration supersession as a `GOVERNANCE` record
+  (`AUTHORITY_REVOKED`, `DECLARATION_SUPERSEDED`); see [READING.md](READING.md).
+  The reader still verifies v1 exports. A reader who keeps an earlier export
+  can check that a later one of the same format extends it, which exposes a
+  rolled-back or forked ledger as far as projected events reach. The export
+  publishes each `intent_id`, revoked grant id and superseded declaration id
+  as its `subject_ref`, so the registry minimization rule applies to those
+  identifiers as well.
 
 ## Three records of different type
 
@@ -424,7 +508,8 @@ The package keeps three accumulators, and they are not interchangeable:
    The chain is genealogy, not load.
 2. The structural budget is a monotone committed-action counter read by the
    gate: capacity spent on one declared channel, never restored within a
-   declaration.
+   declaration, and with the lineage registry not restored by a revision
+   either.
 3. The resource limits are sliding windows: committed amounts age out after
    `window_seconds`, so they are rate boundaries, not burden.
 
@@ -450,11 +535,24 @@ remains. The exact limits of counters and of conformance records are stated in
 *A Counter Is Not a Burden* (DOI 10.17605/OSF.IO/TM7H6) and *A Certificate Is
 Not a History* (DOI 10.17605/OSF.IO/YZF8S).
 
-A new declaration version starts a new accounting instance with the full
-declared capacity. No burden is carried across versions: the counter answers
-how much has been committed since this declaration was activated. The
-reference contract does not encode predecessor lineage. Cross-version
-continuation or genealogy requires an external ledger and separate argument.
+A declaration has a place in its connector's revision lineage
+(`revision.revision_index`, `revision.predecessor_declaration_hash`,
+`revision.revision_budget`). Working mode requires one protected bundle for every
+declaration of the connector. It stores the lineage with all declaration states
+and confirms each changed bundle with an independent monotonic witness. A second
+genesis, a reset local registry and a genuine older copy are refused against that
+witness. The identity and witness configuration must remain outside rollback rights.
+
+`close_for_revision` closes the head for one named successor and records
+`DECLARATION_SUPERSEDED` with its remaining capacity less active reservations,
+whose permits may still commit there. The successor activates as the next index
+under the same finite revision budget, with at most that carried capacity.
+A superseded declaration admits no new grant or evaluation. Execution and revision
+budgets remain separate (core v2.1, Theorem 59). Explicit demonstration mode retains
+the older optional `DeclarationLineage`; without independent protection a new
+registry or cold rollback can restore capacity. See [State witness](STATE-WITNESS.md)
+for provisioning, recovery and the exact trust boundary. Resource windows are rate boundaries and are not
+carried: a successor starts with empty windows.
 
 The protocol mechanics are reusable only for domains that can be expressed by
 the declared contract: a closed action alphabet, declared effect classes,
@@ -495,27 +593,31 @@ engine has no trusted runtime environment input and cannot bind execution to
 one; production identity and transport layers must enforce that boundary
 outside this package.
 
-The Python engine defaults to in-memory state.
-Passing `state_path` enables a single-node SQLite store using WAL, FULL
-synchronous commits, `BEGIN IMMEDIATE` serialization, and HMAC-bound snapshots.
-Permit consumption, debit, receipt installation, replay state, reservations, and
-the local event chain then survive process restart in one SQLite transaction.
-Every public read takes the local state lock and reloads one verified SQLite
-snapshot before returning, so long-lived instances do not serve cached state.
-The snapshot MAC covers the snapshot's own bytes, not its place in time, so the
-store alone cannot tell a genuine older snapshot from the current one. A
-running engine therefore refuses with `STATE_ROLLBACK` a stored snapshot that
-holds less history than the engine has already seen (fewer events, a different
-event at the position of the head it holds, or a vanished row); a longer chain
-that extends what it holds, such as another instance appending to the same
-file, is accepted. It also rejects loss of a signing-key revocation or a
-terminal permit invalidation already observed by this process, even if the
-event chain is unchanged. Honest additions to those sets by another instance
-are accepted. This does not cover a restart: a process that holds no
-history has nothing to compare against and accepts what the file holds, so
-restoring an older file before a cold start is not detected. Protection across
-a restart needs an external monotonic anchor (WORM retention or a KMS-held
-counter); a counter inside the same rewritable snapshot is not one.
+The Python engine defaults to working mode. Startup requires an existing
+`ProtectedStateStore` and a pinned `state_witness`. A full authenticated bundle
+contains permit consumption, debit, receipts, replay state, reservations, event
+chains, revocations and the connector's revision lineage. Reads verify a fresh
+signed witness head; writes first commit a local pending bundle, then an independent
+compare-and-swap, then local promotion. After interruption the exact pending
+operation is recovered or execution stops. No missing-file or new-genesis fallback
+exists. A cold rollback is refused even when the event chain did not change.
+
+This guarantee assumes the witness, its keys and its administrative identity are
+outside local rollback authority, and that whoever can write the local store cannot
+use the state MAC key (the engine's `signing_key`). A holder of that key can store any
+bundle, an older one included, as a pending update that the engine itself then commits
+to the witness: the witness orders commitments, it does not judge their content. The
+ledger runtime always holds that key, so the guarantee is against storage rollback by
+parties other than the runtime and its key custodians. Rolling both stores back defeats it. The witness
+stores commitments rather than a backup of state. Full recovery therefore needs a
+matching local copy. See [State witness](STATE-WITNESS.md).
+
+The synthetic examples explicitly select `runtime_mode="demonstration"`. In that
+mode the earlier in-memory default and optional SQLite WAL store remain available.
+That store authenticates bytes and serializes writers, but has no independent
+cold-rollback protection. Its warm process checks and retained observer exports
+are partial evidence, not a substitute for the working-mode witness.
+
 Its re-entrant process lock serializes state changes only inside one engine
 instance. Its integrity guard deliberately verifies the full event chain on
 every public operation, which preserves tamper detection but makes a long
@@ -581,9 +683,8 @@ a `state_path`, durable: the revoked key set is part of the persisted
 snapshot, a revoked `key_id` can never be rotated back in, and restoring
 state whose revoked set names the active signer fails loudly with
 `STATE_REVOKED_ACTIVE_KEY` instead of silently resurrecting the key. Normal
-restart retains revocations from the current authenticated snapshot; detecting
-a genuine older snapshot before a cold start requires the independent anchor
-described above. The verifier registry itself is, like the event signer, process-local runtime
+restart retains revocations from the current authenticated snapshot; working mode also refuses a genuine older snapshot against the independent
+witness described above. Demonstration mode does not provide that guarantee. The verifier registry itself is, like the event signer, process-local runtime
 configuration (keys are not persisted in SQLite): a restored process must
 replay its `rotate_permit_signer` sequence before permits signed under
 retired non-revoked keys verify again; until then they fail closed with
@@ -606,7 +707,11 @@ requires only `sign` and `verify`, so a signer that does not declare both cannot
 compared against the envelope at all; for such a signer the mismatch is not
 distinguished and reaches the caller as a chain verdict. A signer declaring the
 same `key_id` with different key material likewise cannot be told apart from a
-forged chain and so fails full-chain integrity verification.
+forged chain and so fails full-chain integrity verification. The event chain
+verifies under one event `key_id` from genesis, and there is no rotation for
+the event signer: replacing the event key starts a new chain and therefore a
+new state, so a compromised event key cannot be retired inside an existing
+history.
 
 The synthetic signing key in the fixtures is public test data, not a
 credential.
@@ -619,7 +724,12 @@ credential.
 alternative disposition.
 
 Integrity failures remain raised hard errors because a compromised seal or
-ledger cannot safely author a new disposition. This reference has no
+ledger cannot safely author a new disposition. "Halt" has two meanings here:
+a call ends with a transport-level error, or an instance stops. The reference
+provides the second only for a profile-seal, declaration-seal or event-chain
+failure. A permit-hash or permit-signature failure refuses only the call that
+meets it: later calls proceed and the chain records nothing, so stopping the
+instance is a production duty. This reference has no
 downstream caller and no independent rule-conflict detector, so
 `integrity_failure`, `downstream_unavailable`, and `rule_conflict` are not
 decorative configuration fields. A production extension may add a reviewed
@@ -701,7 +811,7 @@ Package verification resolves the package root as `Path(__file__).resolve().pare
 
 ## Temporal causality
 
-The trusted engine clock is authoritative. `intent.received_at`, `evidence_bundle.collected_at`, and `authority_revocation.revoked_at` may not be more than five seconds ahead of trusted processing time. `execution_request.committed_at` may not be more than five seconds ahead of commit time or more than five seconds before the permit's trusted `issued_at`; accounting still uses trusted commit time.
+The trusted engine clock is authoritative. `intent.received_at`, `evidence_bundle.collected_at`, and `authority_revocation.revoked_at` may not be more than five seconds ahead of trusted processing time. `execution_request.committed_at` may not be more than five seconds ahead of commit time or more than five seconds before the permit's trusted `issued_at`; accounting still uses trusted commit time. The submitted `committed_at` is not stored: the receipt and the event carry the trusted commit time, and the submitted value survives only inside the execution-request hash, so the external receipt is the record of when the physical effect happened.
 
 Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values. On
 `POST /v1/executor/permits/{permit_hash}:consume`, the path hash MUST equal the
@@ -715,7 +825,7 @@ Committed usage is the sum of every committed debit timestamped at or after `now
 
 ## Registry revocation semantics
 
-Registry `status` is the declaration lifecycle state exposed here: `DRAFT` or `ACTIVE`. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.
+Registry `status` is the declaration lifecycle state exposed here: `DRAFT`, `ACTIVE` or `SUPERSEDED`. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.
 
 Registry lookup is selector-bound. `registry_record` requires the exact connector ID from `GET /v1/registry/connectors/{connector_id}`. A different or unknown selector fails with `CONNECTOR_NOT_FOUND` and maps to HTTP 404; it never returns the active connector under the requested route.
 

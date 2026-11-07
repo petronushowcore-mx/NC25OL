@@ -19,7 +19,8 @@
     "resource_limits",
     "governance",
     "interfaces",
-    "mapping_witness_binding"
+    "mapping_witness_binding",
+    "revision"
   ],
   "properties": {
     "schema_version": {
@@ -132,6 +133,36 @@
       ],
       "properties": {
         "capacity": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The declaration's place in its connector's revision lineage. Consumed at activation against the lineage registry: a genesis (revision_index 0, no predecessor) opens the lineage and fixes revision_budget; a successor is admitted only as the next index after a closed head that names it, under the same budget, with at most the carried structural capacity.",
+      "required": [
+        "revision_index",
+        "predecessor_declaration_hash",
+        "revision_budget"
+      ],
+      "properties": {
+        "revision_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "predecessor_declaration_hash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/sha256"
+            }
+          ]
+        },
+        "revision_budget": {
           "type": "integer",
           "minimum": 0
         }
