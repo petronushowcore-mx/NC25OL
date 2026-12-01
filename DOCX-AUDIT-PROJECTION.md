@@ -6,9 +6,9 @@ relationships, content types and core metadata. The package manifest identifies 
 ## Source binding
 
 - Format: `nc25-docx-audit-projection/v1`
-- Source: `NC25OL Specification v01.09.docx`
-- Source bytes: `73655`
-- Source SHA-256: `0AFD2D3862CB4B17AE2EE280AF78962C8B17CE4CC6E89975549C40A10121AD42`
+- Source: `NC25OL Specification v01.13.docx`
+- Source bytes: `73656`
+- Source SHA-256: `F21EC6FF026037ADE4D26EC77C2B68F50E38CBAB8F60D9D391A3C9E5746BFA1D`
 - Generator: `tools/build_docx_audit_projection.py`
 
 ## ZIP member inventory
@@ -24,11 +24,11 @@ relationships, content types and core metadata. The package manifest identifies 
 | `docProps/core.xml` | 946 | `9937E898E47823EF9DDC97A8B81A0ABF6F560C4EFC27EE1E7BA3F12F2C04102C` |
 | `docProps/thumbnail.jpeg` | 8324 | `96367138DC44CE09BF2C8F0F8E49348A1478D2C5C0AF69BBC2BBC38B63CDCEAD` |
 | `word/_rels/document.xml.rels` | 1613 | `92BA0B0C1DCEF764CD7BA71FAA371AA1714446753442B3F3F2804A50A330FF41` |
-| `word/document.xml` | 426199 | `C24055005F2037EE7989BEA9FF97F4F6E0843B510EE09A9D3510837469DC02EF` |
+| `word/document.xml` | 426200 | `90C9ACF2D8A8E749D72CBEB878268AEA6DA3C4A100967572B36C30A4D8CCDA69` |
 | `word/fontTable.xml` | 2811 | `79385FB7F60247507ECAFFC292E9EBD52EA0657B8634F629BA6FCCC54011D6BB` |
 | `word/footer1.xml` | 1690 | `5AE994C4D3889A1FC58D88009A7F8F63C216AAC94713254E567358CF3BB1EA20` |
 | `word/footer2.xml` | 1494 | `182E82C76996BFE2986520193E30C014C84D0FA4A666EBB74C01C59EFEDD9ACC` |
-| `word/header1.xml` | 1460 | `A63AAD68FC811F71FCA966B7E7B5B04CD94C593AF95E60E5B36C6C89247CECE9` |
+| `word/header1.xml` | 1460 | `98CC7C5062C3B19CE655B282D37A0D0C3713F3AFA2A22F323DD60BF7F9ABFBC7` |
 | `word/numbering.xml` | 6017 | `B00FDB78F6FC6AC21DF06F7B0C3686117D50E8D6B5374493E61AA3040F85F83D` |
 | `word/settings.xml` | 2535 | `51A0D348FE85965C66E4748A03C3C0D055D78455514F03CB121C334AF7D73689` |
 | `word/styles.xml` | 350352 | `FE70D9E4CB2887AF38BFF2FC2D0A2BC5F64BEE8A0DC94BA870161B1E2764B0D5` |
@@ -105,9 +105,9 @@ relationships, content types and core metadata. The package manifest identifies 
 5. Document
 6. Value
 7. Version
-8. 01.09.04
+8. 01.13.01
 9. Date
-10. 3 November 2026
+10. 29 November 2026
 11. Author
 12. Maksim Barziankou (MxBv)
 13. Affiliation
@@ -1036,4 +1036,4 @@ relationships, content types and core metadata. The package manifest identifies 
 
 ### `word/header1.xml`
 
-1. NC25OL  •  v01.09
+1. NC25OL  •  v01.13

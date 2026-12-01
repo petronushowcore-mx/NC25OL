@@ -10,8 +10,8 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "byte_length": 2849,
-      "sha256": "869C485898DE6F9BE1CBD4C90EE1AE2E39F505B7BB2304AF51A8690B49A59AD8"
+      "byte_length": 1847,
+      "sha256": "0F1F06CF9FE18C0FFEF3761A56A1542D11F14CB04854775FC3D641E5B1E39E3B"
     },
     {
       "path": ".gitignore",
@@ -21,7 +21,7 @@
     {
       "path": "ACCEPTANCE-REPORT.md",
       "byte_length": 6460,
-      "sha256": "2F5B65C6A52A08A988B2E7A05A100A5E2E0914B73D523B588273D4AD0ED89D03"
+      "sha256": "64FA9779FACFDD3CAB0900F874AB358F02D7A634A919571026644BA9348D8037"
     },
     {
       "path": "ADOPTERS.md",
@@ -30,13 +30,13 @@
     },
     {
       "path": "CHANGELOG.md",
-      "byte_length": 41384,
-      "sha256": "53A6FC32BF78D5B96B5AFECC42D73650305473409E835BDEB8ADB608B8A6BA3A"
+      "byte_length": 46306,
+      "sha256": "E3032E40DAD3007F14EC23E285FD54536629902B3207074F2CA8D34E05EA7ABB"
     },
     {
       "path": "CITATION.cff",
       "byte_length": 1205,
-      "sha256": "ED71CDAE841DC5E9D4F676C12C9E4472F91FFD1A3DEE4A6967A38D7C3F10B4AA"
+      "sha256": "4E7F44EC8C8BCE61A4118AF46110A2E39E2F65505F60325CC076119325BDA865"
     },
     {
       "path": "DECLARATION-FIELDS.md",
@@ -45,18 +45,18 @@
     },
     {
       "path": "DOCX-AUDIT-PROJECTION.md",
-      "byte_length": 75021,
-      "sha256": "474DE66AA168CD4DB4ADCDA34AB5855178C322F2EBA4A5738CB0CCB49E217E7A"
+      "byte_length": 75022,
+      "sha256": "EC0FE8BD6B47F77294B6ECD6D47FBF9F5852C81122CF09A44403E2B39363C25D"
     },
     {
       "path": "LICENSE",
       "byte_length": 3100,
-      "sha256": "0206E58B59E80230084A483AF8FF57EC9CE7A4AE4C4679F3879DAA6DB3E7676F"
+      "sha256": "A54924AEA77894B7B5DF3AFE8E54C5F6A625A4C6498E9458C15CCFEC4B49FB70"
     },
     {
-      "path": "NC25OL Specification v01.09.docx",
-      "byte_length": 73655,
-      "sha256": "0AFD2D3862CB4B17AE2EE280AF78962C8B17CE4CC6E89975549C40A10121AD42"
+      "path": "NC25OL Specification v01.13.docx",
+      "byte_length": 73656,
+      "sha256": "F21EC6FF026037ADE4D26EC77C2B68F50E38CBAB8F60D9D391A3C9E5746BFA1D"
     },
     {
       "path": "READING.md",
@@ -65,8 +65,8 @@
     },
     {
       "path": "README.md",
-      "byte_length": 60078,
-      "sha256": "EAB0DC7EA053DB59E46EAC6B13F9B3D3FF33977400E4CF465FCF5945D9506072"
+      "byte_length": 61093,
+      "sha256": "6B5F829BFEB9C283D7CAF02D3FED5F11B1E8B40A92980457F3293996E72C9ABA"
     },
     {
       "path": "SECURITY.md",
@@ -76,7 +76,7 @@
     {
       "path": "SOURCE-MANIFEST.json",
       "byte_length": 1588,
-      "sha256": "9A125B88E0F7CF7E9DE4DF38A09B443E945415396F89609008AF09B0B50D83B6"
+      "sha256": "04D27D12B18B63573FA4DD24AAD3B2728E527444E13ECBA5247CEBD28D5867DC"
     },
     {
       "path": "STATE-WITNESS.md",
@@ -85,8 +85,8 @@
     },
     {
       "path": "UNIVERSAL-CONNECTION-RUNBOOK.md",
-      "byte_length": 32481,
-      "sha256": "41911E712678150021755EDC2990E59BF3149D4AEB27F19B3CDA67F2287FAFE4"
+      "byte_length": 32017,
+      "sha256": "C09328247458F7B113E42C8CD57F32B551018AB8D3FC3EDA0FBB1DE1031E9F36"
     },
     {
       "path": "assets/NC25OL-poster.gif",
@@ -120,13 +120,13 @@
     },
     {
       "path": "examples/local_release/README.md",
-      "byte_length": 7764,
-      "sha256": "1027961CAC03A4639129F58B83818FB434800A5DFFE7B9315CF6B43165557386"
+      "byte_length": 7522,
+      "sha256": "E49380078A7AF3643DDF9FDC357FD2FC5117D675D4BAA14C15015DC273D4ADAC"
     },
     {
       "path": "examples/local_release/document_release.py",
-      "byte_length": 19093,
-      "sha256": "4375237FE49092A724B8F77C1135D16FEDBB81CA793D302B5AE8E0448E47B3E4"
+      "byte_length": 19114,
+      "sha256": "44C362D294436B9DEFF33D79FE8036AFD75231A33332732957DD156A4520A47D"
     },
     {
       "path": "examples/local_release/exchange.py",
@@ -145,8 +145,8 @@
     },
     {
       "path": "examples/local_release/mutate_document_session.py",
-      "byte_length": 6735,
-      "sha256": "8EEA2381F36174A4EB39B9D075D8EE78AAD7086A50074B1449F5369B7AA46FB7"
+      "byte_length": 6748,
+      "sha256": "ADE3DDB9C205D4E2004BDA1A64AA9322C08ADDBD03130DBE4D1578036DEB8A17"
     },
     {
       "path": "examples/local_release/mutate_exchange.py",
@@ -185,8 +185,8 @@
     },
     {
       "path": "examples/local_release/test_document_session.py",
-      "byte_length": 3817,
-      "sha256": "993BE200CCE1295359E557B9280CC6DDC3B00C7EA756FB0E899762E3931F126F"
+      "byte_length": 4242,
+      "sha256": "CADB589A620F808E279CA86FF37CBD6ED0821A6FA914EE5C5056C6E043C6B3DF"
     },
     {
       "path": "examples/local_release/test_exchange.py",
@@ -210,53 +210,78 @@
     },
     {
       "path": "examples/spectrum_observation/README.md",
-      "byte_length": 4451,
-      "sha256": "27A48253CA28DA3926175F803B4B724D244366BD55A8022E4BB316F41A38B409"
+      "byte_length": 7661,
+      "sha256": "CCD33E78535073F2561026501B4F09CA1A73A2B78E3793432ADA53A54F915ADF"
+    },
+    {
+      "path": "examples/spectrum_observation/fixtures/tectonica-release-deltae-crown2.meta.json",
+      "byte_length": 5447,
+      "sha256": "A879799640862702300050F22040CBA6DBEE0264F1753450EAB38A600676AD4E"
+    },
+    {
+      "path": "examples/spectrum_observation/fixtures/tectonica-release-deltae-crown2.stdout.txt",
+      "byte_length": 29419,
+      "sha256": "C07D7ACF62B9DFF5491B2C8D47F48FA032B00F9F28283C85B883341FF942DDE1"
     },
     {
       "path": "examples/spectrum_observation/mutate_spectrum_observation.py",
-      "byte_length": 9178,
-      "sha256": "7CA0D6E2DF892712011265DF229208B7C0B38A93B346C4F60A547C2A598C865F"
+      "byte_length": 14373,
+      "sha256": "B7AE28F84D0A543C032CA3FA9456E14169997115A343F61DC8804169AB433476"
     },
     {
       "path": "examples/spectrum_observation/spectrum_observation.py",
-      "byte_length": 13829,
-      "sha256": "990A1C442F9901168CB15AFDA940E5E5C44A61A54EC7A50A9F642F50BB3C0E80"
+      "byte_length": 48761,
+      "sha256": "8401544374BCC2105AFEFE46D2BF6FC964E3BF428CE83252F9559754438D9E37"
     },
     {
       "path": "examples/spectrum_observation/test_spectrum_observation.py",
-      "byte_length": 19462,
-      "sha256": "6B409AD217435BB53279C1EBF7D363F75303E01B63A7E906F777071038990B53"
+      "byte_length": 48990,
+      "sha256": "A3171CAF04861686693CC4E298F626CA46444E9893DB6DA5CBDF3DC329C6453C"
     },
     {
       "path": "examples/spectrum_release/README.md",
-      "byte_length": 7973,
-      "sha256": "35447993A4BD4F378E62B54CA91B68922C82D925AD6084243D7EAB25E810DB33"
+      "byte_length": 9904,
+      "sha256": "F5021FD610E265BF9C6BCB2525CA98F623904551B04BB1F4522818EF831BBAA6"
+    },
+    {
+      "path": "examples/spectrum_release/RESULT-v3.md",
+      "byte_length": 1205,
+      "sha256": "B6C1A493F554DE34458F6847AD8507BDCB9CA19B55C77BD40BD9C7340086C0C4"
     },
     {
       "path": "examples/spectrum_release/RESULT.md",
-      "byte_length": 6308,
-      "sha256": "4022516C0AE71B823185206B91BA8EDFD218F4F0F89A23742C765FD4F9101F0C"
+      "byte_length": 10940,
+      "sha256": "54434D730942E783E6107F316FC3522004385A8C23A5F65A5864E71F3D079EAE"
     },
     {
       "path": "examples/spectrum_release/mutate_spectrum_release.py",
-      "byte_length": 15783,
-      "sha256": "19B5D6A327E249C2FAE23C9DB669BEF984CCC29BD0118DF09CB9BE77AE73C5F7"
+      "byte_length": 17043,
+      "sha256": "10566D060C1AE84761465F4B6F2E88974F91E3C0A63B82474D9C0D87F1BA2FCF"
+    },
+    {
+      "path": "examples/spectrum_release/result-v3-windows-arm64.json",
+      "byte_length": 10145,
+      "sha256": "4DBB69C5A6F0C810733F3C3EFD71DD4C0E560D16D9BCF555C670EB977B49CABC"
+    },
+    {
+      "path": "examples/spectrum_release/result-v3.json",
+      "byte_length": 10145,
+      "sha256": "F330555E38672E4A8C1AAB403E8E6D4462E9EA525EBD538D7C07843606D5BDE6"
     },
     {
       "path": "examples/spectrum_release/result.json",
-      "byte_length": 3632,
-      "sha256": "B31A2ECB9E77F2E3DDFFB60ADB04A60E31CED45DE6919EE360EFFC058C29C885"
+      "byte_length": 10145,
+      "sha256": "988908FF735C640D84D46174012584F390A44124C80D9021F27A2C13092C257A"
     },
     {
       "path": "examples/spectrum_release/spectrum_release.py",
-      "byte_length": 15034,
-      "sha256": "9A630516F60645F6CFC0BDA8E1AF72F0C178C2AB015F3B10F7EC9556A2211B84"
+      "byte_length": 16716,
+      "sha256": "72B9AA43FDEDB29C4D1307E9980B91CB1D16D737EB0876115ABE68B285EF6E18"
     },
     {
       "path": "examples/spectrum_release/test_spectrum_release.py",
-      "byte_length": 37722,
-      "sha256": "2C0C815CB8D817E905700942C5EBBC50D2046ACCFA0A81D2FF6400E60882153E"
+      "byte_length": 47068,
+      "sha256": "C7720928A0D2A4DCAD92A579BA4770073FD7F48FCACBCE3D03A93E972778DB90"
     },
     {
       "path": "examples/synthetic-authority-grant.json",
@@ -306,7 +331,7 @@
     {
       "path": "protocol/universal-connection.openapi.yaml",
       "byte_length": 36776,
-      "sha256": "0D943B787D069B37B407FC68D8A15F84541BE7735D26C9A75EBFAD6E61509508"
+      "sha256": "45CD79073D20FF5FBCDAD5E6EDE1141513F11CC97B3E69B679A298F7FE362D70"
     },
     {
       "path": "requirements-lock.txt",
@@ -320,8 +345,8 @@
     },
     {
       "path": "sdk/python/nc25_state_witness.py",
-      "byte_length": 19443,
-      "sha256": "B21AD5796220D1FCECB39EA93E2402703A4B3307C4A89FCE7F5EE6EE89B0067F"
+      "byte_length": 19764,
+      "sha256": "13BEA3834C1544E86CB3C2D3115B901E7B7DF5C33534A18479541EF388CFC71F"
     },
     {
       "path": "sdk/python/nc25_universal_adapter.py",
@@ -344,6 +369,11 @@
       "sha256": "F7905975BA3F6BF7D993B8656140F9AF929B224577A83BE9478AC65E2AA8FADA"
     },
     {
+      "path": "tests/check_local_release_examples.py",
+      "byte_length": 2141,
+      "sha256": "C646AE4CCDE58786A05F9D1C97055B9B0846BD6A3703D9E0E880E236531F86D2"
+    },
+    {
       "path": "tests/failure-surface-baseline.json",
       "byte_length": 170949,
       "sha256": "9643B9D630F517FCCFB21EDFED92BA1567459432EE62E9574C839697491CE374"
@@ -359,9 +389,14 @@
       "sha256": "5BF563630E61FA2E1C7E6CBA29DE6953C5204B2673F1B8FDD73F209925C989E5"
     },
     {
+      "path": "tests/mutate_sqlite_hygiene.py",
+      "byte_length": 3588,
+      "sha256": "B4E4851DDF84A982C0A79EBBF3C5795AD5A830EAB20BCC336C11AB612A48FA26"
+    },
+    {
       "path": "tests/run_acceptance.py",
-      "byte_length": 16780,
-      "sha256": "A9AFCC2410B755E7EA45A7ED02D919865689C815046656E752BB51ABCD537D1C"
+      "byte_length": 18120,
+      "sha256": "9C3FFE505B9A9E7547E8574FE2F3F47A6E45037C93782D19C41467B898ABC7BD"
     },
     {
       "path": "tests/test_adapter_schema_gate.py",
@@ -375,8 +410,8 @@
     },
     {
       "path": "tests/test_contract_regressions.py",
-      "byte_length": 571519,
-      "sha256": "FC086457D38B80ACE19EE0FAF587A75E39BB145A536A431836F63A3376CC3603"
+      "byte_length": 581217,
+      "sha256": "763AB422D92094F66F5D0F1762D9BAD2FD8DF2A8ACA8F54C62EABFE195381C78"
     },
     {
       "path": "tests/test_declaration_field_census.py",
@@ -400,13 +435,18 @@
     },
     {
       "path": "tests/test_semantic_contracts.py",
-      "byte_length": 12726,
-      "sha256": "40ED14965FBE27AAFAB1B4ACEE3C87D03301B069102BC467494FAE900EFCC5AB"
+      "byte_length": 12848,
+      "sha256": "AF57C781746FD701BC2CC6017D09093E2CB41C9EA20DB211CB28485B3ED08D07"
+    },
+    {
+      "path": "tests/test_sqlite_connection_hygiene.py",
+      "byte_length": 3294,
+      "sha256": "82CD9578CBEF853772D9BA7782F1BF8D63D0E398D954538873295FBDA2F25791"
     },
     {
       "path": "tests/test_state_witness.py",
-      "byte_length": 29125,
-      "sha256": "818D11C39044AA92BD5A4B34E1AB9AF7EBD4521203076A37CB166131D9FAAFBB"
+      "byte_length": 29189,
+      "sha256": "8535EDDD08FCF95A91B44233DB60F55355A340A08CA2235005CB2B3DD1E5FF25"
     },
     {
       "path": "tests/test_state_witness_mutations.py",
@@ -420,13 +460,13 @@
     },
     {
       "path": "tests/verify_package.py",
-      "byte_length": 76289,
-      "sha256": "DA4B2E56ABA746126680A261394B172AB1E355D86556379413971907C938001E"
+      "byte_length": 76806,
+      "sha256": "324D57BFC1CC6C1B35071BD9D97D7E79227DB94A529EC977FECD4C3453C4BDB6"
     },
     {
       "path": "tools/build_acceptance_report.py",
-      "byte_length": 50881,
-      "sha256": "6E557579DA399BBB389A786C1BCCD19864587D02BC9D5BEF561DB56A6BA6C09F"
+      "byte_length": 51387,
+      "sha256": "FB2D98D696DC2E9ED906FA5165467F0924DF281B68C5C53F7D287787698FB549"
     },
     {
       "path": "tools/build_docx_audit_projection.py",
@@ -450,8 +490,8 @@
     },
     {
       "path": "tools/build_universal_specification.py",
-      "byte_length": 91554,
-      "sha256": "E7CAE16513B4C0A33EA42BC2BFA5F85826B9257F8A0A49DF6E7DC515EAC8845F"
+      "byte_length": 92039,
+      "sha256": "0E8A275873F400595C649AB75647798ACCF51DFD0F616CDBF350A56D67CF6F19"
     },
     {
       "path": "tools/declaration_field_census.py",

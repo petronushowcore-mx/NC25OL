@@ -8,6 +8,7 @@ commitments, not ledger snapshots, and does not decide admissibility.
 from __future__ import annotations
 
 import copy
+from contextlib import closing
 import hashlib
 import json
 import secrets
@@ -48,7 +49,10 @@ class WitnessStore:
         if type(signer) is not Ed25519DetachedSigner:
             raise ContractViolation("WITNESS_SIGNER")
         self.path, self.signer = Path(path), signer
-        with sqlite3.connect(self.path) as db:
+        # closing(), not the connect() context manager: the sqlite3 context
+        # manager only commits or rolls back and never closes, and an open
+        # connection keeps the file undeletable on Windows.
+        with closing(sqlite3.connect(self.path)) as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS heads (
                   connector TEXT PRIMARY KEY, sequence INTEGER NOT NULL,
@@ -64,9 +68,10 @@ class WitnessStore:
         connector_id, client_key_id = _identifier(connector_id), _identifier(client_key_id)
         Ed25519DetachedSigner.from_public_bytes(client_key_id, client_public)
         try:
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db:
                 db.execute('INSERT INTO heads VALUES (?,?,?,?,?)',
                     (connector_id, 0, sha256_hex(empty_bundle(connector_id)), client_key_id, client_public))
+                db.commit()
         except sqlite3.IntegrityError as exc:
             raise ContractViolation("WITNESS_IDENTITY_EXISTS") from exc
 
@@ -240,10 +245,11 @@ class ProtectedStateStore:
         # Exclusive creation never overwrites a prior local registry.
         with store.path.open('xb'):
             pass
-        with sqlite3.connect(store.path) as db:
+        with closing(sqlite3.connect(store.path)) as db:
             db.execute('PRAGMA synchronous=FULL')
             db.execute('CREATE TABLE protected_state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, mac TEXT NOT NULL)')
             store._write(db, {'head': expected, 'bundle': bundle, 'pending': None})
+            db.commit()
         return store
 
     def _open(self):

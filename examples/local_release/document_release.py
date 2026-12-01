@@ -31,7 +31,7 @@ def digest(value):
 
 
 GENESIS = digest({'documents': []})
-MAX_BODY = 4 * 1024 * 1024  # Wire body ceiling; decoded documents are limited to half.
+MAX_BODY = 16 * 1024 * 1024  # Wire body ceiling; decoded documents and source archives are limited to half.
 
 
 class ReleaseError(Exception):

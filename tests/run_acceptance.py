@@ -29,6 +29,13 @@ EXPECTED_STEP_PATHS = {
     'package_verifier': 'tests/verify_package.py',
 }
 
+# The examples are a release prerequisite outside the eleven core steps.
+EXAMPLE_STEP = (
+    "example_checks", "tests/check_local_release_examples.py",
+    (r"(?m)^EXAMPLE_CHECKS=[1-9]\d*/[1-9]\d* PASS$",),
+    r"EXAMPLE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS",
+)
+
 # A report whose two digests the generator's bootstrap rebound carries this sentence until
 # a passing run regenerates it. The generator writes it and the package verifier reads it,
 # both from here; the verifier admits it only inside the acceptance run whose results
@@ -46,21 +53,27 @@ REBIND_MARKER = (
 # `OK (skipped=N)`, and still exits zero. Requiring `^OK$` is what makes a
 # silently skipped test visible to this runner. The script steps print no
 # such line and carry their own explicit PASS markers.
+UNITTEST_COUNT_PATTERN = r"Ran (?P<passed>\d+) tests?\b"
+UNITTEST_MARKERS = (UNITTEST_COUNT_PATTERN, r"(?m)^OK$")
 STEPS = (
-    ("functional_behaviour", "tests/test_universal_connection.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
-    ("semantic_contracts", "tests/test_semantic_contracts.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
+    ("functional_behaviour", "tests/test_universal_connection.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
+    ("semantic_contracts", "tests/test_semantic_contracts.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     ("safety_mutations", "tests/test_safety_mutations.py", (r"SAFETY_MUTATIONS=\d+/\d+ PASS",), r"SAFETY_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
     ("contract_conformance", "tests/test_contract_conformance.py", (r"CONTRACT_CONFORMANCE=\d+/\d+ PASS",), r"CONTRACT_CONFORMANCE=(?P<passed>\d+)/(?P<total>\d+) PASS"),
-    ("declaration_field_census", "tests/test_declaration_field_census.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
-    ("contract_regressions", "tests/test_contract_regressions.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
+    ("declaration_field_census", "tests/test_declaration_field_census.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
+    ("contract_regressions", "tests/test_contract_regressions.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     # Run the bridge separately so its failures keep their own step name
     # and its tests are counted once.
-    ("otcs_bridge", "tests/test_otcs_bridge.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
-    ("state_witness", "tests/test_state_witness.py", (r"Ran \d+ tests", r"(?m)^OK$"), r"Ran (?P<passed>\d+) tests"),
+    ("otcs_bridge", "tests/test_otcs_bridge.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
+    ("state_witness", "tests/test_state_witness.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     ("state_witness_mutations", "tests/test_state_witness_mutations.py", (r"STATE_WITNESS_MUTATIONS=\d+/\d+ PASS",), r"STATE_WITNESS_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
     ("failure_surface_ratchet", "tests/check_failure_surface.py", (r"FAILURE_SURFACE_RATCHET=1/1 PASS",), r"FAILURE_SURFACE_RATCHET=(?P<passed>\d+)/(?P<total>\d+) PASS"),
     ("package_verifier", "tests/verify_package.py", (r"PACKAGE_CHECKS=\d+/\d+ PASS",), r"PACKAGE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
 )
+
+
+def step_counts_pass(passed: int, total: int) -> bool:
+    return passed == total and total >= 1
 
 
 def extract_step_count(
@@ -84,7 +97,7 @@ def extract_step_count(
         total = declared_total
     else:
         raise SystemExit(f"ACCEPTANCE_TOTAL_UNDECLARED {step_id}")
-    if passed != total:
+    if not step_counts_pass(passed, total):
         raise SystemExit(
             f"ACCEPTANCE_COUNT_NOT_PASS {step_id} passed={passed} total={total}"
         )
@@ -138,7 +151,9 @@ def acceptance_environment(
     return environment
 
 
-def declared_test_count(relative_path: str, environment: dict[str, str]) -> int:
+def declared_test_count(
+    relative_path: str, environment: dict[str, str], *, timeout: float | None = None
+) -> int:
     """How many tests a unittest step's module declares, counted apart from its run."""
     probe = (
         "import sys, unittest\n"
@@ -154,6 +169,7 @@ def declared_test_count(relative_path: str, environment: dict[str, str]) -> int:
         errors="replace",
         capture_output=True,
         check=False,
+        timeout=timeout,
     )
     count = result.stdout.strip().splitlines()[-1:] if result.returncode == 0 else []
     if not count or not count[0].isdigit():
@@ -172,7 +188,7 @@ def run_step(relative_path: str, runtime_output: Path) -> None:
 
     This record describes this process, not every descendant it may start.
     """
-    if relative_path not in EXPECTED_STEP_PATHS.values():
+    if relative_path != EXAMPLE_STEP[1] and relative_path not in EXPECTED_STEP_PATHS.values():
         raise SystemExit('ACCEPTANCE_UNKNOWN_STEP')
     target = ROOT / relative_path
     runtime = require_external_output(runtime_output)
@@ -204,7 +220,8 @@ def main() -> None:
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
     validate_step_manifest(STEPS)
-    environment = acceptance_environment(dict(os.environ), regenerates_report=args.json_output is not None)
+    provisional = args.json_output is not None
+    environment = acceptance_environment(dict(os.environ), regenerates_report=provisional)
     # -O belongs to this invocation; explicitly preserve it in direct children.
     environment['PYTHONOPTIMIZE'] = str(sys.flags.optimize)
     environment['PYTHONUNBUFFERED'] = '1'
@@ -214,10 +231,12 @@ def main() -> None:
     directory = Path(tempfile.mkdtemp(prefix='nc25-acceptance-', dir=output.parent if output else None))
     journal = directory / 'progress.json'
     payload = {'format': 'nc25-acceptance-results/v1', 'status': 'RUNNING',
+               'report_state': 'PROVISIONAL' if provisional else 'FINAL',
                'started_utc': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
                'journal': str(journal), 'runtime_scope': 'direct acceptance steps only',
                'acceptance_steps': {'passed': 0, 'total': REQUIRED_ACCEPTANCE_STEP_COUNT},
                'external_core': {'source_mode': '', 'external_source_checks': ''},
+               'example_checks': {'id': EXAMPLE_STEP[0], 'status': 'NOT_RUN'},
                'steps': [{'id': step[0], 'status': 'NOT_RUN'} for step in STEPS]}
 
     def save():
@@ -230,8 +249,11 @@ def main() -> None:
     current = None
     started = None
     try:
-        for index, (step_id, relative_path, required_markers, count_pattern) in enumerate(STEPS):
-            current = payload['steps'][index]
+        manifest_path = ROOT / 'PACKAGE-MANIFEST.json'
+        initial_manifest = manifest_path.read_bytes()
+        binding = bound_bytes(json.loads(initial_manifest))
+        steps = [(payload['example_checks'], EXAMPLE_STEP), *zip(payload['steps'], STEPS)]
+        for current, (step_id, relative_path, required_markers, count_pattern) in steps:
             stdout_path = directory / (step_id + '.stdout.txt')
             stderr_path = directory / (step_id + '.stderr.txt')
             runtime_path = directory / (step_id + '.runtime.json')
@@ -252,8 +274,6 @@ def main() -> None:
                     timeout=args.step_timeout,
                 )
             current['exit'] = result.returncode
-            current['duration_seconds'] = round(time.monotonic() - started, 3)
-            current['completed_utc'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
             combined = '\n'.join(path.read_text(encoding='utf-8', errors='replace') for path in (stdout_path, stderr_path))
             if combined.strip():
                 print(combined.rstrip(), flush=True)
@@ -267,7 +287,14 @@ def main() -> None:
             missing = [marker for marker in required_markers if re.search(marker, combined) is None]
             if missing:
                 raise SystemExit(f'ACCEPTANCE_MARKER_MISSING {step_id} patterns={missing}')
-            declared = declared_test_count(relative_path, environment) if '(?P<total>' not in count_pattern else None
+            declared = None
+            if '(?P<total>' not in count_pattern:
+                remaining = args.step_timeout
+                if remaining is not None:
+                    remaining -= time.monotonic() - started
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(f'{relative_path} test count', args.step_timeout)
+                declared = declared_test_count(relative_path, environment, timeout=remaining)
             passed, total = extract_step_count(step_id, combined, count_pattern, declared)
             if step_id == 'package_verifier':
                 mode = re.search(r'^SOURCE_MODE=(\S+)$', combined, re.MULTILINE)
@@ -275,13 +302,17 @@ def main() -> None:
                 if mode is None or status is None:
                     raise SystemExit('ACCEPTANCE_EXTERNAL_CORE_MARKER_MISSING')
                 payload['external_core'] = {'source_mode': mode.group(1), 'external_source_checks': status.group(1)}
-            current.update(status='PASS', passed=passed, total=total)
-            payload['acceptance_steps']['passed'] += 1
-            save()
-            print(f'PASS ACCEPTANCE_STEP {step_id} seconds={current["duration_seconds"]}', flush=True)
+            duration = round(time.monotonic() - started, 3)
+            current.update(status='PASS', passed=passed, total=total, duration_seconds=duration,
+                           completed_utc=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'))
+            if step_id != EXAMPLE_STEP[0]:
+                payload['acceptance_steps']['passed'] += 1
             current = None
-        manifest = json.loads((ROOT / 'PACKAGE-MANIFEST.json').read_text(encoding='utf-8'))
-        payload['bound_manifest_digest'], payload['bound_document_sha256'] = bound_bytes(manifest)
+            save()
+            print(f'PASS ACCEPTANCE_STEP {step_id} seconds={duration}', flush=True)
+        if manifest_path.read_bytes() != initial_manifest:
+            raise SystemExit('ACCEPTANCE_MANIFEST_CHANGED')
+        payload['bound_manifest_digest'], payload['bound_document_sha256'] = binding
         payload['status'] = 'PASS'
     except BaseException as exc:
         status = ('TIMEOUT' if isinstance(exc, subprocess.TimeoutExpired) else
@@ -296,7 +327,8 @@ def main() -> None:
     finally:
         payload['completed_utc'] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
         save()
-    print(f'ACCEPTANCE_STEPS={payload["acceptance_steps"]["passed"]}/{REQUIRED_ACCEPTANCE_STEP_COUNT} PASS', flush=True)
+    marker = 'ACCEPTANCE_PROVISIONAL_STEPS' if provisional else 'ACCEPTANCE_STEPS'
+    print(f'{marker}={payload["acceptance_steps"]["passed"]}/{REQUIRED_ACCEPTANCE_STEP_COUNT} PASS', flush=True)
     if output is not None:
         print(f'ACCEPTANCE_JSON={output}', flush=True)
 

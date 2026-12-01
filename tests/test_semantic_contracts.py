@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import copy
 import sqlite3
 import sys
@@ -126,18 +128,20 @@ class SemanticContractTests(unittest.TestCase):
                 ("CLOSED", "B" * 64, 300),
             )
             self.assertEqual(reopened.admit("synthetic-connector", "B" * 64, 1, 2, genesis_hash, 900), 300)
-            with sqlite3.connect(path) as connection:
+            with closing(sqlite3.connect(path)) as connection:
                 connection.execute(
                     "UPDATE declaration_lineage SET record_json = replace(record_json, '300', '900')"
                 )
+                connection.commit()
             with self.assertRaises(IntegrityViolation) as caught:
                 reopened.record("synthetic-connector")
             self.assertEqual(caught.exception.code, "LINEAGE_MAC_FAILURE")
             text, mac = reopened._seal({"connector_id": "synthetic-connector", "state": "OPEN"})
-            with sqlite3.connect(path) as connection:
+            with closing(sqlite3.connect(path)) as connection:
                 connection.execute(
                     "UPDATE declaration_lineage SET record_json = ?, record_mac = ?", (text, mac)
                 )
+                connection.commit()
             with self.assertRaises(IntegrityViolation) as caught:
                 reopened.record("synthetic-connector")
             self.assertEqual(caught.exception.code, "LINEAGE_SHAPE")

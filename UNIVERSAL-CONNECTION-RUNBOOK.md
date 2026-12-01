@@ -483,29 +483,24 @@ Operational sequence:
 From the package root:
 
 ```text
-python -m pip install --requirement requirements-lock.txt
+python -m pip install --require-hashes -r requirements-lock.txt
 python -B tests/run_acceptance.py
 ```
 
-After any intentional package or specification change, rebuild the DOCX first
-with `python -B tools/build_universal_specification.py`, regenerate its review
-projection with `python -B tools/build_docx_audit_projection.py`, then run
-`python -B tools/build_package_manifest.py`, and only then run the
-acceptance command. If the change touched the refusal surface - a code added,
-retired or newly witnessed - regenerate the failure-surface baseline with
-`python -B tools/failure_surface.py --write-baseline` (it refuses to give up a
-witness or a code without a stated reason) and the contract's `Error.code`
-enum with `python -B tools/build_error_code_enum.py` before the manifest is
-rebuilt; the acceptance report's gate rows and failure-surface figures are
-then brought to the new numbers and the manifest rebuilt once more, because
-the report is itself manifest-bound. The complete order is in README under
-"Reproducible release evidence". `PACKAGE-MANIFEST.json` binds every shipped
-file, including the normative DOCX, by byte length and SHA-256.
+After an intentional package or specification change, follow README's
+"Reproducible release evidence" sequence. It covers the DOCX and projection,
+the refusal-surface baseline and error enum, the preliminary report rebind,
+and regeneration of the report from acceptance JSON. The sequence ends
+with acceptance over the regenerated report and manifest.
+`PACKAGE-MANIFEST.json` binds every shipped file, including the normative
+DOCX and acceptance report, by byte length and SHA-256.
 
-The runner executes the suites in the order declared by `STEPS` in
-`tests/run_acceptance.py`, including the OTCS bridge as a separate step.
-Before execution, it checks each step name and executable path against its
-manifest. The terminal verdict counts every completed step. It launches every
+The runner executes the mandatory `example_checks` prerequisite first.
+It then runs the eleven core suites in the order declared by `STEPS` in
+`tests/run_acceptance.py`, including the OTCS bridge. It checks the core
+step names and executable paths before execution. The terminal count covers
+the eleven core steps, and the examples result is recorded separately.
+The runner launches every
 Python subprocess with `-B` and `PYTHONDONTWRITEBYTECODE=1`; the package verifier
 runs last and rejects bytecode, pytest caches, and other build artefacts.
 

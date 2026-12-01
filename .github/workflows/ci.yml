@@ -40,21 +40,6 @@ jobs:
       - name: Break independent reader JSON refusals
         run: python -B tests/mutate_reader_json.py
 
-      - name: Check the local example and its components
-        run: python -B -m unittest discover -s examples/local_release -p "test_*.py" -v
-
-      - name: Run the first document release and compare its transcript
-        run: |
-          python -B examples/local_release/quickstart.py > "${{ runner.temp }}/quickstart.txt"
-          diff -u examples/local_release/quickstart-expected.txt "${{ runner.temp }}/quickstart.txt"
-
-      - name: Run local example source mutations
-        run: |
-          python -B examples/local_release/mutate_scenario.py --scratch "${{ runner.temp }}"
-          python -B examples/local_release/mutate_document_release.py --scratch "${{ runner.temp }}"
-          python -B examples/local_release/mutate_exchange.py --scratch "${{ runner.temp }}"
-          python -B examples/local_release/mutate_quickstart.py --scratch "${{ runner.temp }}"
-
       - name: Check local Spectrum observations
         run: python -B -m unittest discover -s examples/spectrum_observation -p "test_*.py" -v
 
@@ -64,10 +49,8 @@ jobs:
       - name: Check local Spectrum source releases
         run: python -B -m unittest discover -s examples/spectrum_release -p "test_*.py" -v
 
-      - name: Run source-release and document-session mutations
-        run: |
-          python -B examples/spectrum_release/mutate_spectrum_release.py --scratch "${{ runner.temp }}"
-          python -B examples/local_release/mutate_document_session.py --scratch "${{ runner.temp }}"
+      - name: Run Spectrum source-release mutations
+        run: python -B examples/spectrum_release/mutate_spectrum_release.py --scratch "${{ runner.temp }}"
 
       - name: Build the source bundle and verify it is manifest-bound
         run: python -B tools/build_review_bundle.py --output "${{ runner.temp }}/review-bundle.md"

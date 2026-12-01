@@ -601,8 +601,10 @@ def spectrum_pair_mismatches(package_version: str) -> list[str]:
     The current CHANGELOG section names the exact release. Its minor line must match the
     package's, but a Ledger-only revision may advance the patch independently. The recorded
     source release in examples/spectrum_release must be a run on the named release. Three
-    carriers state one fact: the CHANGELOG pairing line, the RESULT.md prose, table and
-    reproduction commands, and result.json. The commit is read from RESULT.md."""
+    carriers state one fact: the CHANGELOG pairing and revision lines, the RESULT.md prose,
+    table and reproduction commands, and result.json. The commit is read from the RESULT.md
+    table; the CHANGELOG revision line, the reproduction command and result.json must name
+    the same commit."""
     problems: list[str] = []
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = re.search(
@@ -641,6 +643,9 @@ def spectrum_pair_mismatches(package_version: str) -> list[str]:
     revisions = re.findall(r"--spectrum-revision ([0-9a-f]{40})", result_md)
     if revisions != [commit]:
         problems.append(f"RESULT.md runs on {revisions}, its table names {commit}")
+    stated = re.findall(r"Its exact Spectrum revision is `([0-9a-f]{40})`", section.group(1))
+    if stated != [commit]:
+        problems.append(f"CHANGELOG {package_version} states revision {stated}, RESULT.md names {commit}")
     try:
         result = json.loads(
             (ROOT / "examples" / "spectrum_release" / "result.json").read_text(encoding="utf-8")
@@ -881,9 +886,8 @@ def acceptance_report_binding_mismatches() -> list[str]:
         (ROOT / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8")
     )
     expected_digest, expected_document = bound_bytes(manifest)
-    report = " ".join(
-        (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8").split()
-    )
+    report_source = (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8")
+    report = " ".join(report_source.split())
     # Exactly one, for the reason the figures check states: a valid sentence
     # left standing earlier satisfies a search while the section the reader
     # reaches carries other digests.
@@ -909,13 +913,13 @@ def acceptance_report_binding_mismatches() -> list[str]:
             "ACCEPTANCE-REPORT.md: bound document "
             f"{match.group(2)[:12]}... != shipped {expected_document[:12]}..."
         )
-    # Rebound and not regenerated: the digests are true and the figures are not
-    # certified. That state is the bootstrap's purpose inside the acceptance run
-    # whose results regenerate the report - run_acceptance with --json-output,
-    # the only run that sets the flag - and a stale report anywhere else, the
-    # final run and CI included.
-    if (" ".join(REBIND_MARKER.split()) in report
-            and os.environ.get(ACCEPTANCE_RUN_FLAG) != "1"):
+    states = re.findall(r"^Status: (.*)$", report_source, flags=re.MULTILINE)
+    rebound = " ".join(REBIND_MARKER.split()) in report
+    provisional = states == [chr(96) + "PROVISIONAL" + chr(96)]
+    final = states == [chr(96) + "PASS" + chr(96)]
+    if not (provisional or final) or provisional != rebound:
+        problems.append("ACCEPTANCE-REPORT.md: status and rebind marker disagree")
+    if provisional and os.environ.get(ACCEPTANCE_RUN_FLAG) != "1":
         problems.append(
             "ACCEPTANCE-REPORT.md: rebound without an acceptance run;"
             " regenerate it from a passing run"
@@ -1002,6 +1006,7 @@ def _run_checks(
         "tests/test_adapter_schema_gate.py",
         "tests/mutate_adapter_schema_gate.py",
         "tests/run_acceptance.py",
+        "tests/check_local_release_examples.py",
         "tests/check_failure_surface.py",
         "tests/failure-surface-baseline.json",
         "tests/test_contract_regressions.py",
@@ -1011,6 +1016,8 @@ def _run_checks(
         "tests/test_state_witness_mutations.py",
         "tests/verify_package.py",
         "tests/mutate_reader_json.py",
+        "tests/test_sqlite_connection_hygiene.py",
+        "tests/mutate_sqlite_hygiene.py",
         "tools/build_acceptance_report.py",
         "tools/build_review_bundle.py",
         "tools/build_docx_audit_projection.py",

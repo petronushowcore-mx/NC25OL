@@ -1,4 +1,4 @@
-# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.09.04
+# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.13.01
 
 **Explicit admission. Single-use permits. Recorded execution.**
 
@@ -11,7 +11,7 @@
 [![Code licence MIT](https://img.shields.io/badge/Code-MIT-2563EB)](LICENSE)
 [![Document licence CC BY 4.0](https://img.shields.io/badge/Documents-CC%20BY%204.0-7257C8)](LICENSE)
 
-[Quickstart](#start-here) · [Spectrum result](examples/spectrum_release/RESULT.md) · [Runbook](UNIVERSAL-CONNECTION-RUNBOOK.md) · [Specification](NC25OL%20Specification%20v01.09.docx) · [Scope and limits](#boundary-of-the-claim) · [Licences](LICENSE)
+[Quickstart](#start-here) · [Spectrum candidate results](examples/spectrum_release/RESULT-v3.md) · [Runbook](UNIVERSAL-CONNECTION-RUNBOOK.md) · [Specification](NC25OL%20Specification%20v01.13.docx) · [Scope and limits](#boundary-of-the-claim) · [Licences](LICENSE)
 
 NC25OL provides a domain-neutral connection contract for placing an execution
 boundary in front of an external adapter while preserving the declared NC2.5
@@ -102,21 +102,25 @@ boundaries; no live witness or production service is connected.
 ## Local Spectrum observation example
 
 [The Spectrum example](examples/spectrum_observation/README.md) collects pinned
-XIV/XV finite-fixture observations and associates them with a Ledger registry
-context. It preserves separate verdicts and unmeasured properties, checks source
-and context changes, and refuses substituted or repeated reports within the live
-session. It provides no execution authority or deployment conformance proof.
+finite-fixture observations of all thirteen Spectrum layers through the root
+launcher `tectonica.py` and associates them with a Ledger registry context,
+recording each layer's result separately. It preserves separate verdicts and
+unmeasured properties, checks source and context changes, and refuses
+substituted or repeated reports within the live session. It provides no
+execution authority or deployment conformance proof.
 
 ## Local Spectrum source release
 
 [The source-release example](examples/spectrum_release/README.md) packages the
-committed source files of the pinned Spectrum root and its XIV/XV layers with a
+committed source files of the pinned Spectrum root and all of its layers with a
 finite-fixture observation, then releases the exact ZIP through the local document
-gateway. Committed files with an image suffix are recorded in its manifest by path,
-mode, Git blob, size and SHA-256 instead of packaged, and other root layers are named by
-path and commit only. The
-[recorded result](examples/spectrum_release/RESULT.md) includes exact source
-versions and commands for reproducing the experiment. The example checks denial
+gateway. Committed files with a listed image, video, PDF or ZIP suffix are
+recorded in the manifest by path, mode, Git blob, size and SHA-256. Unknown
+root gitlinks are named by path and commit. The
+[all-layer v3 candidate results](examples/spectrum_release/RESULT-v3.md)
+record the Linux aarch64 and Windows ARM64 runs. The
+[historical v2 result](examples/spectrum_release/RESULT.md) covers the
+earlier XIV/XV-only release. The example checks denial
 before separate owner activation, exact target bytes and recovery without another
 effect. Its authority and clock remain synthetic; no public upload is performed.
 
@@ -257,7 +261,7 @@ receipt. Conflating them would move the authority boundary and is invalid.
 ## Getting started
 
 ```text
-pip install -r requirements-lock.txt
+python -m pip install --require-hashes -r requirements-lock.txt
 python -B tests/run_acceptance.py
 ```
 
@@ -266,7 +270,9 @@ Install into a virtual environment made outside the package directory, or as
 and ignored by git. An environment under any other name inside the package is
 read as package content and fails the package checks.
 
-The expected terminal result is `ACCEPTANCE_STEPS=11/11 PASS`, reported with
+Acceptance first runs the mandatory local release examples and records their
+result as `example_checks`. The expected terminal result for the eleven core
+steps is `ACCEPTANCE_STEPS=11/11 PASS`, reported with
 `PACKAGE_CHECKS=64/64` and `EXTERNAL_SOURCE_CHECKS=NOT_RUN`: the NC2.5 core is a
 separate work and is not shipped here, so its five external-source checks do not
 run. Those five checks compare a core file against the file name, SHA-256, byte
@@ -363,7 +369,7 @@ python -B tools/build_review_bundle.py --output <path outside the package>
 
 ## Integration path
 
-1. Read `NC25OL Specification v01.09.docx`.
+1. Read `NC25OL Specification v01.13.docx`.
 2. Read `UNIVERSAL-CONNECTION-RUNBOOK.md`.
 3. Select or create a profile under `profiles/`.
 4. Complete a declaration using
@@ -811,7 +817,7 @@ Package verification resolves the package root as `Path(__file__).resolve().pare
 
 ## Temporal causality
 
-The trusted engine clock is authoritative. `intent.received_at`, `evidence_bundle.collected_at`, and `authority_revocation.revoked_at` may not be more than five seconds ahead of trusted processing time. `execution_request.committed_at` may not be more than five seconds ahead of commit time or more than five seconds before the permit's trusted `issued_at`; accounting still uses trusted commit time. The submitted `committed_at` is not stored: the receipt and the event carry the trusted commit time, and the submitted value survives only inside the execution-request hash, so the external receipt is the record of when the physical effect happened.
+The trusted engine clock is authoritative. `intent.received_at`, `evidence_bundle.collected_at`, and `authority_revocation.revoked_at` may not be more than five seconds ahead of trusted processing time. `execution_request.committed_at` may not be more than five seconds ahead of commit time or more than five seconds before the permit's trusted `issued_at`; accounting still uses trusted commit time. The submitted `committed_at` is not stored: the receipt and the event carry the trusted commit time, and the submitted value survives only inside the execution-request hash. For a COMMITTED outcome, Ledger records the executor-supplied downstream receipt hash. Establishing when the physical effect occurred requires verified downstream evidence that records and authenticates the effect timestamp.
 
 Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values. On
 `POST /v1/executor/permits/{permit_hash}:consume`, the path hash MUST equal the
@@ -872,11 +878,15 @@ py -3 -B tests/run_acceptance.py
 py -3 -B tools/build_review_bundle.py --output C:\tmp\REVIEW-BUNDLE.md
 ```
 
-The preliminary rebind updates the report's byte references so acceptance can run after an edit; it does not replace that run. Rebuild the manifest after each report update because the report itself is included. The final acceptance run must pass over the final bytes before the freeze. `visual-geometry-report.json` is produced outside the package by a headless LibreOffice render of the DOCX to PDF and page rasters followed by an automated geometry audit; the render tooling is deliberately not part of the package. The audit hashes the copy of the DOCX that was rendered, kept next to the rasters, and records it as `source_docx_sha256`; and the report generator refuses geometry that names no document or a document other than the one the acceptance run bound.
+The preliminary rebind updates the report's byte references and marks the report PROVISIONAL. With a rebound report, a successful run with --json-output prints ACCEPTANCE_PROVISIONAL_STEPS=11/11 PASS. The ordinary acceptance command prints ACCEPTANCE_STEPS=11/11 PASS after the report has been regenerated and the package verified. Rebuild the manifest after each report update because the report itself is included. The final acceptance run must pass over the final bytes before the freeze. `visual-geometry-report.json` is produced outside the package by a headless LibreOffice render of the DOCX to PDF and page rasters followed by an automated geometry audit; the render tooling is deliberately not part of the package. The audit hashes the copy of the DOCX that was rendered, kept next to the rasters, and records it as `source_docx_sha256`; and the report generator refuses geometry that names no document or a document other than the one the acceptance run bound.
 
 The acceptance report takes its date, gate counts, page count, geometry status,
-hard findings, and warning count only from those machine-readable inputs. The
-review-bundle builder gathers the whole package into one hash-bound file, so it
+hard findings, and warning count only from those machine-readable inputs.
+The release operator generates both inputs in a controlled working directory
+using the acceptance run and the geometry audit described above. The report
+binds the results to the package and DOCX by digest. The origin of the two
+input files depends on that controlled release procedure.
+The review-bundle builder gathers the whole package into one hash-bound file, so it
 can be read end to end without navigating the tree: it accepts only files bound
 by `PACKAGE-MANIFEST.json`, adds the manifest itself to the bundle, rejects
 stale hashes, and rejects output paths inside the package. Identical package

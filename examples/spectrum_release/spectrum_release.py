@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import zipfile
+import zlib
 
 ROOT = Path(os.environ.get("NC25_LEDGER_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT / "examples/spectrum_observation"))
@@ -24,8 +25,12 @@ from nc25_universal_ledger import ContractViolation, UniversalConnectionLedger, 
 require = observation.require
 digest = observation.digest
 # A committed regular file whose path ends with one of these, compared without
-# regard to case, is checked like every other file but recorded instead of packaged.
-IMAGE_SUFFIXES = (".gif", ".png", ".jpg", ".jpeg", ".webp")
+# regard to case, is checked like every other file but recorded instead of
+# packaged. Images, video, PDF and nested archives: the release carries no
+# media binaries, preprint documents or packed copies of folders that ship
+# beside them; the owner signs the record at publication.
+EXCLUDED_SUFFIXES = (".gif", ".png", ".jpg", ".jpeg", ".webp",
+                     ".mp4", ".webm", ".mov", ".pdf", ".zip")
 
 
 def git_bytes(root, *args, input=None):
@@ -36,22 +41,28 @@ def git_bytes(root, *args, input=None):
 
 
 def source_files(root, revision):
-    """Read every committed regular file of the root and XIV/XV, requiring exact checkout/blob equality.
+    """Read every committed regular file of the root and all thirteen pinned layers.
 
-    A file whose path ends with an image suffix (IMAGE_SUFFIXES) passes the same
-    checks but is recorded instead of packaged; the rule reads the path, not the
-    content. Root gitlinks other than XIV/XV are recorded by path and commit only;
-    their trees are not read.
-    Symlinks and gitlinks inside XIV or XV are unsupported. Sources must remain
+    The root tree is read recursively, including the tracked ProbeVI and
+    Crown 2 layers and any tracked Witness Routes files.
+    The eleven submodule layers are read from their pinned commits through the
+    same per-file blob, path, size and checkout-byte checks. A file whose path
+    ends with a listed media, PDF or ZIP suffix passes the same checks but is
+    recorded instead of packaged; the rule reads the path, not the content.
+    Root gitlinks outside the eleven bound submodule layers are recorded by path
+    and commit only.
+    Symlinks and gitlinks inside a layer are unsupported. Sources must remain
     quiescent. This is an observation, not an OS lock. Returns the snapshot, the
-    inventory (packaged files, excluded files and pinned-only layers, each sorted by
-    path) and the packaged member bytes.
+    inventory (packaged files, excluded files and pinned-only layers, each sorted
+    by path) and the packaged member bytes.
     """
     root = Path(root).resolve()
     snapshot = observation.source_snapshot(root, revision)
     members, records, excluded, pinned = {}, [], [], []
     folded = set()
     for name, commit in snapshot["revisions"].items():
+        if name in observation.TRACKED_LAYERS:
+            continue  # Tracked tree of the root commit; read with the root tree.
         prefix = "" if name == "spectrum" else "layers/" + name + "/"
         folder = root if not prefix else root / prefix
         rows = []
@@ -62,11 +73,15 @@ def source_files(root, revision):
             mode, kind, oid = header.decode("ascii").split()
             relative = raw_path.decode("utf-8")
             if mode == "160000":
-                # Only the root pins layers. XIV and XV must be the snapshot commits;
-                # any other root gitlink is recorded by path and commit, never read.
+                # Only the root pins layers. Each known submodule layer must be
+                # checked out at the root's gitlink and is packaged from that
+                # commit; any other root gitlink is recorded by path and commit,
+                # never read.
                 require(name == "spectrum", "SOURCE_GITLINK")
-                if relative in {"layers/XIV", "layers/XV"}:
-                    require(oid == snapshot["revisions"][relative.split("/")[1]], "SOURCE_GITLINK")
+                short = relative[len("layers/"):] if relative.startswith("layers/") else ""
+                if short in snapshot["revisions"] and short in observation.SUBMODULE_LAYERS \
+                        and "/" not in short:
+                    require(oid == snapshot["revisions"][short], "SOURCE_GITLINK")
                 else:
                     pinned.append({"path": relative, "commit": oid})
                 continue
@@ -92,14 +107,14 @@ def source_files(root, revision):
                     and file.is_file(), "SOURCE_FILE_PATH")
             require(file.read_bytes() == raw, "SOURCE_CHECKOUT_BYTES")
             record = {"path": full, "mode": mode, "git_blob": oid, "size": len(raw), "sha256": digest(raw)}
-            if full.casefold().endswith(IMAGE_SUFFIXES):
+            if full.casefold().endswith(EXCLUDED_SUFFIXES):
                 excluded.append(dict(record, reason="IMAGE_SUFFIX"))
             else:
                 members[full] = raw
                 records.append(record)
         require(not data.read(), "SOURCE_BLOB_TRAILING")
     require(observation.source_snapshot(root, revision) == snapshot, "SOURCE_CHANGED")
-    files = dict(observation.MODULES, runner="layers/XV/harness/xiv_stitch.py")
+    files = dict(observation.MODULES, **observation.LAUNCHER_MODULES, **observation.LAYER_MODULES)
     require(all(path in members and digest(members[path]) == snapshot["source_sha256"][name]
                 for name, path in files.items()), "SOURCE_MODULE_BINDING")
     inventory = {"files": sorted(records, key=lambda r: r["path"]),
@@ -134,7 +149,7 @@ def verify_archive(raw, expected):
                 require(not entry.is_dir() and not (entry.flag_bits & 1)
                         and stat.S_ISREG(entry.external_attr >> 16), "ARCHIVE_FILE_TYPE")
                 require(entry.file_size == len(wanted) and archive.read(entry) == wanted, "ARCHIVE_BYTES")
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error) as exc:
         raise observation.Refusal("ARCHIVE_FORMAT") from exc
 
 
@@ -162,8 +177,8 @@ class PreparedRelease:
         require(self.report["observation"]["status"] == "VERIFIED", "OBSERVATION_NOT_VERIFIED")
         require(self.report["source"] == self.source, "OBSERVATION_SOURCE_BINDING")
         self.check_sources()
-        self.manifest = {"format": "nc25ol-spectrum-source-release/v2",
-            "scope": "COMMITTED_SOURCE_FILES_OF_SPECTRUM_AND_PINNED_XIV_XV",
+        self.manifest = {"format": "nc25ol-spectrum-source-release/v3",
+            "scope": "COMMITTED_SOURCE_FILES_OF_SPECTRUM_ROOT_AND_ALL_THIRTEEN_PINNED_LAYERS",
             "source": self.source, **self.inventory,
             "observation_sha256": digest(self.report_bytes),
             "authority": "SEPARATE_SYNTHETIC_OWNER_DECISION_REQUIRED"}
@@ -222,30 +237,41 @@ def run(root, revision, directory):
         require(session.target_counts() == (0, 0) and session.engine.structural_remaining == 400,
                 "UNACTIVATED_EFFECT")
         session.activate()  # Explicit synthetic owner decision, independent of Spectrum.
-        first = prepared.submit(prepared.archive)
+        first = json.loads(canonical_json(prepared.submit(prepared.archive)))
         require(first.get("state") == "COMMITTED", "RELEASE_NOT_COMMITTED")
         target = session.read_client.call("GET", "/documents/spectrum-source-release")
         received = base64.b64decode(target["content_base64"], validate=True)
         require(received == prepared.archive, "TARGET_BYTES_CHANGED")
         verify_archive(received, prepared.members)
+        target_counts = session.target_counts()
+        remaining = session.engine.structural_remaining
+        events = session.engine.ledger.events_copy()
         session.reopen()
         replay = session.gateway.recover(session.op["idempotency_key"])
-        require(replay == first and session.target_counts() == (1, 1)
-                and session.engine.structural_remaining == 360, "REPLAY_CHANGED_EFFECT")
-        report = {"format": "nc25ol-spectrum-local-release-result/v2", "status": "COMMITTED",
+        target_after = session.read_client.call("GET", "/documents/spectrum-source-release")
+        require(replay == first and target_counts == (1, 1)
+                and session.target_counts() == target_counts
+                and remaining == 360 and session.engine.structural_remaining == remaining
+                and session.engine.ledger.events_copy() == events
+                and target_after is not None
+                and base64.b64decode(target_after["content_base64"], validate=True) == received,
+                "REPLAY_CHANGED_EFFECT")
+        report = {"format": "nc25ol-spectrum-local-release-result/v3", "status": "COMMITTED",
             "synthetic_authority": True, "synthetic_clock": "2026-08-01T10:00:00Z",
             "spectrum_observation": prepared.report["observation"], "source": prepared.source,
             "archive_sha256": digest(received), "archive_bytes": len(received),
             "source_file_count": len(prepared.records),
             "excluded_file_count": len(prepared.inventory["excluded_files"]),
+            "archive_limit_bytes": scenario.dr.MAX_BODY // 2,
+            "archive_headroom_bytes": scenario.dr.MAX_BODY // 2 - len(received),
             "pinned_layers_not_packaged": prepared.inventory["pinned_layers_not_packaged"],
             "manifest_sha256": digest(canonical_json(prepared.manifest)),
             "observation_sha256": digest(prepared.report_bytes),
             "document_payload_hash": scenario.dr.payload_hash(session.op),
             "target_receipt": first["downstream"], "ledger_receipt": first["ledger_receipt"],
             "before_activation": "DECLARATION_NOT_ACTIVE", "recovery": "SAME_RECEIPT_ONE_EFFECT",
-            "target_documents": 1, "target_receipts": 1,
-            "structural_remaining": session.engine.structural_remaining,
+            "target_documents": target_counts[0], "target_receipts": target_counts[1],
+            "structural_remaining": remaining,
             "full_regime_w": "NOT_EVALUATED", "live_witnesses_connected": False,
             "publicly_published": False}
         for name, raw in {"spectrum-source-release.zip": received,

@@ -55,8 +55,9 @@ independent reader implementations remain outside this example. The reader
 uses the same implementation as the exporter. The unchanged-state check reads
 committed SQLite state, including WAL, as well as Ledger events and registry.
 
-The HTTP request and response body ceiling is 4 MiB; decoded document bytes are
-limited to 2 MiB so their base64 representation fits inside that ceiling. The
+The HTTP request and response body ceiling is 16 MiB; decoded document bytes
+and source archives are limited to 8 MiB so their base64 representation fits
+inside that ceiling. The
 bounded body and socket timeout do not implement an absolute request deadline
 against slow input. The command is for local synthetic runs only.
 
@@ -66,15 +67,11 @@ From the Ledger package root, using Python 3.11, 3.12 or 3.14 with the package's
 dependencies installed:
 
 ```text
-python -B -m unittest discover -s examples/local_release -p "test_*.py" -v
-python -B examples/local_release/mutate_scenario.py --scratch /absolute/scratch
-python -B examples/local_release/mutate_document_session.py --scratch /absolute/scratch
-python -B examples/local_release/mutate_document_release.py --scratch /absolute/scratch
-python -B examples/local_release/mutate_exchange.py --scratch /absolute/scratch
+python -B tests/check_local_release_examples.py
 ```
 
-The first command runs both component suites, the integration scenario and the
-generic document-session checks. They
+The command runs the component suites, the integration scenario, the
+document-session checks, the quickstart transcript comparison and their Python mutations. They
 cover release, credentials, authenticated replies, outbox tampering, exact bytes,
 denial before activation, changed content, version substitution, lost replies,
 revocation, expiry, recovery and non-executable observations. The scenario, document-session and
@@ -84,7 +81,8 @@ refusal/assertion inside each selected case; it does not claim global first-fail
 ordering. The scenario runner also checks its result classifier with positive and
 negative controls. All mutations operate on copies. Temporary files must stay outside
 the package; set `TMPDIR` on Unix or `TEMP` and `TMP` on Windows when needed.
-These example checks are separate from the core nine-step acceptance suite.
+Package acceptance runs these checks before its eleven core steps. A failure
+stops acceptance under the `example_checks` result.
 
 ## Produce a preview from the OTCS candidate
 

@@ -78,7 +78,7 @@ def _core_anchor() -> dict:
 
 CORE_ANCHOR = _core_anchor()
 SPEC_VERSION_MAJOR_MINOR = ".".join(SPEC_VERSION.split(".")[:2])
-SPEC_DATE_TEXT = "3 November 2026"
+SPEC_DATE_TEXT = "29 November 2026"
 
 CONFORMANCE_CHECK_COUNT = literal_collection_size(ROOT / "tests" / "test_contract_conformance.py", "EXPECTED_CONFORMANCE_IDS")
 # The two sets are counted apart, because the acceptance report names them
@@ -1270,12 +1270,21 @@ def add_production(doc: Document) -> None:
 
 
 def acceptance_step_ids() -> tuple[str, ...]:
-    """The step names of tests/run_acceptance.py, read from its one STEPS literal."""
+    """Read the ordered step names from the static STEPS declaration without importing it."""
     path = ROOT / "tests" / "run_acceptance.py"
     node = sole_assignment(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)), "STEPS", where=path.name)
     if node is None:
         raise RuntimeError(f"STEPS not found in {path.name}")
-    return tuple(step[0] for step in ast.literal_eval(node))
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        raise RuntimeError(f"STEPS must be a tuple or list in {path.name}")
+    names = []
+    for entry in node.elts:
+        if (not isinstance(entry, (ast.Tuple, ast.List)) or not entry.elts
+                or not isinstance(entry.elts[0], ast.Constant)
+                or not isinstance(entry.elts[0].value, str)):
+            raise RuntimeError(f"Each STEPS entry must start with a string literal in {path.name}")
+        names.append(entry.elts[0].value)
+    return tuple(names)
 
 
 def acceptance_rows() -> list[tuple[str, str, str]]:

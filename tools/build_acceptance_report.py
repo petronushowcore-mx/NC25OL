@@ -346,7 +346,8 @@ def rebind_report_to_manifest(root: Path = ROOT) -> tuple[str, str]:
     if not isinstance(document, str) or not re.fullmatch(r"[A-F0-9]{64}", document):
         raise ValueError("REBIND_DOCUMENT_DIGEST_SHAPE")
     report_path = root / "ACCEPTANCE-REPORT.md"
-    source = read_report(report_path)
+    source = replace_once(read_report(report_path), r"^Status: .*?$",
+                          f"Status: {chr(96)}PROVISIONAL{chr(96)}", "REBIND_REPORT_STATUS")
     # `replace_once` and not a bare `sub`: a report carrying the sentence twice
     # is a defect the verifier names, and rewriting the first of two would
     # hide it here instead.
@@ -435,6 +436,14 @@ def update_report(
         raise ValueError("ACCEPTANCE_RESULTS_FORMAT")
     if acceptance.get("status") != "PASS":
         raise ValueError("ACCEPTANCE_RESULTS_NOT_PASS")
+    if acceptance.get("report_state") != "PROVISIONAL":
+        raise ValueError("ACCEPTANCE_REPORT_STATE")
+    examples = acceptance.get("example_checks")
+    if (not isinstance(examples, dict) or examples.get("id") != run_acceptance.EXAMPLE_STEP[0]
+            or examples.get("status") != "PASS"
+            or type(examples.get("passed")) is not int or type(examples.get("total")) is not int
+            or not run_acceptance.step_counts_pass(examples.get("passed"), examples.get("total"))):
+        raise ValueError("ACCEPTANCE_EXAMPLE_CHECKS")
     completed_utc = acceptance.get("completed_utc")
     # ASCII digits only: in a str pattern `\d` also matches other scripts'
     # digits, and the date is printed into the report as given.
@@ -468,14 +477,9 @@ def update_report(
         step_id = raw.get("id")
         passed = require_non_negative_int(raw.get("passed"), "STEP_COUNT")
         total = require_non_negative_int(raw.get("total"), "STEP_COUNT")
-        # A gate that ran NO checks is not a passing gate. With `passed == total` as the
-        # whole test, zero satisfies it, and nine steps of `0/0 PASS` beside the aggregate
-        # `9/9` would be published as nine gates passed. The vacuous case is reachable
-        # from our own tree, not only from a forged file: the runner extracts
-        # `Ran (?P<passed>\d+) tests` and requires `OK`, and a suite that ran nothing
-        # prints both.
-        if (not isinstance(step_id, str) or step_id in steps or passed != total
-                or total < 1):
+        # A suite that reports 0/0 contributes no checks.
+        if (not isinstance(step_id, str) or step_id in steps
+                or not run_acceptance.step_counts_pass(passed, total)):
             raise ValueError("ACCEPTANCE_STEP_ENTRY")
         steps[step_id] = (passed, total)
     if set(steps) != set(GATE_ROWS):
@@ -743,6 +747,9 @@ def update_report(
         raise ValueError("GEOMETRY_DOCUMENT_SHAPE")
     if rendered_document != bound_document_sha256:
         raise ValueError("GEOMETRY_DOCUMENT_MISMATCH")
+    package_binding = bound_bytes(load_json(root / "PACKAGE-MANIFEST.json"))
+    if package_binding != (bound_manifest_digest, bound_document_sha256):
+        raise ValueError("ACCEPTANCE_PACKAGE_BINDING")
     bound_section = "\n".join(
         [
             "## Bound bytes",

@@ -16,6 +16,72 @@ the README title and every other version field carry all three.
 Versions up to 0.0.11 are pre-release; in them the second digit is not used,
 and each entry is a patch.
 
+## 01.13.01
+
+Paired with Spectrum `v00.13.02` for the recorded source-release example.
+Its exact Spectrum revision is `7c1be4c3645c9e3d07da9a310b6b3fad0cce283f`.
+
+The candidate numbered 01.09.05 was not released; its changes are released
+here. The recorded example runs the thirteen-binding composition of that
+Spectrum release and committed after synthetic activation, with 435 packaged
+source files and 25 recorded exclusions; Delta E is pinned at
+`f76477caa9cbe482a42a8a43797353dfc686d28e`. Spectrum `v00.13.01` was not
+recorded: its 26,737,728-byte cover image is above the 16 MiB limit for every
+committed blob, and the release refused it with `SOURCE_BLOB`.
+
+The included local launcher transcript was captured at `b5448e66e7449f7e92d490a72b65a521b89b231a`.
+A separate Linux aarch64 development run reached `COMMITTED` after synthetic
+activation with Spectrum `ef283a87c1f45ac29446d449afe05e04f0f5f9d6` and
+Delta E `2880f0bec485b187bf8fa068699aa83cf270a5b6`.
+
+- The development branch `release-deltae-crown2` exercised thirteen pinned
+  layers — the seven original submodule layers, Delta E as the new NC25-Delta-E submodule,
+  and the three Crown 2 source works (Mirrors, Warrior III, Body IV) as pinned submodules —
+  with Probe VI and Crown 2 as root-bound tracked trees. The observation runs the root
+  launcher `tectonica.py` over all thirteen layers, records every layer's result separately
+  (the works carry no stitch: the launcher pins and checks them, no child runs them),
+  attributes a mid-launch refusal to the refusing layer (completed layers keep their own
+  result; layers that never ran are `NOT_MEASURED`), bounds and hashes each connection's
+  output separately under the unchanged total ceiling, verifies the digests each child
+  reports for its own sources against the measured snapshot (`SOURCE_MISMATCH` refuses that
+  layer), classifies the `xiv_stitch: FAIL`, `Delta E: <code>` and `Crown 2: <code>`
+  refusal shapes, and digest-pins every executed source file, including the adapter modules
+  and the harness entry files. The recorded transcript fixture is a real, fully successful
+  launch of the thirteen-layer branch and doubles as the drift canary.
+- The source-release example packages the committed source files of the root and all
+  pinned layers. **Format change:** the manifest and result formats move from
+  `nc25ol-spectrum-source-release/v2` / `nc25ol-spectrum-local-release-result/v2` to
+  `.../v3`; the result adds `archive_limit_bytes` and `archive_headroom_bytes` next to the
+  unchanged `excluded_file_count`. Files ending with an image, video, PDF or nested-archive
+  suffix (`.gif`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.mp4`, `.webm`, `.mov`, `.pdf`,
+  `.zip`) are recorded with hash and reason `IMAGE_SUFFIX` instead of packaged; no other
+  filter exists, and the rule looks at the path suffix only. Readers of the v2 formats must
+  adapt.
+- The local document gateway ceiling moved from 4 MiB to 16 MiB at its single source
+  (`document_release.MAX_BODY`), so the wire body ceiling and the decoded-document and
+  source-archive limit (half the ceiling) stay consistent; the release archive limit is now
+  8 MiB. Reason: the thirteen-layer composition's committed sources fit once whole trees
+  ship without media, preprints and packed companion copies, and the owner chose to ship the
+  whole trees. A local development run committed a 2,092,431-byte archive within the
+  8,388,608-byte ceiling, with 26 recorded exclusions.
+- Windows portability, fixed as a class: `with sqlite3.connect(...)` used directly as a
+  context manager never closes the connection (the sqlite3 context manager only commits or
+  rolls back), and an open connection kept `lineage.sqlite` undeletable on native Windows
+  (`PermissionError: [WinError 32]` in `semantic_contracts`). All seven occurrences now use
+  `contextlib.closing` with an explicit `commit()` where the old block relied on
+  commit-on-exit. A stdlib-only static guard in the core suite scans every tracked Python
+  file and fails, naming file and line, on the banned form; a mutation runner plants it in
+  a copy and proves the guard reddens first. Behaviour is unchanged: the same commits,
+  isolation levels and error paths.
+- Both examples keep their existing guards: clean quiescent checkouts with exact pins, no
+  network, no activation of declarations, `measurement_to_declaration` and `full_regime_w`
+  stay `NOT_EVALUATED`, and observation reports stay non-executable.
+- The contract regression that plants a `result.json` from a run on another commit now
+  replaces every occurrence of the recorded commit. With Probe VI and Crown 2 bound to the
+  root, the commit stands three times in `source.revisions`, and replacing only the first
+  occurrence changed `Crown2` and left the Spectrum revision that the pair check reads. The
+  planted result is now required to name the other commit as its Spectrum revision.
+
 ## 01.09.04
 
 Working mode is the default and requires protected state and an independent signed state witness. Configure both before upgrading an existing connector. A working-mode invocation without protected state is refused with `PROTECTED_STATE_REQUIRED`. Demonstration mode is an explicit choice for examples. See [State witness](STATE-WITNESS.md) for configuration and recovery.

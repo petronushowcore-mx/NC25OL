@@ -1172,8 +1172,8 @@ class ContractRegressions(unittest.TestCase):
         acceptance = Path(temporary.name) / "acceptance.json"
         geometry = Path(temporary.name) / "geometry.json"
         acceptance.write_text(json.dumps(self._acceptance_report_fixture(
-            {"source_mode": "strict", "external_source_checks": "PASS"})), encoding="utf-8")
-        geometry.write_text(json.dumps(self._acceptance_geometry_fixture()), encoding="utf-8")
+            {"source_mode": "strict", "external_source_checks": "PASS"}, root=package)), encoding="utf-8")
+        geometry.write_text(json.dumps(self._acceptance_geometry_fixture(root=package)), encoding="utf-8")
         update_report(report, acceptance, geometry, root=package)
         self.assertNotIn(
             marker, " ".join(report.read_text(encoding="utf-8").split()),
@@ -1270,7 +1270,8 @@ class ContractRegressions(unittest.TestCase):
             # The current CHANGELOG names the exact Spectrum release; the minor line
             # matches Ledger while its patch may advance independently. The recorded
             # source release must be a run on that tag and commit. A wrong minor line,
-            # stale RESULT.md table, or result.json from another commit must each redden
+            # stale RESULT.md table, result.json from another commit, or a CHANGELOG
+            # revision line naming another commit must each redden
             # package_version_consistency and nothing else.
             changelog_path = package / "CHANGELOG.md"
             changelog_bytes = changelog_path.read_bytes()
@@ -1291,13 +1292,24 @@ class ContractRegressions(unittest.TestCase):
             stem, revision, commit = row.group(1), int(row.group(2)), row.group(3)
             previous = stem + b"%02d" % (revision - 1 if revision > 0 else revision + 1)
             other = bytes(reversed(commit))
+            # A run on another commit records that commit wherever the root commit
+            # stands. With Probe VI and Crown 2 bound to the root, source.revisions
+            # holds it three times and Crown2 sorts first: replacing only the first
+            # occurrence changed Crown2 and left the Spectrum revision the pair check
+            # reads. Every occurrence is replaced, and the planted result must name
+            # the other commit as its Spectrum revision.
+            other_run = result_json_bytes.replace(commit, other)
+            self.assertEqual(json.loads(other_run)["source"]["revisions"]["spectrum"], other.decode())
             for label, path, original, planted in (
                 ("CHANGELOG on another Spectrum minor line", changelog_path, changelog_bytes,
                  wrong_minor),
                 ("RESULT.md table on the previous release", result_md_path, result_md_bytes,
                  result_md_bytes.replace(b"tag `" + stem + row.group(2) + b"`", b"tag `" + previous + b"`", 1)),
                 ("result.json from a run on another commit", result_json_path, result_json_bytes,
-                 result_json_bytes.replace(commit, other, 1)),
+                 other_run),
+                ("CHANGELOG revision line naming another commit", changelog_path, changelog_bytes,
+                 changelog_bytes.replace(b"Its exact Spectrum revision is `" + commit + b"`",
+                                         b"Its exact Spectrum revision is `" + other + b"`", 1)),
             ):
                 self.assertNotEqual(planted, original, label)
                 path.write_bytes(planted)
@@ -6584,7 +6596,12 @@ class ContractRegressions(unittest.TestCase):
             )
 
     @staticmethod
-    def _acceptance_report_fixture(external_core: dict | None) -> dict:
+    def _acceptance_report_binding(root: Path) -> tuple[str, str]:
+        from run_acceptance import bound_bytes
+
+        return bound_bytes(json.loads((root / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8")))
+
+    def _acceptance_report_fixture(self, external_core: dict | None, root: Path = ROOT) -> dict:
         # Pinned figures. Two are read back by an assertion, which keeps its
         # own literal on purpose - an expectation derived from this fixture
         # would compare the fixture with itself and hold on every model, a
@@ -6599,15 +6616,15 @@ class ContractRegressions(unittest.TestCase):
             "failure_surface_ratchet": 2009,
             "package_verifier": len(ALL_PACKAGE_CHECK_IDS),
         }
+        manifest_digest, document_sha256 = self._acceptance_report_binding(root)
         results = {
             "format": "nc25-acceptance-results/v1",
+            "report_state": "PROVISIONAL",
+            "example_checks": {"id": "example_checks", "status": "PASS", "passed": 7, "total": 7},
             "completed_utc": "2030-02-03T04:05:06Z",
             "status": "PASS",
-            # Obviously synthetic digests: the generator carries them into the
-            # report unread, and the verifier - not this fixture - is what
-            # holds them to the shipped bytes.
-            "bound_manifest_digest": "A" * 64,
-            "bound_document_sha256": "B" * 64,
+            "bound_manifest_digest": manifest_digest,
+            "bound_document_sha256": document_sha256,
             "acceptance_steps": {
                 "passed": len(GATE_ROWS),
                 "total": len(GATE_ROWS),
@@ -6637,16 +6654,15 @@ class ContractRegressions(unittest.TestCase):
             results["external_core"] = external_core
         return results
 
-    @staticmethod
-    def _acceptance_geometry_fixture() -> dict:
+    def _acceptance_geometry_fixture(self, root: Path = ROOT) -> dict:
+        _, document_sha256 = self._acceptance_report_binding(root)
         return {
             "status": "GREEN",
             "page_count": 19,
             "page_sizes": [[612.0, 792.0]],
             "hard_issue_count": 0,
             "warning_count": 7,
-            # The document the acceptance fixture binds ("B" * 64).
-            "source_docx_sha256": "B" * 64,
+            "source_docx_sha256": document_sha256,
         }
 
     def _render_acceptance_report(
@@ -7103,6 +7119,10 @@ class ContractRegressions(unittest.TestCase):
             index for index, entry in enumerate(package_manifest["files"])
             if entry["path"].endswith(".docx")
         )
+        content_entry = next(
+            index for index, entry in enumerate(package_manifest["files"])
+            if index != document_entry and entry["path"] != "ACCEPTANCE-REPORT.md"
+        )
         verifier = list(GATE_ROWS).index("package_verifier")
         standalone = len(STANDALONE_PACKAGE_CHECK_IDS)
 
@@ -7159,6 +7179,7 @@ class ContractRegressions(unittest.TestCase):
             # --rebind-only adds the marker and the package report keeps it until the next
             # generation, so the copy starts without it wherever the suite runs.
             text = text.replace("\n" + REBIND_MARKER, "", 1)
+            text = text.replace("\nStatus: `PROVISIONAL`\n", "\nStatus: `PASS`\n", 1)
             self.assertNotIn(" ".join(REBIND_MARKER.split()), " ".join(text.split()),
                              "fixture text: the rebind marker")
             if target == "report":
@@ -7314,6 +7335,8 @@ class ContractRegressions(unittest.TestCase):
         core_input = ("inputs", core)
         rows = [
             ("ACCEPTANCE_RESULTS_FORMAT", "update", "acceptance", [(("format",), "set", "nc25-acceptance-results/v0")]),
+            ("ACCEPTANCE_REPORT_STATE", "update", "acceptance", [(("report_state",), "set", "FINAL")]),
+            ("ACCEPTANCE_EXAMPLE_CHECKS", "update", "acceptance", [(("example_checks", "status"), "set", "FAIL")]),
             ("ACCEPTANCE_RESULTS_NOT_PASS", "update", "acceptance", [(("status",), "set", "FAIL")]),
             ("ACCEPTANCE_COMPLETED_UTC", "update", "acceptance", [(("completed_utc",), "set", "2030-02-03")]),
             ("ACCEPTANCE_COMPLETED_UTC", "update", "acceptance", [(("completed_utc",), "set", "٢٠٣٠-02-03T04:05:06Z")]),
@@ -7469,6 +7492,8 @@ class ContractRegressions(unittest.TestCase):
             ("ACCEPTANCE_BOUND_DOCUMENT_SHA256_SHAPE", "update", "acceptance", [(("bound_document_sha256",), "set", None)]),
             ("GEOMETRY_DOCUMENT_SHAPE", "update", "geometry", [(("source_docx_sha256",), "delete", None)]),
             ("GEOMETRY_DOCUMENT_MISMATCH", "update", "geometry", [(("source_docx_sha256",), "set", "C" * 64)]),
+            ("ACCEPTANCE_PACKAGE_BINDING", "update", "manifest", [(("files", content_entry, "sha256"), "set", "0" * 64)]),
+            ("ACCEPTANCE_PACKAGE_BINDING", "update", "manifest", [(("files", document_entry, "sha256"), "set", "0" * 64)]),
             ("REPORT_BOUND_SECTION:0", "update", "report", [("## Bound bytes", "## Bytes", 1)]),
             ("REPORT_BOUND_SECTION:2", "update", "report", [("## Bound bytes", "## Bound bytes\n\nearlier\n\n## Bound bytes", 1)]),
             ("FAILURE_SURFACE_BASELINE_RUNTIME", "update", "baseline", [(("runtime",), "set", [])]),
@@ -7534,6 +7559,8 @@ class ContractRegressions(unittest.TestCase):
             ("EVIDENCE_JSON_OBJECT_REQUIRED: SOURCE-MANIFEST.json", "update", "source_manifest_raw", "[]"),
             ("EVIDENCE_JSON_OBJECT_REQUIRED: failure-surface-baseline.json", "update", "baseline_raw", "[]"),
             ("EVIDENCE_JSON_OBJECT_REQUIRED: PACKAGE-MANIFEST.json", "rebind", "manifest_raw", "[]"),
+            ("REBIND_REPORT_STATUS:0", "rebind", "report", [("Status: `PASS`", "Result: `PASS`", 1)]),
+            ("REBIND_REPORT_STATUS:2", "rebind", "report", [("Status: `PASS`", "Status: `PASS`\nStatus: `PASS`", 1)]),
             ("REBIND_MANIFEST_DIGEST:0", "rebind", "report", [("every entry except this report, digest to `", "every entry except this report, digests to `", 1)]),
             ("REBIND_MANIFEST_DIGEST:2", "rebind", "report", [("## Bound bytes", "every entry except this report, digest to `" + "A" * 64 + "`\n\n## Bound bytes", 1)]),
             # The same doubling wearing the disguise the count did not check for: a second
@@ -7851,6 +7878,8 @@ class ContractRegressions(unittest.TestCase):
             {"source_mode": "strict", "external_source_checks": "PASS"}
         )
         self.assertIn("Verification date: `2030-02-03 UTC`", rendered)
+        self.assertEqual(re.findall(r"^Status: .+$", rendered, re.MULTILINE), ["Status: `PASS`"])
+        self.assertNotIn(" ".join(REBIND_MARKER.split()), " ".join(rendered.split()))
         self.assertIn(
             "| Contract regression cases | `2005/2005 PASS` |", rendered
         )
@@ -9855,8 +9884,12 @@ class ContractRegressions(unittest.TestCase):
         self.assertIn("Declaration field census", [row[0] for row in rows])
 
     def test_public_acceptance_report_has_release_only_state(self) -> None:
-        report = (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8").lower()
-        self.assertIn("status: `pass`", report)
+        report = (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8")
+        rebound = " ".join(REBIND_MARKER.split()) in " ".join(report.split())
+        state = "PROVISIONAL" if rebound else "PASS"
+        self.assertEqual(re.findall(r"^Status: .+$", report, re.MULTILINE),
+                         [f"Status: `{state}`"], "ACCEPTANCE_REPORT_HEADING_STATE")
+        report = report.lower()
         self.assertIn("## executable acceptance", report)
         self.assertIn("## production boundary", report)
         for marker in ("status: `pending`", "unfinished", "internal process"):
@@ -10248,8 +10281,44 @@ class ContractRegressions(unittest.TestCase):
         # 'Ran N tests' carries no total; taking N for both halves made N/N one
         # number twice. The total is the module's declared count, counted apart.
         import run_acceptance
+        def transcript(suite):
+            lines = io.StringIO()
+            unittest.TextTestRunner(stream=lines).run(suite)
+            return lines.getvalue()
+
+        def skipped():
+            raise unittest.SkipTest("synthetic skip")
+
+        one = transcript(unittest.FunctionTestCase(lambda: None))
+        two = transcript(unittest.TestSuite(unittest.FunctionTestCase(lambda: None) for _ in range(2)))
+        empty = transcript(unittest.TestSuite())
+        skipped_summary = transcript(unittest.FunctionTestCase(skipped))
+        for step_id, _, markers, count_pattern in run_acceptance.STEPS:
+            if "(?P<total>" in count_pattern:
+                continue
+            for summary, count in ((one, 1), (two, 2)):
+                self.assertTrue(all(re.search(marker, summary) for marker in markers),
+                                f"ACCEPTANCE_UNITTEST_TRANSCRIPT {step_id}: {summary}")
+                self.assertEqual(run_acceptance.extract_step_count(
+                    step_id, summary, count_pattern, count), (count, count))
+            with self.assertRaisesRegex(SystemExit, rf"^ACCEPTANCE_COUNT_NOT_PASS {step_id} passed=0 total=0$"):
+                run_acceptance.extract_step_count(step_id, empty, count_pattern, 0)
+            self.assertFalse(all(re.search(marker, skipped_summary) for marker in markers),
+                             f"ACCEPTANCE_UNITTEST_SKIP {step_id}: {skipped_summary}")
+
         pattern = r"Ran (?P<passed>\d+) tests"
         self.assertEqual(run_acceptance.extract_step_count("x", "Ran 5 tests\nOK", pattern, 5), (5, 5))
+        script_pattern = next(row[3] for row in run_acceptance.STEPS if row[0] == "safety_mutations")
+        self.assertEqual(run_acceptance.extract_step_count(
+            "safety_mutations", "SAFETY_MUTATIONS=1/1 PASS", script_pattern), (1, 1))
+        for step_id, output, count_pattern, declared in (
+            ("functional_behaviour", "Ran 0 tests\nOK", pattern, 0),
+            ("safety_mutations", "SAFETY_MUTATIONS=0/0 PASS", script_pattern, None),
+        ):
+            with self.subTest(step_id=step_id), self.assertRaisesRegex(
+                SystemExit, rf"^ACCEPTANCE_COUNT_NOT_PASS {step_id} passed=0 total=0$"
+            ):
+                run_acceptance.extract_step_count(step_id, output, count_pattern, declared)
         with self.assertRaises(SystemExit, msg="a suite that ran fewer tests than it declares was accepted") as caught:
             run_acceptance.extract_step_count("x", "Ran 5 tests\nOK", pattern, 6)
         self.assertIn("ACCEPTANCE_COUNT_NOT_PASS", str(caught.exception))
@@ -10258,7 +10327,7 @@ class ContractRegressions(unittest.TestCase):
         self.assertIn("ACCEPTANCE_TOTAL_UNDECLARED", str(caught.exception))
         environment = run_acceptance.acceptance_environment(dict(os.environ))
         self.assertEqual(
-            run_acceptance.declared_test_count("tests/test_reader.py", environment),
+            run_acceptance.declared_test_count("tests/test_reader.py", environment, timeout=10),
             unittest.defaultTestLoader.loadTestsFromName("test_reader").countTestCases(),
         )
 
@@ -10304,29 +10373,67 @@ class ContractRegressions(unittest.TestCase):
         import run_acceptance
         from subprocess import CompletedProcess, TimeoutExpired
         outcomes = ('PASS', 'FAIL', 'TIMEOUT', 'INTERRUPTED', 'ERROR')
-        for outcome in outcomes:
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
+        modes = [(outcome, True, 'child') for outcome in outcomes]
+        modes += [('PASS', False, 'child'), ('ERROR', True, 'output'),
+                  ('TIMEOUT', True, 'count'), ('TIMEOUT', True, 'exhausted'), ('PASS', True, 'bounded')]
+        for outcome, provisional, fault in modes:
+            with self.subTest(outcome=outcome, provisional=provisional, fault=fault), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / 'acceptance.json'
+                mode = 'PROVISIONAL' if provisional else 'FINAL'
+                captured = io.StringIO()
                 calls = []
+                count_timeouts = []
+                clock = 0.0
+                output_failed = False
+                real_write = run_acceptance.write_json
+
+                def write_json(path, payload):
+                    nonlocal output_failed
+                    if (fault == 'output' and path == output and not output_failed
+                            and payload['steps'][0]['status'] == 'PASS'):
+                        output_failed = True
+                        raise OSError('transient acceptance output write failure')
+                    real_write(path, payload)
 
                 def child(command, **options):
+                    nonlocal clock
+                    if command[2] == '-c':
+                        count_timeouts.append(options.get('timeout'))
+                        if fault == 'count':
+                            raise TimeoutExpired(command, options.get('timeout') or 0)
+                        if fault == 'bounded' and len(count_timeouts) == 1:
+                            clock = 1.5
+                        return CompletedProcess(command, 0, stdout='2\n')
                     relative = command[4]
                     runtime_path = Path(command[6])
-                    progress = json.loads(output.read_text(encoding='utf-8'))
+                    progress_path = Path(captured.getvalue().splitlines()[0].removeprefix('ACCEPTANCE_PROGRESS='))
+                    progress = json.loads(progress_path.read_text(encoding='utf-8'))
                     index = len(calls)
                     self.assertEqual(progress['status'], 'RUNNING')
+                    if relative == run_acceptance.EXAMPLE_STEP[1]:
+                        self.assertFalse(calls)
+                        self.assertEqual(progress['example_checks']['status'], 'RUNNING')
+                        self.assertTrue(all(row['status'] == 'NOT_RUN' for row in progress['steps']))
+                        options['stdout'].write(b'EXAMPLE_CHECKS=7/7 PASS\n')
+                        runtime_path.write_text(json.dumps({'target': str((run_acceptance.ROOT / relative).resolve()),
+                            'optimize': sys.flags.optimize, 'dont_write_bytecode': True}), encoding='utf-8', newline='\n')
+                        return CompletedProcess(command, 0)
+                    self.assertEqual(progress['example_checks']['status'], 'PASS')
                     self.assertEqual(progress['steps'][index]['status'], 'RUNNING')
                     self.assertTrue(all(row['status'] == 'NOT_RUN' for row in progress['steps'][index+1:]))
                     calls.append(relative)
-                    if index == 1 and outcome == 'TIMEOUT':
+                    if index == 0 and fault in ('count', 'exhausted', 'bounded'):
+                        self.assertEqual(options['timeout'], 4)
+                        clock = 4 if fault == 'exhausted' else 1.25
+                    if index == 1 and outcome == 'TIMEOUT' and fault == 'child':
                         raise TimeoutExpired(command, 0.1)
                     if index == 1 and outcome == 'INTERRUPTED':
                         raise KeyboardInterrupt
-                    if index == 1 and outcome == 'ERROR':
+                    if index == 1 and outcome == 'ERROR' and fault == 'child':
                         raise OSError('synthetic process startup failure')
                     row = run_acceptance.STEPS[index]
                     step_id = row[0]
-                    text = 'Ran 1 tests\nOK\n'
+                    text = 'Ran 2 tests\nOK\n'
                     prefixes = {'safety_mutations': 'SAFETY_MUTATIONS', 'contract_conformance': 'CONTRACT_CONFORMANCE',
                                 'state_witness_mutations': 'STATE_WITNESS_MUTATIONS',
                                 'failure_surface_ratchet': 'FAILURE_SURFACE_RATCHET', 'package_verifier': 'PACKAGE_CHECKS'}
@@ -10340,9 +10447,13 @@ class ContractRegressions(unittest.TestCase):
                         'optimize': sys.flags.optimize, 'dont_write_bytecode': True}), encoding='utf-8', newline='\n')
                     return CompletedProcess(command, 7 if index == 1 and outcome == 'FAIL' else 0)
 
-                with patch.object(sys, 'argv', ['run_acceptance.py', '--json-output', str(output)]), \
+                args = ['run_acceptance.py', '--json-output', str(output)] if provisional else ['run_acceptance.py']
+                if fault in ('count', 'exhausted', 'bounded'):
+                    args += ['--step-timeout', '4']
+                with patch.object(sys, 'argv', args), patch.object(run_acceptance.tempfile, 'tempdir', directory), \
                         patch.object(run_acceptance.subprocess, 'run', side_effect=child), \
-                        patch.object(run_acceptance, 'declared_test_count', return_value=1), redirect_stdout(io.StringIO()):
+                        patch.object(run_acceptance.time, 'monotonic', side_effect=lambda: clock), \
+                        patch.object(run_acceptance, 'write_json', side_effect=write_json), redirect_stdout(captured):
                     if outcome == 'PASS':
                         run_acceptance.main()
                     else:
@@ -10350,20 +10461,45 @@ class ContractRegressions(unittest.TestCase):
                                               'INTERRUPTED': KeyboardInterrupt, 'ERROR': OSError}[outcome]
                         with self.assertRaises(expected_exception):
                             run_acceptance.main()
-                result = json.loads(output.read_text(encoding='utf-8'))
+                progress_path = Path(captured.getvalue().splitlines()[0].removeprefix('ACCEPTANCE_PROGRESS='))
+                result = json.loads(progress_path.read_text(encoding='utf-8'))
+                self.assertEqual(result.get('report_state'), mode, 'ACCEPTANCE_JOURNAL_REPORT_STATE')
                 self.assertEqual(result['status'], outcome, 'ACCEPTANCE_JOURNAL_OUTCOME')
-                self.assertEqual(result['steps'][0]['status'], 'PASS')
+                self.assertEqual(result['example_checks']['status'], 'PASS')
+                if fault == 'count':
+                    self.assertEqual(count_timeouts, [2.75], 'ACCEPTANCE_COUNT_TIMEOUT_REMAINDER')
+                elif fault == 'exhausted':
+                    self.assertEqual(count_timeouts, [], 'ACCEPTANCE_EXHAUSTED_COUNT_STARTED')
+                elif fault == 'bounded':
+                    self.assertEqual(count_timeouts, [2.75] + [4] * 5)
+                    self.assertEqual(result['steps'][0]['duration_seconds'], 1.5)
+                else:
+                    self.assertTrue(count_timeouts and all(value is None for value in count_timeouts))
+                if fault == 'output':
+                    self.assertTrue(output_failed)
+                    self.assertIn('transient acceptance output write failure', result['error'])
+                first_status = 'TIMEOUT' if fault in ('count', 'exhausted') else 'PASS'
+                self.assertEqual(result['steps'][0]['status'], first_status, 'ACCEPTANCE_COMPLETED_ROW_STATUS')
                 self.assertEqual(result['steps'][0]['exit'], 0)
                 self.assertEqual(Path(result['steps'][0]['stderr']).read_text(encoding='utf-8'), 'synthetic stderr retained\n')
-                self.assertEqual(result, json.loads(Path(result['journal']).read_text(encoding='utf-8')))
+                self.assertEqual(Path(result['journal']), progress_path)
+                if provisional:
+                    self.assertEqual(result, json.loads(output.read_text(encoding='utf-8')))
+                verdicts = [line for line in captured.getvalue().splitlines()
+                            if line.startswith(('ACCEPTANCE_STEPS=', 'ACCEPTANCE_PROVISIONAL_STEPS='))]
                 if outcome == 'PASS':
+                    prefix = 'ACCEPTANCE_PROVISIONAL_STEPS' if provisional else 'ACCEPTANCE_STEPS'
+                    self.assertEqual(verdicts, [f'{prefix}=11/11 PASS'], 'ACCEPTANCE_TERMINAL_REPORT_STATE')
                     self.assertEqual([row['status'] for row in result['steps']], ['PASS'] * len(run_acceptance.STEPS))
                     self.assertEqual(result['acceptance_steps']['passed'], len(run_acceptance.STEPS))
                     self.assertIn('bound_manifest_digest', result)
                 else:
-                    self.assertEqual(result['steps'][1]['status'], outcome)
-                    self.assertTrue(all(row['status'] == 'NOT_RUN' for row in result['steps'][2:]))
-                    self.assertEqual(result['acceptance_steps']['passed'], 1)
+                    self.assertFalse(verdicts)
+                    if fault == 'child':
+                        self.assertEqual(result['steps'][1]['status'], outcome)
+                    unstarted = 2 if fault == 'child' else 1
+                    self.assertTrue(all(row['status'] == 'NOT_RUN' for row in result['steps'][unstarted:]))
+                    self.assertEqual(result['acceptance_steps']['passed'], int(first_status == 'PASS'))
                     self.assertNotIn('bound_manifest_digest', result)
 
 

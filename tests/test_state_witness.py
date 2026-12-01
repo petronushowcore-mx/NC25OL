@@ -1,4 +1,5 @@
 """Working-mode rollback, fresh witness and crash recovery scenarios."""
+from contextlib import closing
 import copy
 import json
 import shutil
@@ -192,11 +193,12 @@ class ProtectedStateTests(unittest.TestCase):
         with patch.object(self.client,'advance',side_effect=IntegrityViolation('WITNESS_UNAVAILABLE')):
             with self.assertRaises(ContractViolation):
                 engine.evaluate_intent(self.intent,self.fx.evidence,actor_scope='nc25.operator')
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             text=db.execute('SELECT body FROM protected_state').fetchone()[0]
             value=json.loads(text)
             value['pending']['bundle']['states'][engine.declaration_hash]['structural_remaining']+=1
             db.execute('UPDATE protected_state SET body=?',(json.dumps(value),))
+            db.commit()
         with self.assertRaisesRegex(IntegrityViolation,'^PROTECTED_STATE_INTEGRITY(?:$|:)', msg='[CONTRACT:pending_authentication]'):
             self.engine()
         self.assertEqual(self.client.read(),head)

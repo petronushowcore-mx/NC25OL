@@ -14,7 +14,7 @@ LEDGER_ROOT = Path(os.environ.get('NC25_LEDGER_ROOT', ROOT.parents[1])).resolve(
 FILES = ('scenario.py', 'document_release.py', 'exchange.py', 'test_document_session.py')
 TESTS = ('test_01_exact_binary_payload_and_identifiers_start_inactive',
          'test_02_invalid_operation_is_refused_before_storage',
-         'test_03_two_mib_document_crosses_gateway_and_replays_once')
+         'test_03_eight_mib_document_crosses_gateway_and_replays_once')
 IDS = tuple('test_document_session.Cases.'+name for name in TESTS)
 CASES = (
     ('document_bytes_changed', 0, 'scenario.py', 'base64.b64encode(document_bytes)', 'base64.b64encode(document_bytes + b"!")'),
@@ -25,8 +25,8 @@ CASES = (
      '        self.process = None\n        self.engine = self.restore_engine()\n        self.activate()'),
     ('mutable_bytes_accepted', 1, 'scenario.py', 'if type(document_bytes) is not bytes:', 'if False:'),
     ('operation_validation_removed', 1, 'scenario.py', 'dr.operation(self.op)', 'None'),
-    ('document_ceiling_raised', 1, 'document_release.py', 'MAX_BODY = 4 * 1024 * 1024', 'MAX_BODY = 8 * 1024 * 1024'),
-    ('former_document_ceiling_restored', 2, 'document_release.py', 'MAX_BODY = 4 * 1024 * 1024', 'MAX_BODY = 1048576'),
+    ('document_ceiling_raised', 0, 'document_release.py', 'MAX_BODY = 16 * 1024 * 1024', 'MAX_BODY = 32 * 1024 * 1024'),
+    ('former_document_ceiling_restored', 0, 'document_release.py', 'MAX_BODY = 16 * 1024 * 1024', 'MAX_BODY = 4 * 1024 * 1024'),
     ('exact_document_boundary_refused', 2, 'document_release.py', 'len(data) > MAX_BODY // 2', 'len(data) >= MAX_BODY // 2'),
     ('valid_binary_document_refused', 0, 'scenario.py', 'if type(document_bytes) is not bytes:', 'if type(document_bytes) is bytes:'),
 )

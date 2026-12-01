@@ -1,10 +1,10 @@
-"""Synthetic source-boundary tests; real local gateway and a tiny Git fixture.
+"""Synthetic source-boundary tests; real local gateway and tiny Git fixtures.
 
 The supplied observation output is synthetic, not evidence about Spectrum models.
 Scratch is retained outside the package; no existing repository is modified.
 """
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import copy
 import hashlib
 import io
@@ -19,22 +19,25 @@ import unittest
 from unittest.mock import patch
 import warnings
 import zipfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import spectrum_release as s
 
-MODULE_PATHS = {
-    'finite': 'layers/XIV/harness/finite_state_harness.py',
-    'bc': 'layers/XIV/harness/beck_chevalley_check.py',
-    'robust': 'layers/XIV/robustness-companion/harness/robustness_harness.py',
-    'graph': 'layers/XV/harness/graph_hodge.py',
-    'nest': 'layers/XV/harness/nestability.py',
-    'core': 'layers/XV/harness/core_reduction.py',
-    'runner': 'layers/XV/harness/xiv_stitch.py',
-}
+MODULE_PATHS = dict(s.observation.MODULES)
+LAUNCHER_PATHS = dict(s.observation.LAUNCHER_MODULES)
+LAYER_PATHS = dict(s.observation.LAYER_MODULES)
+ALL_PATHS = {**MODULE_PATHS, **LAUNCHER_PATHS, **LAYER_PATHS}
+REV = {'spectrum': 'a'*40, 'XIV': 'b'*40, 'XV': 'c'*40, 'Identity': 'd'*40,
+       'PoA': 'e'*40, 'Person': 'f'*40, 'ProbeVI': 'a'*40,
+       'DoubleFibre': 'g'*40, 'NCNC': 'h'*40, 'DeltaE': 'i'*40, 'Crown2': 'a'*40,
+       'Crown2-Mirrors': 'j'*40, 'Crown2-WarriorIII': 'k'*40, 'Crown2-BodyIV': 'l'*40}
+LAYERS = ('XIV', 'XV', 'Identity', 'PoA', 'Person', 'DoubleFibre', 'NCNC',
+          'DeltaE', 'Crown2-Mirrors', 'Crown2-WarriorIII', 'Crown2-BodyIV')
 SCENARIOS = '''SIMPLE SELF_LOOP REPEATED_EDGE NU_NOT_BUDGET_RESPECTING ZERO_COST_MOTION
 EXPLICIT_WINDOW_SELECTOR SEALED_CORE NO_ADMISSIBLE_MOTION SINGLETON_REJECTED PARALLEL_REFUSAL
-INFINITE_CAPACITY_REFUSAL PAIRING_IS_NOT_GLOBAL_CLASS TREE_GLOBAL_CLASS_ZERO NONZERO_EXACT_CLASS_ZERO NONZERO_PERIOD_CLASS'''.split()
+INFINITE_CAPACITY_REFUSAL PAIRING_IS_NOT_GLOBAL_CLASS TREE_GLOBAL_CLASS_ZERO NONZERO_EXACT_CLASS_ZERO
+NONZERO_PERIOD_CLASS'''.split()
 CONTROLS = '''map_missing_state map_foreign_state map_not_monic missing_image_edge image_outside_K
 wrong_Adm_mode nonpath_in_lower_Adm missing_admissible_window foreign_adapter_type extra_admissible_recombination
 negative_lower_burden nonunit_nonnegative_burden unused_upper_structure_survives extra_lower_state extra_lower_edge
@@ -90,23 +93,32 @@ class Cases(unittest.TestCase):
         self.folder = Path(tempfile.mkdtemp(prefix='spectrum-release-test-', dir=scratch))
         self.root = self.folder / 'source'
         self.root.mkdir()
-        self.revision = 'a' * 40
+        self.revision = REV['spectrum']
         self.members = {'README.md': b'Synthetic source fixture.\n',
-                        'docs/unused.md': b'Not loaded by any observation module.\n'}
-        self.members.update({path: ('synthetic ' + name + '\n').encode() for name, path in MODULE_PATHS.items()})
-        self.snapshot = {'revisions': {'spectrum': self.revision, 'XIV': 'b' * 40, 'XV': 'c' * 40},
-                         'source_sha256': {name: sha(self.members[path]) for name, path in MODULE_PATHS.items()}}
-        self.trees = {'spectrum': [], 'XIV': [], 'XV': []}
+                        'docs/unused.md': b'Not loaded by any observation module.\n',
+                        'layers/ProbeVI/README.md': b'MIT companion tree pinned by the root commit.\n',
+                        'layers/Crown2/crown2.py': b'Observer module pinned by the root commit.\n',
+                        'layers/Crown2-Mirrors/Mirrors-of-Whole-Trajectories.md': b'Mirrors work document.\n',
+                        'layers/Crown2-WarriorIII/README.md': b'Warrior III work document.\n',
+                        'layers/Crown2-BodyIV/Body-IV-EN.md': b'Body IV work document.\n'}
+        self.members.update({path: ('synthetic ' + name + '\n').encode() for name, path in ALL_PATHS.items()})
+        self.snapshot = {'revisions': REV.copy(),
+                         'source_sha256': {name: sha(self.members[path]) for name, path in ALL_PATHS.items()}}
+        self.trees = {'spectrum': [], **{name: [] for name in LAYERS}}
         self.blobs = {}
         for full, raw in self.members.items():
             self.commit(full, raw)
-        self.trees['spectrum'].extend([('160000', 'commit', 'b' * 40, 'layers/XIV'),
-                                       ('160000', 'commit', 'c' * 40, 'layers/XV')])
+        self.trees['spectrum'].extend(
+            [('160000', 'commit', REV[name], 'layers/' + name) for name in LAYERS])
         self.batch_change = lambda raw: raw
 
     def commit(self, full, raw, mode='100644'):
         """Commit and check out one synthetic file, replacing a row at the same path; return its record."""
-        name, relative = (full.split('/')[1], '/'.join(full.split('/')[2:])) if full.startswith('layers/') else ('spectrum', full)
+        tracked = ('ProbeVI', 'Crown2')
+        if full.startswith('layers/') and full.split('/')[1] not in tracked:
+            name, relative = full.split('/')[1], '/'.join(full.split('/')[2:])
+        else:
+            name, relative = 'spectrum', full
         rows = self.trees[name]
         index = next((i for i, row in enumerate(rows) if row[3] == relative), len(rows))
         rows[index:index+1] = [(mode, 'blob', blob(raw), relative)]
@@ -119,6 +131,7 @@ class Cases(unittest.TestCase):
     def git_bytes(self, root, *args, input=None):
         name = 'spectrum' if Path(root) == self.root else Path(root).name
         self.assertEqual(Path(root), self.root if name == 'spectrum' else self.root / 'layers' / name)
+        self.assertIn(name, self.trees)
         if args == ('ls-tree', '-rz', '--full-tree', self.snapshot['revisions'][name]):
             self.assertIsNone(input)
             return b''.join((mode+' '+kind+' '+oid+'\t'+path+'\0').encode() for mode, kind, oid, path in self.trees[name])
@@ -131,14 +144,51 @@ class Cases(unittest.TestCase):
 
     def process_output(self):
         provenance = {name: {'path': str(self.root / path), 'sha256': self.snapshot['source_sha256'][name]}
-                      for name, path in MODULE_PATHS.items() if name != 'runner'}
+                      for name, path in MODULE_PATHS.items()}
         transport = {'pairing_verdict': 'ANNIHILATING', 'global_class_zero': False,
                      'full_regime_w': 'NOT_EVALUATED', 'reason': 'Synthetic output contract only.'}
-        lines = ['SOURCE_PROVENANCE '+wire(provenance).decode()]
-        lines += ['[PASS] '+name for name in SCENARIOS] + ['xiv_stitch selftest: 15/15 OK']
-        lines += ['[PASS] control '+name for name in CONTROLS]
-        lines += ['xiv_stitch mutation/control rows: 28/28 OK', 'TRANSPORT '+wire(transport).decode(),
+        lines = [layer + '_COMMIT ' + REV[layer] for layer in s.observation.LAYERS]
+        lines += ['SOURCE_PROVENANCE ' + wire(provenance).decode()]
+        lines += ['[PASS] ' + name for name in SCENARIOS] + ['xiv_stitch selftest: 15/15 OK']
+        lines += ['[PASS] control ' + name for name in CONTROLS]
+        lines += ['xiv_stitch mutation/control rows: 28/28 OK', 'TRANSPORT ' + wire(transport).decode(),
                   'xiv_stitch: PASS (finite supplied witnesses only)']
+        contracts = s.observation.CONNECTION_CONTRACTS
+        for name, _ in s.observation.CONNECTIONS[1:]:
+            rows, teeth, marker = contracts[name]
+            if rows is not None:
+                prefix, ids = rows
+                lines += [prefix + check_id for check_id in ids]
+            if teeth is not None:
+                lines.append(teeth)
+            if name == 'ncnc_stitch':
+                native = {child: self.snapshot['source_sha256'][snap]
+                          for child, snap in s.observation.NCNC_NATIVE_KEYS}
+                lines.append(wire({'catalogue': [], 'sources': {
+                    'NCNC_SOURCE_SHA256': native,
+                    'PoA_SOURCE_SHA256': self.snapshot['source_sha256']['poa_seam']}}).decode())
+            elif name == 'deltae_stitch':
+                lines.append(wire({'acting_mask': ['FAR'], 'selected': 'FAR'}).decode())
+            elif name == 'crown2_stitch':
+                lines.append(wire({'schema': 'spectrum.crown2.v1',
+                                   'source_bindings': {k: v for k, v in REV.items() if k != 'spectrum'},
+                                   'observer_reports': [{'reading': 'synthetic'}]}).decode())
+            elif name != 'severance_stitch':
+                expected = {'identity_stitch': s.observation.REPORT_EXPECTED['identity_stitch'],
+                            'poa_stitch': s.observation.REPORT_EXPECTED['poa_stitch'],
+                            'recomposition_stitch': s.observation.REPORT_EXPECTED['recomposition_stitch'],
+                            'person_stitch': s.observation.REPORT_EXPECTED['person_stitch'],
+                            'double_fibre_stitch': s.observation.REPORT_EXPECTED['double_fibre_stitch'],
+                            'common_control_stitch': s.observation.REPORT_EXPECTED['common_control_stitch']}[name]
+                prov = {key: {'path': '/synthetic/' + key,
+                              'sha256': self.snapshot['source_sha256'][s.observation.PROVENANCE_MAP[key]]}
+                        for key in expected}
+                report = {'source_provenance': prov}
+                if name == 'person_stitch':
+                    report['person_source_sha256'] = self.snapshot['source_sha256']['person_harness']
+                lines += json.dumps(report, indent=1, sort_keys=True).splitlines()
+            if marker is not None:
+                lines.append(marker)
         return subprocess.CompletedProcess(['synthetic-observation'], 0, ('\n'.join(lines)+'\n').encode(), b'')
 
     @contextmanager
@@ -173,13 +223,15 @@ class Cases(unittest.TestCase):
                     for name, raw in sorted(self.members.items())]
         self.assertEqual(inventory, {'files': expected, 'excluded_files': [], 'pinned_layers_not_packaged': []})
         self.assertIn('docs/unused.md', members)
+        self.assertIn('layers/ProbeVI/README.md', members)
 
-    def test_03_xiv_xv_gitlinks_require_exact_pinned_layers(self):
+    def test_03_all_layer_gitlinks_require_exact_pinned_layers(self):
         original = list(self.trees['spectrum'])
-        for index, path in ((-2, 'layers/XIV'), (-1, 'layers/XV')):
+        for name in LAYERS:
             self.trees['spectrum'] = list(original)
-            self.trees['spectrum'][index] = ('160000', 'commit', 'd'*40, path)
-            with self.subTest(path=path), self.synthetic(), self.refused('SOURCE_GITLINK'):
+            position = next(i for i, row in enumerate(self.trees['spectrum']) if row[3] == 'layers/' + name)
+            self.trees['spectrum'][position] = ('160000', 'commit', '0'*40, 'layers/' + name)
+            with self.subTest(layer=name), self.synthetic(), self.refused('SOURCE_GITLINK'):
                 s.source_files(self.root, self.revision)
 
     def test_04_batch_identity_framing_and_trailing_bytes(self):
@@ -213,7 +265,15 @@ class Cases(unittest.TestCase):
                 with self.synthetic(), self.refused(code): s.source_files(self.root, self.revision)
         self.trees['spectrum'] = original
         (self.root/'README.md').unlink()
-        with self.synthetic(), self.refused('SOURCE_FILE_PATH'): s.source_files(self.root, self.revision)
+        with self.subTest(code='SOURCE_FILE_PATH', probe='symlink'):
+            try:
+                (self.root/'README.md').symlink_to('docs/unused.md')
+            except OSError:
+                # Windows without the symlink privilege (WinError 1314): only
+                # this sub-case is skipped, never the whole test.
+                self.skipTest('symlink creation is not permitted on this system')
+            with self.synthetic(), self.refused('SOURCE_FILE_PATH'):
+                s.source_files(self.root, self.revision)
 
     def test_07_source_snapshot_rechecked_after_blob_read(self):
         changed = copy.deepcopy(self.snapshot); changed['revisions']['XV'] = 'd'*40
@@ -226,7 +286,16 @@ class Cases(unittest.TestCase):
         with self.synthetic(), self.refused('SOURCE_MODULE_BINDING'):
             s.source_files(self.root, self.revision)
 
-    def test_09_zip_complete_bytes_metadata_and_repeat(self):
+    def test_09_launcher_and_layer_modules_bind_to_packaged_blobs(self):
+        for name in ('runner', 'identity_stitch', 'ncnc_core'):
+            changed = copy.deepcopy(self.snapshot)
+            changed['source_sha256'][name] = '0'*64
+            with self.subTest(module=name), self.synthetic(), \
+                 patch.object(s.observation, 'source_snapshot', side_effect=lambda *a: changed), \
+                 self.refused('SOURCE_MODULE_BINDING'):
+                s.source_files(self.root, self.revision)
+
+    def test_10_zip_complete_bytes_metadata_and_repeat(self):
         raw = s.zip_bytes(self.members, {'README.md': '100755'})
         self.assertEqual(raw, s.zip_bytes(dict(reversed(list(self.members.items()))), {'README.md': '100755'}))
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -236,33 +305,41 @@ class Cases(unittest.TestCase):
             self.assertTrue(all(e.date_time == (1980, 1, 1, 0, 0, 0) for e in z.infolist()))
         s.verify_archive(raw, self.members)
 
-    def test_10_archive_missing_extra_and_duplicate_members(self):
+    def test_11_archive_missing_extra_and_duplicate_members(self):
         entries = [('a', b'A'), ('b', b'B')]
         for changed in (entries[:1], entries+[('c', b'C')], entries+[entries[0]], [entries[0], entries[0]]):
             with self.subTest(entries=changed), self.refused('ARCHIVE_MEMBERS'):
                 s.verify_archive(archive(changed), dict(entries))
         s.verify_archive(archive(entries), dict(entries))
 
-    def test_11_archive_rejects_changed_member_bytes(self):
+    def test_12_archive_rejects_changed_member_bytes(self):
         for raw in (b'X', b'longer'):
             with self.subTest(raw=raw), self.refused('ARCHIVE_BYTES'):
                 s.verify_archive(archive([('a', raw)]), {'a': b'A'})
         s.verify_archive(archive([('a', b'A')]), {'a': b'A'})
 
-    def test_12_archive_size_format_and_regular_files(self):
+    def test_13_archive_size_format_and_regular_files(self):
         with self.refused('ARCHIVE_SIZE'): s.verify_archive(b'', {})
         with self.refused('ARCHIVE_SIZE'): s.verify_archive(bytearray(archive([('a', b'A')])), {'a': b'A'})
         with self.refused('ARCHIVE_FORMAT'): s.verify_archive(b'not a zip', {})
         with self.refused('ARCHIVE_FILE_TYPE'):
             s.verify_archive(archive([('a', b'A')], 0o120777), {'a': b'A'})
+        expected = {'a': b'A'}
+        valid_zip = archive([('a', b'A')])
+        s.verify_archive(valid_zip, expected)
+        with (
+            patch.object(zipfile.ZipFile, 'read', side_effect=zlib.error('decode failed')),
+            self.refused('ARCHIVE_FORMAT'),
+        ):
+            s.verify_archive(valid_zip, expected)
 
-    def test_13_nonverified_observation_cannot_prepare(self):
+    def test_14_nonverified_observation_cannot_prepare(self):
         for code, error in ((1, b'xiv_stitch: FAIL MAP_NOT_MONIC\n'), (2, b'unavailable')):
             output = subprocess.CompletedProcess([], code, b'', error)
             with self.synthetic(), patch.object(s.observation, 'execute', return_value=output), \
                  self.refused('OBSERVATION_NOT_VERIFIED'): self.collect()
 
-    def test_14_received_report_source_must_match_collection(self):
+    def test_15_received_report_source_must_match_collection(self):
         receive = s.observation.ObservationSession.receive
         def changed(instance, raw):
             report = receive(instance, raw)
@@ -271,7 +348,7 @@ class Cases(unittest.TestCase):
         with self.synthetic(), patch.object(s.observation.ObservationSession, 'receive', changed), \
              self.refused('OBSERVATION_SOURCE_BINDING'): self.collect()
 
-    def test_15_all_source_records_rechecked_after_collect(self):
+    def test_16_all_source_records_rechecked_after_collect(self):
         files = s.source_files
         calls = []
         def changed(*args):
@@ -283,28 +360,33 @@ class Cases(unittest.TestCase):
         with self.synthetic(), patch.object(s, 'source_files', side_effect=changed), \
              self.refused('RELEASE_SOURCE_CHANGED'): self.collect()
 
-    def test_16_manifest_binds_complete_sources_and_report(self):
+    def test_17_manifest_binds_complete_sources_and_report(self):
         with self.synthetic(): prepared = self.collect()
-        expected = {'format': 'nc25ol-spectrum-source-release/v2',
-                    'scope': 'COMMITTED_SOURCE_FILES_OF_SPECTRUM_AND_PINNED_XIV_XV',
-                    'source': self.snapshot, 'files': prepared.records,
+        files = [
+            {'path': name, 'mode': '100644', 'git_blob': blob(raw),
+             'size': len(raw), 'sha256': sha(raw)}
+            for name, raw in sorted(self.members.items())
+        ]
+        expected = {'format': 'nc25ol-spectrum-source-release/v3',
+                    'scope': 'COMMITTED_SOURCE_FILES_OF_SPECTRUM_ROOT_AND_ALL_THIRTEEN_PINNED_LAYERS',
+                    'source': self.snapshot, 'files': files,
                     'excluded_files': [], 'pinned_layers_not_packaged': [],
                     'observation_sha256': sha(prepared.report_bytes),
                     'authority': 'SEPARATE_SYNTHETIC_OWNER_DECISION_REQUIRED'}
         self.assertEqual(prepared.manifest, expected)
         self.assertEqual(prepared.members, dict(self.members, **{'release/manifest.json': wire(expected),
-                                                               'release/observation.json': prepared.report_bytes}))
+                                                                 'release/observation.json': prepared.report_bytes}))
         self.assertEqual(json.loads(prepared.report_bytes), prepared.report)
         self.assertIs(prepared.report['executable'], False)
         self.assertEqual(prepared.report['admission'], 'NOT_REQUESTED')
 
-    def test_17_release_registry_matches_observation_association(self):
+    def test_18_release_registry_matches_observation_association(self):
         with self.synthetic():
             prepared = self.collect()
             prepared.report['association']['ledger_registry']['status'] = 'ACTIVE'
             with self.refused('RELEASE_CONTEXT_CHANGED'): prepared.open(self.folder/'release')
 
-    def test_18_session_required_and_single_open(self):
+    def test_19_session_required_and_single_open(self):
         with self.synthetic():
             prepared = self.collect()
             with self.refused('RELEASE_SESSION_REQUIRED'): prepared.submit(prepared.archive)
@@ -313,7 +395,7 @@ class Cases(unittest.TestCase):
             with self.refused('RELEASE_SESSION_EXISTS'): prepared.open(self.folder/'second')
             self.assertFalse((self.folder/'second').exists())
 
-    def test_19_changed_package_refused_before_gateway(self):
+    def test_20_changed_package_refused_before_gateway(self):
         with self.synthetic():
             prepared = self.collect(); session = prepared.open(self.folder/'release')
             self.addCleanup(session.close)
@@ -326,7 +408,7 @@ class Cases(unittest.TestCase):
                 self.assertEqual(prepared.submit(prepared.archive), {'state': 'COMMITTED'})
                 submit.assert_called_once_with()
 
-    def test_20_changed_operation_target_refused_before_gateway(self):
+    def test_21_changed_operation_target_refused_before_gateway(self):
         with self.synthetic():
             prepared = self.collect(); session = prepared.open(self.folder/'release')
             self.addCleanup(session.close)
@@ -335,7 +417,7 @@ class Cases(unittest.TestCase):
                 prepared.submit(prepared.archive)
             submit.assert_not_called()
 
-    def test_21_all_source_records_rechecked_before_submit(self):
+    def test_22_all_source_records_rechecked_before_submit(self):
         with self.synthetic():
             prepared = self.collect(); session = prepared.open(self.folder/'release')
             self.addCleanup(session.close)
@@ -346,7 +428,7 @@ class Cases(unittest.TestCase):
                  self.refused('RELEASE_SOURCE_CHANGED'): prepared.submit(prepared.archive)
             submit.assert_not_called()
 
-    def test_22_release_attempt_is_not_reusable_after_success_or_error(self):
+    def test_23_release_attempt_is_not_reusable_after_success_or_error(self):
         with self.synthetic():
             for index, error in enumerate((None, RuntimeError('synthetic interruption'))):
                 prepared = self.collect(); session = prepared.open(self.folder/('release-'+str(index)))
@@ -358,12 +440,31 @@ class Cases(unittest.TestCase):
                     with self.refused('RELEASE_ALREADY_ATTEMPTED'): prepared.submit(prepared.archive)
                     self.assertEqual(submit.call_count, 1)
 
-    def test_23_run_real_gateway_no_authority_then_recovery(self):
+    def test_24_run_real_gateway_no_authority_then_recovery(self):
         sessions = []
         real = s.scenario.DocumentSession
         class Recorded(real):
             def __init__(inner, *args, **kwargs):
                 super().__init__(*args, **kwargs); inner.results = []; sessions.append(inner)
+                inner.readbacks = []
+
+            def start(inner):
+                super().start()
+                call = inner.read_client.call
+
+                def record(method, path, *args, **kwargs):
+                    result = call(method, path, *args, **kwargs)
+                    if method == 'GET' and path == '/documents/spectrum-source-release':
+                        inner.readbacks.append(base64.b64decode(result['content_base64'], validate=True))
+                    return result
+
+                inner.read_client.call = record
+
+            def reopen(inner):
+                inner.recovery_before = (inner.target_counts(), inner.engine.structural_remaining,
+                                         inner.engine.ledger.events_copy())
+                super().reopen()
+
             def submit(inner):
                 try:
                     result = super().submit()
@@ -388,24 +489,30 @@ class Cases(unittest.TestCase):
         self.assertEqual(result['source'], self.snapshot)
         self.assertEqual(result['source_file_count'], len(self.members))
         self.assertEqual((result['format'], result['excluded_file_count'], result['pinned_layers_not_packaged']),
-                         ('nc25ol-spectrum-local-release-result/v2', 0, []))
+                         ('nc25ol-spectrum-local-release-result/v3', 0, []))
+        self.assertEqual(result['archive_limit_bytes'], s.scenario.dr.MAX_BODY // 2)
+        self.assertEqual(result['archive_headroom_bytes'],
+                         s.scenario.dr.MAX_BODY // 2 - result['archive_bytes'])
         self.assertEqual(result['full_regime_w'], 'NOT_EVALUATED')
         self.assertIs(result['publicly_published'], False)
         self.assertIs(result['live_witnesses_connected'], False)
         self.assertIsNone(session.process)
         self.assertEqual(json.loads((self.folder/'delivery/result.json').read_bytes()), result)
         raw = (self.folder/'delivery/spectrum-source-release.zip').read_bytes()
+        self.assertEqual(session.readbacks, [raw, raw])
+        self.assertEqual(session.recovery_before, (session.target_counts(), session.engine.structural_remaining,
+                                                   session.engine.ledger.events_copy()))
         self.assertEqual(result['archive_sha256'], sha(raw))
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             manifest = json.loads(z.read('release/manifest.json'))
             self.assertEqual({name: z.read(name) for name in self.members}, self.members)
             self.assertEqual(manifest['source'], self.snapshot)
             self.assertEqual(manifest['observation_sha256'], sha(z.read('release/observation.json')))
-        with sqlite3.connect(self.folder/'delivery/target.sqlite') as db:
+        with closing(sqlite3.connect(self.folder/'delivery/target.sqlite')) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM documents').fetchone()[0], 1)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM receipts').fetchone()[0], 1)
 
-    def test_24_run_refuses_false_denial_changed_target_and_recovery(self):
+    def test_25_run_refuses_false_denial_changed_target_and_recovery(self):
         real = s.scenario.DocumentSession
         for index, (fault, code) in enumerate((('denial', 'UNACTIVATED_RELEASE'),
                                              ('wrong-denial', 'UNEXPECTED_ACTIVATION_REFUSAL'),
@@ -446,33 +553,41 @@ class Cases(unittest.TestCase):
                 s.run(self.root, self.revision, self.folder/('bad-'+str(index)))
             self.assertFalse((self.folder/('bad-'+str(index))/'result.json').exists())
 
-    def test_25_run_output_boundaries_precede_collection(self):
+    def test_26_run_output_boundaries_precede_collection(self):
         with patch.object(s, 'PreparedRelease') as prepare:
             for target in (s.ROOT/'synthetic-forbidden-output', self.root/'out'):
                 with self.refused('OUTPUT_OUTSIDE_SOURCES'): s.run(self.root, self.revision, target)
             with self.refused('RUN_DIRECTORY_EXISTS'): s.run(self.root, self.revision, self.folder)
             prepare.assert_not_called()
 
-    def test_26_real_git_complete_sources_revision_and_unused_checkout(self):
-        # Only these three newly created fixture repositories receive Git writes.
+    def test_27_real_git_complete_sources_revision_and_unused_checkout(self):
+        # The Spectrum root and its eleven gitlink repositories are created in this fixture.
         def git(folder, *args):
             fixture_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
             fixture_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
             return subprocess.check_output(['git', '-C', str(folder), *args], stderr=subprocess.PIPE,
                                            env=fixture_env).decode().strip()
-        folders = [self.root/'layers/XIV', self.root/'layers/XV', self.root]
         revisions = {}
-        for folder in folders:
+        for name in LAYERS:
+            folder = self.root/'layers'/name
             git(folder, 'init', '--quiet', '--object-format=sha1')
             git(folder, 'config', 'core.autocrlf', 'false')
-            if folder == self.root:
-                git(folder, 'add', '--', 'README.md', 'docs/unused.md')
-                for name in ('XIV', 'XV'):
-                    git(folder, 'update-index', '--add', '--cacheinfo', '160000,'+revisions[name]+',layers/'+name)
-            else: git(folder, 'add', '--', '.')
+            git(folder, 'add', '--', '.')
             git(folder, '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.invalid',
-                '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Synthetic source fixture')
-            revisions['spectrum' if folder == self.root else folder.name] = git(folder, 'rev-parse', 'HEAD')
+                '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Synthetic layer fixture')
+            revisions[name] = git(folder, 'rev-parse', 'HEAD')
+        root = self.root
+        git(root, 'init', '--quiet', '--object-format=sha1')
+        git(root, 'config', 'core.autocrlf', 'false')
+        git(root, 'add', '--', 'docs/unused.md', 'layers/ProbeVI', 'layers/Crown2',
+            *[k for k in self.members if not k.startswith('layers/') and k != 'docs/unused.md'])
+        for name in LAYERS:
+            git(root, 'update-index', '--add', '--cacheinfo', '160000,'+revisions[name]+',layers/'+name)
+        git(root, '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.invalid',
+           '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'Synthetic source fixture')
+        revisions['spectrum'] = git(root, 'rev-parse', 'HEAD')
+        revisions['ProbeVI'] = revisions['spectrum']
+        revisions['Crown2'] = revisions['spectrum']
         snapshot, inventory, members = s.source_files(self.root, revisions['spectrum'])
         self.assertEqual(snapshot['revisions'], revisions)
         self.assertEqual(members, self.members)
@@ -482,13 +597,16 @@ class Cases(unittest.TestCase):
         with self.refused('SOURCE_REVISION'): s.source_files(self.root, '0'*40)
         (self.root/'docs/unused.md').write_bytes(b'unused but changed\n')
         with self.refused('SOURCE_DIRTY'): s.source_files(self.root, revisions['spectrum'])
+        (self.root/'docs/unused.md').write_bytes(self.members['docs/unused.md'])
+        (self.root/'docs/unused.md').write_bytes(b'unused but changed again\n')
         native_git = s.observation.git
         def hidden_status(folder, *args):
             return '' if args[:1] == ('status',) else native_git(folder, *args)
-        with patch.object(s.observation, 'git', side_effect=hidden_status), self.refused('SOURCE_CHECKOUT_BYTES'):
+        with patch.object(s.observation, 'git', side_effect=hidden_status), \
+             self.refused('SOURCE_CHECKOUT_BYTES'):
             s.source_files(self.root, revisions['spectrum'])
 
-    def test_27_changed_archive_cannot_open_session(self):
+    def test_28_changed_archive_cannot_open_session(self):
         with self.synthetic():
             prepared = self.collect()
             prepared.archive = archive([('foreign.txt', b'different valid ZIP')])
@@ -497,7 +615,7 @@ class Cases(unittest.TestCase):
             create.assert_not_called()
             self.assertFalse((self.folder/'release').exists())
 
-    def test_28_operation_payload_is_the_submitted_package(self):
+    def test_29_operation_payload_is_the_submitted_package(self):
         # Model a constructor forwarding different bytes before the operation is pinned.
         # The operation pin is honest about those different bytes; no private pin is edited.
         real = s.scenario.DocumentSession
@@ -512,11 +630,12 @@ class Cases(unittest.TestCase):
                 prepared.submit(prepared.archive)
             submit.assert_not_called()
 
-    def test_29_other_root_gitlinks_are_named_by_pin_only(self):
-        # Tree order is not path order here; the record is sorted by path.
-        self.trees['spectrum'] += [('160000', 'commit', 'f'*40, 'layers/Person'),
-                                   ('160000', 'commit', 'e'*40, 'layers/DoubleFibre')]
-        pinned = [{'path': 'layers/DoubleFibre', 'commit': 'e'*40}, {'path': 'layers/Person', 'commit': 'f'*40}]
+    def test_30_unknown_root_gitlinks_are_named_by_pin_only(self):
+        # The eight known layers are packaged; gitlinks the Ledger does not know
+        # are recorded by path and commit only, sorted by path.
+        self.trees['spectrum'] += [('160000', 'commit', 'f'*40, 'layers/Zulu'),
+                                   ('160000', 'commit', 'e'*40, 'layers/FutureIX')]
+        pinned = [{'path': 'layers/FutureIX', 'commit': 'e'*40}, {'path': 'layers/Zulu', 'commit': 'f'*40}]
         with self.synthetic():
             snapshot, inventory, members = s.source_files(self.root, self.revision)
             prepared = self.collect()
@@ -525,22 +644,28 @@ class Cases(unittest.TestCase):
         self.assertEqual(prepared.manifest['pinned_layers_not_packaged'], pinned)
         self.assertEqual(set(prepared.members), set(self.members) | {'release/manifest.json', 'release/observation.json'})
 
-    def test_30_binary_images_are_recorded_by_hash_not_packaged(self):
+    def test_31_binary_images_are_recorded_by_hash_not_packaged(self):
         images = {'zz/last.webp': b'RIFF synthetic WEBP', 'assets/layers.GIF': b'GIF89a synthetic',
                   'layers/XIV/figure.jpeg': b'\xff\xd8\xff synthetic JPEG', 'layers/XV/plot.JPG': b'\xff\xd8 plot',
-                  'layers/XV/x.png': b'\x89PNG\r\n\x1a\n synthetic'}
+                  'layers/XV/x.png': b'\x89PNG\r\n\x1a\n synthetic',
+                  'layers/Identity/assets/cover.PNG': b'\x89PNG synthetic',
+                  'layers/PoA/diagram.webp': b'RIFF synthetic',
+                  'layers/Crown2-Mirrors/work.pdf': b'%PDF-1.4 synthetic',
+                  'layers/PoA/paper.PDF': b'%PDF-1.4 synthetic',
+                  'layers/Crown2-Mirrors/companion.zip': b'PK\x03\x04 synthetic',
+                  'layers/XIV/bundle.ZIP': b'PK\x03\x04 synthetic'}
         recorded = {path: self.commit(path, raw, '100755' if path.endswith('.jpeg') else '100644')
                     for path, raw in images.items()}
         # Near misses stay packaged: no extension, a later extension, another format, a longer extension.
         texts = {'docs/png': b'No extension.\n', 'docs/figure.png.md': b'Text about a figure.\n',
-                 'docs/diagram.svg': b'<svg xmlns="http://www.w3.org/2000/svg"/>\n', 'docs/page.webpage': b'Text.\n'}
+                 'docs/diagram.svg': b'<svg xmlns="http://www.w3.org/2000/svg"/>\n', 'docs/page.webpage': b'Text.\n',
+                 'docs/about.pdf.md': b'Text about a PDF.\n'}
         for path, raw in texts.items(): self.commit(path, raw)
         with self.synthetic():
             snapshot, inventory, members = s.source_files(self.root, self.revision)
             prepared = self.collect()
-        # The collection visits the root before both layers; the record is sorted by path.
-        excluded = [dict(recorded[path], reason='IMAGE_SUFFIX') for path in
-                    ('assets/layers.GIF', 'layers/XIV/figure.jpeg', 'layers/XV/plot.JPG', 'layers/XV/x.png', 'zz/last.webp')]
+        # The collection visits the root before the layers; the record is sorted by path.
+        excluded = [dict(recorded[path], reason='IMAGE_SUFFIX') for path in sorted(recorded)]
         packaged = dict(self.members, **texts)
         self.assertEqual(inventory['excluded_files'], excluded)
         self.assertEqual(prepared.manifest['excluded_files'], excluded)
@@ -549,7 +674,7 @@ class Cases(unittest.TestCase):
                                                'sha256': sha(raw)} for path, raw in sorted(packaged.items())])
         self.assertEqual(set(prepared.members), set(packaged) | {'release/manifest.json', 'release/observation.json'})
 
-    def test_31_excluded_image_checkout_bytes_are_still_checked(self):
+    def test_32_excluded_image_checkout_bytes_are_still_checked(self):
         raw = b'GIF89a synthetic image bytes'
         self.commit('assets/layers.gif', raw)
         (self.root/'assets/layers.gif').write_bytes(raw[:-1] + b'S')
@@ -557,7 +682,13 @@ class Cases(unittest.TestCase):
         with self.synthetic(), self.refused('SOURCE_CHECKOUT_BYTES'):
             s.source_files(self.root, self.revision)
 
-    def test_32_archive_with_an_excluded_image_is_refused(self):
+    def test_33_layer_checkout_bytes_mismatch_is_refused(self):
+        (self.root/'layers/NCNC/harness/ncnc/core.py').write_bytes(b'changed layer module\n')
+        # Snapshot is held fixed here to isolate the blob/checkout guard from Git status.
+        with self.synthetic(), self.refused('SOURCE_CHECKOUT_BYTES'):
+            s.source_files(self.root, self.revision)
+
+    def test_34_archive_with_an_excluded_image_is_refused(self):
         raw = b'GIF89a synthetic image bytes'
         self.commit('assets/layers.gif', raw)
         with self.synthetic(): prepared = self.collect()
@@ -566,16 +697,18 @@ class Cases(unittest.TestCase):
         with self.refused('ARCHIVE_MEMBERS'):
             s.verify_archive(archive(list(prepared.members.items()) + [('assets/layers.gif', raw)]), prepared.members)
 
-    def test_33_gitlink_inside_xiv_or_xv_is_refused(self):
+    def test_35_gitlink_inside_a_layer_is_refused(self):
         original = copy.deepcopy(self.trees)
-        for name in ('XIV', 'XV'):
+        # A gitlink the root does not pin is refused wherever it appears; a path
+        # that names a known layer is also refused on its pin.
+        for name, path, commit in (('XIV', 'vendor/Dep', 'e'*40), ('NCNC', 'vendor/Dep', 'e'*40),
+                                   ('XIV', 'layers/NCNC', 'e'*40)):
             self.trees = copy.deepcopy(original)
-            # The same path is accepted as a pinned-only layer of the root.
-            self.trees[name].append(('160000', 'commit', 'e'*40, 'layers/NCNC'))
-            with self.subTest(layer=name), self.synthetic(), self.refused('SOURCE_GITLINK'):
+            self.trees[name].append(('160000', 'commit', commit, path))
+            with self.subTest(layer=name, path=path), self.synthetic(), self.refused('SOURCE_GITLINK'):
                 s.source_files(self.root, self.revision)
 
-    def test_34_changed_excluded_image_refused_after_collection(self):
+    def test_36_changed_excluded_image_refused_after_collection(self):
         self.commit('assets/layers.gif', b'GIF89a collected image')
         with self.synthetic():
             prepared = self.collect()
@@ -583,22 +716,25 @@ class Cases(unittest.TestCase):
             self.commit('assets/layers.gif', b'GIF89a different image')
             with self.refused('RELEASE_SOURCE_CHANGED'): prepared.check_sources()
 
-    def test_35_changed_pinned_only_gitlink_refused_after_collection(self):
-        self.trees['spectrum'].append(('160000', 'commit', 'e'*40, 'layers/NCNC'))
+    def test_37_changed_pinned_only_gitlink_refused_after_collection(self):
+        self.trees['spectrum'].append(('160000', 'commit', 'e'*40, 'layers/FutureIX'))
         with self.synthetic():
             prepared = self.collect()
-            self.trees['spectrum'][-1] = ('160000', 'commit', 'f'*40, 'layers/NCNC')
+            self.trees['spectrum'][-1] = ('160000', 'commit', 'f'*40, 'layers/FutureIX')
             with self.refused('RELEASE_SOURCE_CHANGED'): prepared.check_sources()
 
-    def test_36_run_result_counts_excluded_files_and_names_pinned_layers(self):
+    def test_38_run_result_counts_excluded_files_and_names_pinned_layers(self):
         self.commit('assets/layers.gif', b'GIF89a synthetic image')
         self.commit('layers/XV/figure.png', b'\x89PNG synthetic image')
-        self.trees['spectrum'].append(('160000', 'commit', 'e'*40, 'layers/NCNC'))
+        self.trees['spectrum'].append(('160000', 'commit', 'e'*40, 'layers/FutureIX'))
         with self.synthetic():
             result = s.run(self.root, self.revision, self.folder/'delivery')
-        self.assertEqual(result['format'], 'nc25ol-spectrum-local-release-result/v2')
+        self.assertEqual(result['format'], 'nc25ol-spectrum-local-release-result/v3')
         self.assertEqual((result['source_file_count'], result['excluded_file_count']), (len(self.members), 2))
-        self.assertEqual(result['pinned_layers_not_packaged'], [{'path': 'layers/NCNC', 'commit': 'e'*40}])
+        self.assertEqual(result['archive_limit_bytes'], s.scenario.dr.MAX_BODY // 2)
+        self.assertEqual(result['archive_headroom_bytes'],
+                         s.scenario.dr.MAX_BODY // 2 - result['archive_bytes'])
+        self.assertEqual(result['pinned_layers_not_packaged'], [{'path': 'layers/FutureIX', 'commit': 'e'*40}])
         self.assertEqual(json.loads((self.folder/'delivery/result.json').read_bytes()), result)
         with zipfile.ZipFile(io.BytesIO((self.folder/'delivery/spectrum-source-release.zip').read_bytes())) as z:
             self.assertEqual(set(z.namelist()), set(self.members) | {'release/manifest.json', 'release/observation.json'})
@@ -606,9 +742,9 @@ class Cases(unittest.TestCase):
         self.assertEqual([row['path'] for row in manifest['excluded_files']], ['assets/layers.gif', 'layers/XV/figure.png'])
         self.assertEqual(manifest['pinned_layers_not_packaged'], result['pinned_layers_not_packaged'])
 
-    def test_37_archive_size_limit_is_inclusive_and_bounded_above(self):
+    def test_39_archive_size_limit_is_inclusive_and_bounded_above(self):
         # A valid ZIP exactly at half the gateway body is accepted and one byte more is refused;
-        # test 12 reaches only the empty and non-bytes cases, not the upper bound.
+        # test 13 reaches only the empty and non-bytes cases, not the upper bound.
         limit = s.scenario.dr.MAX_BODY // 2
         overhead = len(archive([('a', b'')]))
         for extra, refused in ((0, False), (1, True)):
@@ -619,6 +755,24 @@ class Cases(unittest.TestCase):
                 with self.refused('ARCHIVE_SIZE'): s.verify_archive(raw, members)
             else:
                 s.verify_archive(raw, members)
+
+    def test_40_probevi_tree_is_packaged_with_the_root(self):
+        # ProbeVI is a tracked tree of the root commit: its files appear under
+        # layers/ProbeVI/ with no separate repository or gitlink.
+        with self.synthetic():
+            snapshot, inventory, members = s.source_files(self.root, self.revision)
+        self.assertIn('layers/ProbeVI/README.md', members)
+        record = next(row for row in inventory['files'] if row['path'] == 'layers/ProbeVI/README.md')
+        self.assertEqual(record, {'path': 'layers/ProbeVI/README.md', 'mode': '100644',
+                                  'git_blob': blob(self.members['layers/ProbeVI/README.md']),
+                                  'size': len(self.members['layers/ProbeVI/README.md']),
+                                  'sha256': sha(self.members['layers/ProbeVI/README.md'])})
+        self.assertEqual(snapshot['revisions']['ProbeVI'], self.revision)
+
+    def test_41_layer_file_missing_from_checkout_is_refused(self):
+        (self.root/'layers/Identity/harness/switch_transport.py').unlink()
+        with self.synthetic(), self.refused('SOURCE_FILE_PATH'):
+            s.source_files(self.root, self.revision)
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)
