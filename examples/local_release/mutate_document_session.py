@@ -87,7 +87,9 @@ def main():
                                   cwd=folder, env=env, capture_output=True, text=True, encoding='utf-8', timeout=60)
         (folder/'stdout.txt').write_text(completed.stdout, encoding='utf-8')
         (folder/'stderr.txt').write_text(completed.stderr, encoding='utf-8')
-        result = json.loads(completed.stdout); result['exit'] = completed.returncode
+        result = json.loads(completed.stdout)
+        result['exit'] = completed.returncode
+        (folder/'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
         return result
 
     baseline = execute('baseline')
@@ -107,8 +109,9 @@ def main():
     report = {'baseline': baseline, 'source_sha256': {name: hashlib.sha256(raw).hexdigest() for name, raw in original.items()},
               'mutations': results, 'scope': 'First failing test in the full ordered three-test document-session suite; '
               'real Ledger and loopback target, synthetic authority and fixed time. Not every assertion independently mutated.'}
-    (run/'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     ok = all(row['passed'] for row in results)
+    report['ok'] = ok
+    (run/'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     print(json.dumps({'ok': ok, 'mutations': len(results), 'report': str(run/'result.json')}))
     return 0 if ok else 1
 

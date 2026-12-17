@@ -16,6 +16,331 @@ the README title and every other version field carry all three.
 Versions up to 0.0.11 are pre-release; in them the second digit is not used,
 and each entry is a patch.
 
+## 01.13.02
+
+Paired with Spectrum `v00.13.02` for the recorded source-release example.
+Its exact Spectrum revision is `7c1be4c3645c9e3d07da9a310b6b3fad0cce283f`.
+
+- Add a local task-handoff profile and example. It exercises capsule transfer,
+  return and escalation through the Ledger SDK with synthetic delivery.
+- The SDK's `architect_permit_verification` takes an optional keyword
+  argument `state_anchor_hash`. With an anchor other than `None`, after the
+  permit lookup and the seal checks, the method checks the declaration and raises
+  `ContractViolation` when it is not active, is superseded or is outside its
+  validity, for a consumed permit too. The
+  commit differs on two points: a commit for a consumed permit is answered
+  before any declaration check, with its stored receipt for the saved request
+  and `EXECUTION_REPLAY_CONFLICT` for another, and
+  a superseded declaration does not by itself refuse the commit of a permit
+  issued before the supersession. When the declaration passes, the method
+  returns `verified` as false with the reason for a consumed or invalidated
+  permit, an inactive reservation, an invalid authority grant, an expired
+  permit, an observation more than five seconds before the permit's issue
+  time, or a different or malformed state anchor. Without it, or with `None`,
+  the answer is as before. The task-handoff example asks it before each send,
+  the first send of a handoff included.
+- In the SDK's request identity, the keys of a map keyed by data - scope
+  dimensions, resource names, flag names - are no longer read as field names:
+  a scope value keeps its case even under a dimension spelled like a declared
+  hash field, so two requests that differ only there conflict under one
+  idempotency key instead of replaying each other. The inventory of these maps
+  is compared against the schemas like the hash fields. The state now carries
+  version `2.1.0` and lists the idempotency keys recorded under the earlier
+  rule. A `2.0.0` state, written under that rule, still loads, and all its keys
+  are listed. On a listed key, a request with a SHA-256 under a hash-named key
+  below such a map meets `IDEMPOTENCY_CONFLICT`, never the stored decision: the
+  earlier rule folded that value's case, so its record cannot tell such requests
+  apart. Any other request on a listed key, and every request on a key recorded
+  since, compares as before: an exact retry is not refused as a conflict and
+  meets the usual retry rules. A `2.1.0` state does not load in an SDK before
+  this release, which accepts only `2.0.0`.
+- Recover a lost handoff evaluation reply in the same live instance. Resume
+  reads the original decision and stages a delivery only under its issued
+  permit. A failed lookup blocks new handoffs of that task until resume can
+  confirm the outcome; it does not hold a delivery that an interrupted stage
+  already queued, which is handled like any other and can be sent and committed
+  in the same resume call that then raises the lookup's error. Any exception from the evaluation call of a handoff
+  that can cause delivery holds the task the same way, and so does an exception
+  from the read of the issued permit that follows it. A permit that an
+  interrupted stage already queued is only
+  finished. An unused permit never staged whose reservation the Ledger reports
+  inactive or invalidated releases the task without staging the delivery; one
+  that the clock, which the example shares with the Ledger, reads expired
+  without a recorded invalidation is staged, and the resend check
+  refuses it while that clock reads it expired. While the windows are open,
+  such a delivery, never marked as sent, is settled as refused once the Ledger
+  reports the permit invalidated. The resend check itself invalidates nothing:
+  until another Ledger operation invalidates the permit, a window closes or the
+  clock steps back before the permit's expiry, the delivery stays `PENDING`
+  and keeps its capsule revision; after such a step back, a later resend check
+  can pass. A resume that finds a window closed marks such a never-sent delivery undelivered
+  and its commit asks for a failed delivery (`commit()` alone answers `PENDING` while the
+  delivery is being made or uncertain), and a refusal of that commit settles the delivery as refused only when the permit's recorded
+  invalidation reason matches the refusal code; while the clock reads the
+  permit expired and the declaration still accepts commits, the Ledger refuses
+  that commit with a reason it holds as the permit's invalidation (an earlier
+  one, the grant's code or `PERMIT_EXPIRED`), so that rule settles the delivery
+  as refused; once the declaration no longer
+  accepts commits, it stays `PENDING`. A consumed permit never staged is an integrity failure
+  and keeps the task on hold. Capsule revisions are derived from the queued
+  deliveries: a delegation holds its revision while unsettled and once a send
+  of it may have started, and one settled as failed or refused without ever
+  being marked as sent holds none. A delivery marks a send before it calls the
+  transport. Payload bytes under evaluation reach the store
+  only when a permit is issued, and each step of a resend, its clock reads
+  included, runs per permit so that one failure does not stop the others.
+- In the task-handoff example, a delivery counts only when the transport's
+  acknowledgment is complete, with the status `STORED`, a non-empty string
+  attempt identifier and a 64-digit hexadecimal payload digest, and the
+  transport row of that attempt carries a non-empty string slot and attempt, a
+  key shaped like a permit hash, and the payload as bytes. A refusal status,
+  `CONFLICT` or `REFUSED`, or a complete acknowledgment whose digest or row
+  names another slot, attempt, permit or bytes, fails the delivery; any other
+  answer, an incomplete or unrecognized one included, a transport error
+  or an answer that cannot be read, a refusal whose text UTF-8 cannot encode
+  among them, leaves it uncertain, and `resume()` can send it
+  again under the same permit after its checks. The acknowledgment is read once, as one
+  canonical snapshot, and its digest is taken from that snapshot. The reference transport queues a stored
+  envelope that never reached the inbox and never queues one twice; `accept()`
+  keeps the envelopes it reads before it acknowledges them to the transport, so
+  an interruption between the two loses none. A commit reuses the execution
+  request it saved only when the Ledger already records an execution for the
+  permit, so after a lost Ledger response the Ledger returns the stored receipt
+  and the example its outcome and receipt hash; if other code recorded a
+  different request for that permit, the Ledger refuses the saved one with
+  `EXECUTION_REPLAY_CONFLICT` and the commit stays `PENDING`; if reading that execution
+  back is refused, it stays recorded and waiting. Until an execution that the
+  Ledger records for a stored or undelivered delivery, a failure included, is
+  settled locally, which for a transition means applied and marked so, an
+  application an interruption cut short included,
+  the task takes no other transition: a new handoff is refused with
+  `TASK_UNRECONCILED`, or raises the error of the Ledger read of recorded
+  executions when that read fails, and other commits of the task wait. `resume()` first applies recorded transitions, then
+  commits staged deliveries that need no transport. Before resending an
+  uncertain or interrupted delivery, it checks the task head and permit.
+  If a recorded execution still awaits read-back, both resend and commit
+  for that task wait. Other tasks can continue.
+  The first send of a handoff makes the same checks as a resend, so an `ALLOW`
+  that arrives after a window closed or the permit expired sends nothing, and
+  `handoff()` then reports `transport` as `None`. Neither sends a delivery whose
+  capsule or task window is found closed: the window is checked before the
+  authority check and again immediately before the send, and the Ledger is
+  asked to record a failed delivery once the delivery is committed: at once,
+  unless the handoff holds before commit; a window that closes after that last check can still let the
+  envelope reach the transport.
+  If the window closes during the send itself, the envelope may still reach
+  the transport; the commit asks the Ledger to record a failed delivery if
+  the window is closed when it builds its request. Immediately before the send the
+  permit's time bounds are checked too, by the SDK's rule for them: a permit that expired during the authority check while the
+  windows are still open leaves the delivery unsent and reports `PENDING` with
+  `PERMIT_EXPIRED`; a window that closed as well leads to a commit that asks
+  for a failed delivery, which the Ledger refuses; while the declaration still
+  accepts commits, the delivery then settles as refused under the
+  commit-refusal rule. A reading more than five seconds before the permit's
+  issue, after the clock stepped back, reports `PENDING` with
+  `EXECUTION_TIME_PRECEDES_PERMIT`; a commit stamped at such a reading is
+  refused with that code once the Ledger's earlier checks pass, and that
+  refusal records no invalidation, so the delivery stays `PENDING`; a commit
+  stamped once the clock reads no more than five seconds before the permit's
+  issue passes that check, so the Ledger records the failed delivery when its
+  other checks pass, and an expired permit is refused as above.
+  `commit()` takes the permit hash in either case. Only a
+  delivery being made or left uncertain is sent: `deliver()` refuses any other
+  record with `DELIVERY_STATE` before the transport is called, and
+  `send_checked()` before it reads a window, so a stored or settled delivery
+  keeps its state, is not sent again and its transition is not applied twice. A recorded failure
+  returns `FAILED` with its receipt hash. If the Ledger refuses the commit, the
+  example checks the permit. It returns `REFUSED` only if that permit is
+  unused, its reservation is inactive and its invalidation reason matches the
+  refusal code. Otherwise, including when it cannot read the permit, it
+  returns `PENDING`. Both outcomes retain the original commit code. A commit
+  that asks for a failed delivery is checked like any other, the declaration
+  before the permit. While the declaration still accepts commits and the clock reads the
+  permit expired, the Ledger refuses it with the invalidation already recorded
+  for the permit, if there is one; otherwise it refuses it with
+  `PERMIT_EXPIRED`, or with the grant's code (`AUTHORITY_EXPIRED` or
+  `AUTHORITY_REVOKED`) once the grant has ended or been revoked, and records
+  that reason as the permit's invalidation,
+  so the rule above returns `REFUSED`, not `FAILED`, when it can read the
+  permit. Once the declaration no longer accepts commits, as after its
+  validity ends, the Ledger refuses the commit with the declaration's code and
+  records no invalidation: the delivery stays `PENDING`, and a delegation
+  keeps its capsule revision. While
+  another recorded execution of the task waits, the example returns
+  `PENDING` after reading recorded executions and without submitting a commit.
+  The evaluation lookups are made per task: a lookup refused with
+  `DECISION_UNKNOWN` releases the task, and any other `Exception` there leaves
+  that evaluation pending, not a delivery already queued. Every other
+  transport and Ledger call, the read of recorded executions included, is made
+  per permit: one that raises an `Exception` leaves its own permit unsettled,
+  and while that permit's recorded execution stays unsettled the other
+  commits of its task wait too. A commit, and the authority check before a
+  resend, also read the recorded executions of the task's other permits in
+  the stored or undelivered state: while that read fails, the permit waits
+  too, even if no other
+  transition is recorded. The first such error reaches the caller after
+  the other permits were tried, without that call's results; an error of the
+  permit read after a commit refusal leaves that commit `PENDING` instead. `commit()`
+  then answers a permit whose execution was settled locally with
+  `REPLAY_REFUSED` and its recorded `COMMITTED` or `FAILED` outcome. A
+  permit already marked as definitively refused returns `REFUSED` again. A refusal the Ledger returns to a commit is an outcome,
+  `PENDING` or `REFUSED`, not an error, and a delivery still uncertain after
+  its retry is not in the result of `resume()`: it stays pending. The SDK's
+  `IntegrityViolation` is a subclass of `ContractViolation`, so the example
+  answers an integrity failure that the Ledger raises at a commit, or at the
+  authority check before a resend, as it answers a refusal. Calls are serial, so a slow call delays the
+  permits after it and can let their windows close, and a call that does not
+  return holds them back. Each `COMMITTED` receipt applies its transition
+  once, from a plan computed before the first change; a `FAILED` receipt
+  applies none. The receiver accepts a confirmed delivery after the Ledger
+  records the matching commit and the example applies it; an accepted digest
+  reports that delivery and does not say that the slot still holds the task,
+  since a later transition can already be recorded, nor which capsule is the
+  current assignment: after an escalation and a new delegation to the same
+  slot, one read can accept both, and the current one is the top of the task's
+  stack. A matching
+  unconfirmed row stays held until the Ledger records an execution for the
+  permit or this orchestrator marks the permit refused. If it is still
+  unconfirmed then, the reader rejects it.
+- The task-handoff example trusts its transport: no receipt comes from the
+  receiver itself, so after a transport acknowledges an envelope without
+  queueing it, a `COMMITTED` receipt for that delivery still moves the task,
+  and the reference transport hands the
+  stored bytes, and `get()` the stored content, to any code in the process. The
+  payload and the record of a delivery the transport refused stay in memory. A
+  transport supplies `send`, `row`, `show` and `ack`, and its `ack` accepts an
+  attempt it has already taken off the queue; the reference `ack` marks only
+  an attempt whose stored row names that slot. An attempt identifies one
+  permit and payload digest within a slot for the lifetime of the transport,
+  including after acknowledgment. The reader acknowledges a visible envelope
+  with a unique, confirmed binding when the delivery record names no other
+  attempt. An acknowledgment can clear other rows
+  for the same attempt in its slot. The reader retains an unconfirmed row, or
+  a row of an attempt the delivery record does not name,
+  matching a staged permit, slot and payload in its local snapshot until the
+  Ledger records an execution for that permit or this orchestrator marks the
+  permit refused after reading its invalidation.
+  Rejected rows left in the transport queue can recur on later reads. The
+  reader accepts a valid copy alongside unrelated copies and remembers which
+  attempts it has accepted during the life of the reader.
+- In the task-handoff example, returns and escalations must fall inside the task
+  opening window and delegations inside their capsule window. The windows are
+  checked when the Ledger evaluates the handoff, against the example's clock
+  before each send, and again when it builds the commit request; the receipt carries the Ledger's
+  trusted commit time, which can be later, and the example does not bind the
+  task deadline to it. A window counts as closed whenever the example's clock
+  reads outside it, so one that has not yet opened because the clock stepped
+  back counts as closed too. Delegations, returns and escalations draw on one
+  structural budget of the declaration with no reserve for exits, so an admitted
+  task can be unable to return once that budget is spent. A document that UTF-8
+  cannot encode is refused before staging. A payload refused at evaluation is
+  dropped unless an earlier call stored the same bytes; a payload whose commit
+  is refused stays with its record. Committing a fallback permit returns
+  `NOT_STAGED`: the example records no execution for it and leaves the permit
+  unused. The quickstart reports each failed check with its own marker; a
+  return that the handoff reports as refused at evaluation or not committed is
+  reported as `RETURN_NOT_COMMITTED`, and an exception from the handoff
+  propagates. The profile's escalation description no longer reads as a
+  condition that the Ledger checks.
+- The local-release and task-handoff checks census ordinary methods of
+  top-level, undecorated `unittest.TestCase` classes in flat test suites.
+  Nested test modules and packages, duplicate identities, and unsupported
+  declarations including async and generator methods stop the check with a
+  named diagnostic. The census uses Python source-encoding rules. Each run
+  must give the same qualified test identities with their multiplicities
+  in verbose output and in a JSON receipt. The suite process records a success
+  in that receipt only when unittest calls the declared method on the same
+  test instance that succeeds. The run must print one unittest summary line, `Ran N tests in S.SSSs` as a whole line,
+  and its verdict is the
+  first verdict line after it in the same stream, which must be a bare `OK`: an
+  `OK` printed before it, after it or in the other stream does not count, and a
+  skipped test shows there as `OK (skipped=N)`; a verdict line that another
+  thread writes between the `Ran` line and the verdict cannot be told apart
+  from it. The acceptance runner reads a unittest step's verdict the same way,
+  and it reads every step's count and marker lines only from the start of a
+  line; every line of a count's family (`NAME=` of any outcome), and of the
+  package verifier's source mode and external source checks, is read whatever
+  its value, and there must be one. It prints each step's output indented by
+  four spaces between the step's `START` and `PASS` lines, so that no line of a
+  step's output, a nested run's included, reads as one of its own. The steps
+  and the example commands run with colour off (`PYTHON_COLORS=0`): from Python
+  3.14 unittest can colour its verdict. The task-handoff mutation check requires
+  one successful summary and one passing row for every declared case.
+- The specification states that a commit which reaches the engine's state-anchor
+  check is refused with `STATE_ANCHOR_CHANGED` when the anchor the executor
+  presents differs from the permit's, and that the task-handoff example presents
+  its current task head when it builds a commit request, so a commit request it
+  builds after another committed handoff has replaced that head is refused, with
+  that code when it reaches the check. It lists the task-handoff profile in Appendix B
+  and gives the grammar of event times and the receipt's `recorded_at`. It also
+  names the registry projection's closed field set and separates the one-bit
+  executable decision from the three-valued disposition, here and in the core
+  crosswalk. It states that, other conditions unchanged, a new request after
+  the window can tell a window refusal from a refusal by the debited structural
+  budget, that a refusal caused by active reservations can give the same
+  picture once they are freed, that an exact replay of a refused request that
+  passes the checks made before the idempotency lookup returns its original
+  refusal without a new evaluation, so after a refusal only a new
+  request obtains a fresh evaluation, and that a production adapter uses the
+  evidence it resolves and the controls it derives in place of the connector
+  claims as gate inputs; the OpenAPI contract's description of evaluation now
+  says the same. Its failure matrix states that, once the
+  authorization, resolver and evidence checks pass, a manual-review flag
+  returns `MANUAL_REVIEW` when no ambiguity flag is set, every prerequisite
+  holds and no hard-block flag is set. The registry projection is called closed instead of
+  hash-only, since it also carries identifiers, versions, the core anchor,
+  status, activation time and the revocation flag; the OpenAPI contract's
+  descriptions and the summary of the projection read, and the registry record
+  schema's title, change accordingly, the contract's version becomes
+  01.13.02, no validation rule changes, and the `registry_policy.mode` value stays
+  `HASH_ONLY`. The banking
+  questionnaire crosswalk uses the same word, and the banking profile and its
+  synthetic declaration, grant and intent are rebound to the new bytes, so
+  their hashes change. The SQLite store selects state by declaration hash.
+  If it contains only the former declaration, opening the new declaration
+  starts from its initial state. If the selected row has a different profile
+  hash, loading it fails with `STATE_PROFILE_MISMATCH`. The contract-regression
+  row of the coverage table also counts the regressions of the acceptance
+  checks. The README, the runbook and
+  the runtime schema state that `issued_at + ttl_seconds` can exceed
+  `expires_at` by less than one second.
+- Include the task-handoff example in package acceptance. Run acceptance with
+  Python 3.11, 3.12 and 3.14 on Linux x86_64 and ARM64, Windows x64, Windows on
+  ARM with an x64 interpreter, and macOS ARM64. Each cell first prints the
+  commit it checked out, as `CI_CHECKOUT` with its head, and then the
+  interpreter it runs, as `CI_RUNTIME` with its version, build platform and
+  machine, the runner's architecture and the optimization level. The example
+  gate counts the checks that completed against its declared list of checks,
+  and fails with `EXAMPLE_CHECKS_INCOMPLETE` when one did not run, instead of
+  printing a fixed total.
+- The document target of the local release example and the state witness
+  service no longer resolve their bound address back to a host name at start.
+  Where reverse lookup is slow, as on hosted macOS runners, every start waited on
+  that lookup, and the example's scenario tests stopped waiting after ten
+  seconds. A test of the acceptance journal now resolves its temporary output
+  path: on Windows and macOS that directory can be reached through a short or
+  linked name that differs from the resolved path the acceptance runner writes.
+  The test of the target's start waits ten seconds for its port line, as the
+  scenario does, and a start that hangs fails by name instead of holding the run.
+- When a request's claims fail the checks of more than one resource, the effect
+  gate takes the resources in ascending `resource_id` order, as the commit-time
+  window check already did, so the architect's reason is the same in every run;
+  the specification (6.3), the README and the runbook state this order.
+  Before, it took them in the iteration order of a set, which follows Python's
+  string hashing: with the amount over its per-intent limit and the count over
+  its window, the recorded reason was `RESOURCE_PER_INTENT_LIMIT` under some
+  values of `PYTHONHASHSEED` and `RESOURCE_WINDOW_LIMIT` under others. The
+  disposition and the operator's `message_code` were the same either way. The
+  identifier and hash checks of the declaration's governance, the authority
+  grant and the intent walk their fields in a fixed order, so when two fields
+  are malformed the refusal reports the same one in every run. A regression
+  test runs a two-limit refusal under twelve hash seeds. Another scans every
+  Python module under `sdk/python` for unsorted iteration, joining, element
+  selection and printing of explicitly created or set-annotated values. It
+  follows assignments, ordinary imports and function and method results, and
+  flags unknown consumers of a traced set for review. Dynamic module loading
+  and runtime monkey-patching are outside this source check.
+
 ## 01.13.01
 
 Paired with Spectrum `v00.13.02` for the recorded source-release example.

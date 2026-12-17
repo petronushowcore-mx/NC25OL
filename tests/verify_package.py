@@ -31,10 +31,10 @@ def in_environment_directory(relative: Path) -> bool:
 
 
 EXPECTED_PROFILE_HASH = (
-    "A6241D11E2E0ECA2215211659F2B00024C6B8E056E3CF91051BCB3635B0DB51A"
+    "B109FC35B1C409C75CE8711D243CE6253F4109EF1E1259C5ABE506E49F783833"
 )
 EXPECTED_DECLARATION_HASH = (
-    "FFF1C5E7D2AB4DC0E6B10A9EC2D95E679709D5FE2FBF61FAA650F37FE35364E1"
+    "AD7E7A47A2FDA14DE27E80BC53B6E13AF52FD1EE12728E0E8E5A83033046C8C2"
 )
 STANDALONE_PACKAGE_CHECK_IDS = frozenset(
     {
@@ -338,7 +338,7 @@ def docx_acceptance_count_mismatches(document_paragraphs: list[str]) -> list[str
         ),
         "functional_behaviour": (
             r"(\d+) positive and negative state-machine tests, each run"
-            r" against all three shipped profiles",
+            r" against the banking, document-release, and OTCS registry profiles",
             counts.test_method_count(
                 ROOT / "tests" / "test_universal_connection.py",
                 "ConnectionSuite",
@@ -663,7 +663,7 @@ def acceptance_report_row_mismatches() -> list[str]:
     counts = load_spec_counts()
     report = (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8")
     expected_rows = {
-        "Functional behavior across all three reference profiles": 3
+        "Functional behavior across the banking, document-release, and OTCS registry profiles": 3
         * counts.test_method_count(
             ROOT / "tests" / "test_universal_connection.py", "ConnectionSuite"
         ),
@@ -878,7 +878,8 @@ def acceptance_report_binding_mismatches() -> list[str]:
     from them is carried by REBIND_MARKER: the --rebind-only bootstrap writes
     the digests and the marker, the generator's rewrite after a passing run
     removes the marker, and a report still carrying it is refused here outside
-    the acceptance run whose results regenerate the report.
+    a run that writes its results with --json-output, the receipt the report is
+    regenerated from.
     """
     from run_acceptance import ACCEPTANCE_RUN_FLAG, REBIND_MARKER, bound_bytes
 
@@ -990,6 +991,14 @@ def _run_checks(
         "profiles/banking/questionnaire-crosswalk.json",
         "profiles/document-release/reference-connection.json",
         "profiles/otcs/reference-connection.json",
+        "profiles/task-handoff/reference-connection.json",
+        "examples/task_handoff/README.md",
+        "examples/task_handoff/capsule.py",
+        "examples/task_handoff/handoff.py",
+        "examples/task_handoff/quickstart.py",
+        "examples/task_handoff/test_capsule.py",
+        "examples/task_handoff/test_handoff.py",
+        "examples/task_handoff/mutate_task_handoff.py",
         "examples/synthetic-connection-declaration.json",
         "examples/synthetic-authority-grant.json",
         "examples/synthetic-intent-allow.json",

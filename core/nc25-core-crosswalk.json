@@ -93,7 +93,7 @@
       "source_lines": "7374-7468",
       "core_object": "Gate Bifurcation",
       "universal_use": "Permit/refusal witness without direct gate geometry or reason-code exposure.",
-      "constraint": "The connector receives only a coarse disposition. A production adapter must rate-limit distinct probes of that unavoidable decision bit per connector and alert on systematic boundary-seeking sequences. Across time the bit tells a structural refusal from a window refusal, because windows age out and the budget does not; resubmissions count as probes."
+      "constraint": "The connector receives only a coarse disposition of three values, and whether a request is executable is an unavoidable one-bit decision channel. A production adapter must rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Across time, other conditions unchanged, a new request after the window can tell a window refusal from a refusal by the debited structural budget, because windows age out and debits do not; a structural refusal that active reservations caused can give the same picture once they are freed. Resubmissions count as probes."
     },
     {
       "id": "T98-FRAMEWORK-CORE",
@@ -113,8 +113,8 @@
       "id": "L47-NON-WEAPONIZABILITY",
       "source_lines": "13317-13341",
       "core_object": "Internal Non-Weaponizability of Admissibility Evaluations",
-      "universal_use": "Hash-only registry, coarse operator codes, forbidden-key scans, and an anti-probing obligation on a production adapter.",
-      "constraint": "Boundary geometry and detailed reasons remain architect evidence only; a production adapter must rate-limit distinct probes of the unavoidable disposition bit per connector and alert on systematic boundary-seeking sequences. The reference adapter has no rate limiter and no probe alerting."
+      "universal_use": "Closed registry projection, coarse operator codes, forbidden-key scans, and an anti-probing obligation on a production adapter.",
+      "constraint": "Boundary geometry and detailed reasons remain architect evidence only. Whether a request is executable is an unavoidable one-bit decision channel; a production adapter must rate-limit distinct probes of it per connector and alert on systematic boundary-seeking sequences. The reference adapter has no rate limiter and no probe alerting."
     }
   ]
 }

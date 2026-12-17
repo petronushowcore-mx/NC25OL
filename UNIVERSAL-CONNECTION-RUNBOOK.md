@@ -252,7 +252,7 @@ The gate equation is:
 gate_bit = structural_gate AND effect_gate
 ```
 
-`effect_gate` is the effect-conditioned domain-resource admissibility gate. It validates the declared effect's resource claim against the active domain profile; it does not execute or simulate the external effect.
+`effect_gate` is the effect-conditioned domain-resource admissibility gate. It validates the declared effect's resource claim against the active domain profile; it does not execute or simulate the external effect. The gate takes the claimed resources in ascending `resource_id` order and checks each one's claim rule, per-intent limit and window in turn, so when several fail, the first failure in that order is the recorded reason, the same in every run.
 
 Only `gate_bit = 1` produces `ALLOW`.
 
@@ -277,12 +277,23 @@ same coarse `REFUSAL`/`EXECUTION_DENIED`, without a second decision or event.
 The detailed invalidation reason remains in architect permit state. The
 documented `PERMIT_ALREADY_CONSUMED` and `PERMIT_EXPIRED` lifecycle errors
 remain distinct; signature, chain and key-availability integrity faults remain
-transport-level halts. The disposition itself remains an unavoidable one-bit decision channel. A production
+transport-level halts. Whether a request is executable remains an unavoidable one-bit decision channel; the disposition itself takes three values. A production
 adapter MUST rate-limit distinct probes per connector and alert on systematic
-boundary-seeking sequences. Across time it reveals more: the structural budget
-is never restored within a declaration while resource windows age out, so one
-resubmission after `window_seconds` tells the two refusals apart. Count
-resubmissions as probes and treat window parameters as known to the connector.
+boundary-seeking sequences. Read across time, the answers tell more than
+whether each request was executable: debits against the structural budget are
+never restored within a declaration while resource windows age out, so, other
+conditions unchanged, one new request after `window_seconds` can tell a window
+refusal from a refusal by the debited structural budget. Active reservations
+also count at the structural gate and are freed when their permits expire or are
+invalidated, so a structural refusal that they caused can give the same picture.
+An exact replay of a refused request returns its original refusal without a new
+evaluation once it passes the checks made before the idempotency lookup (an
+active declaration, a valid request and submission times at most five seconds
+ahead among them); a replay that fails one of them gets that check's error
+instead. So after a refusal only a new request obtains a fresh evaluation; an
+exact replay of an allowed request can still show the lifecycle state of its
+permit. Count resubmissions as probes and
+treat window parameters as known to the connector.
 
 The disposition alphabet is exactly these three values, and every one is
 producible by the reference engine. Integrity failures and availability faults
@@ -297,7 +308,8 @@ structural cost and domain resource claims. The configured TTL cannot exceed
 900 seconds; `expires_at` is capped by the earlier of that TTL, the
 authority-grant expiry, and the declaration expiry, and the sealed
 `ttl_seconds` is that effective lifetime in whole seconds (rounded up, never
-below one), so `issued_at + ttl_seconds` equals `expires_at` to the second. The
+below one), so `issued_at + ttl_seconds` can exceed `expires_at` by less than
+one second and `expires_at` is the exact cutoff. The
 executor may consume the permit
 once and must present the same connector, declaration, profile, and state
 anchor. The engine has no view of the downstream state: it compares the anchor
@@ -351,7 +363,7 @@ A new grant does not revive an old permit.
 The optional shared registry may contain only:
 
 - the record's schema version;
-- connector, profile, and declaration identifiers, versions, and hashes;
+- connector identifier; profile and declaration identifiers, versions, and hashes;
 - core anchor;
 - status and activation time;
 - revocation state;
@@ -463,7 +475,7 @@ Operational sequence:
 | Optional Ed25519 permit/event envelope | KMS/HSM-backed detached envelope with reviewed key policy and independent verification |
 | Versioned permit signature envelope (shipped and tested; key_id-routed verification, rotation, revocation) | Managed key custody source behind the same envelope; key ceremonies and revocation evidence |
 | Connector-supplied evidence status | Inject an authoritative evidence resolver; exceptions, malformed output, and intent mismatch fail closed |
-| Connector-supplied control and ambiguity flags | Inject an authoritative control resolver (shipped injection point): derived prerequisite, hard-block, manual-review, and ambiguity results replace the intent flags and bind into the permit's own request hash; exceptions and malformed output fail closed |
+| Connector-supplied control and ambiguity flags | Inject an authoritative control resolver (shipped injection point): derived prerequisite, hard-block, manual-review, and ambiguity results replace the intent flags as gate inputs and bind into the permit's own request hash; exceptions and malformed output fail closed |
 | In-memory ledger in demonstration mode | Transactional append-only or WORM evidence store |
 | Working-mode witnessed state | Independent witness custody, retained matching full state, and tested recovery |
 | Persisted execution receipt replay (optional in demonstration mode) | Externally managed or replicated result store when multi-node availability is required |

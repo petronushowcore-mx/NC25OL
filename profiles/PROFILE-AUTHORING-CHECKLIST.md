@@ -108,13 +108,21 @@ Use this checklist before sealing a profile.
 - Material changes require a new version and hash.
 - Live gate override is disabled.
 - The NC2.5 core obligation against unlimited micro-revision
-  (crosswalk `A53-A59-REVISION`) is a governance duty outside this package:
-  the reference engine bounds no revision count and, since a new declaration
-  version starts a fresh accounting instance, an unbounded revision chain both
-  evades that obligation and refills the structural budget. A deployment that
-  relies on revision finiteness declares and enforces a revision budget or
-  predecessor-chain bound in its own governance layer.
-- The shared registry policy is hash-only.
+  (crosswalk `A53-A59-REVISION`) is held by the lineage registry
+  (`DeclarationLineage`): it admits only the next revision within the genesis
+  budget, after the predecessor was closed, carrying at most the predecessor's
+  remaining structural capacity, and refuses a second genesis for the same
+  connector. Working mode keeps the registry in its witnessed state bundle;
+  demonstration mode may omit it. Without it only a genesis
+  declaration activates, and nothing stops another genesis for the same
+  connector in another engine; the counter binds only the declarations admitted
+  through one shared registry. A deployment uses that one registry for every
+  engine of the connector, or enforces revision finiteness in its own
+  governance layer.
+- The shared registry carries only the closed registry record: its schema
+  version, the connector identifier, the profile and declaration identifiers,
+  versions and hashes, the core anchor, status, activation time, the revocation
+  flag, the local ledger head hash and the latest receipt root.
 - Raw intent, evidence, personal data, reusable credentials, gate internals,
   and control-plane configuration are forbidden from the registry.
 

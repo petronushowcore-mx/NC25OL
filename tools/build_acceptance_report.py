@@ -47,7 +47,7 @@ if getattr(run_acceptance, "__file__", None) is None or Path(
 
 REPORT_PATH = ROOT / "ACCEPTANCE-REPORT.md"
 GATE_ROWS = {
-    "functional_behaviour": "Functional behavior across all three reference profiles",
+    "functional_behaviour": "Functional behavior across the banking, document-release, and OTCS registry profiles",
     "semantic_contracts": "Semantic contracts",
     "safety_mutations": "Named safety mutations",
     "contract_conformance": "JSON Schema and OpenAPI conformance",
@@ -331,8 +331,9 @@ def rebind_report_to_manifest(root: Path = ROOT) -> tuple[str, str]:
     It also writes run_acceptance.REBIND_MARKER after the section's last sentence:
     the digests now name these bytes, and no run has produced the figures beside
     them. The generation half rewrites this section and so removes the marker, and
-    the package verifier refuses a report carrying it in every run but the
-    acceptance run whose results regenerate the report.
+    the package verifier refuses a report carrying it in every run but one that
+    writes its results with --json-output, the receipt the report is regenerated
+    from.
 
     Returns the two digests it wrote, so a caller can report them.
     """

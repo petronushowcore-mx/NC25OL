@@ -8,10 +8,10 @@
   "binding": {
     "profile_id": "banking.reference.v1",
     "profile_version": "1.3.0",
-    "profile_hash": "A6241D11E2E0ECA2215211659F2B00024C6B8E056E3CF91051BCB3635B0DB51A",
+    "profile_hash": "B109FC35B1C409C75CE8711D243CE6253F4109EF1E1259C5ABE506E49F783833",
     "declaration_id": "synthetic.bank.connection",
     "declaration_version": "1.2.0",
-    "declaration_hash": "FFF1C5E7D2AB4DC0E6B10A9EC2D95E679709D5FE2FBF61FAA650F37FE35364E1"
+    "declaration_hash": "AD7E7A47A2FDA14DE27E80BC53B6E13AF52FD1EE12728E0E8E5A83033046C8C2"
   },
   "action_id": "BANK_PAYMENT_POST",
   "target_system_id": "bank-sandbox-ledger",

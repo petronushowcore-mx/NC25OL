@@ -4,9 +4,10 @@ The engine validates structure, identifier coverage, hashes, ordering, and the
 declared status. It is not a JSON Schema validator and it does not read the wire
 contract. This script closes both gaps for the package's own artefacts:
 
-  1. the profile and declaration of every shipped profile directory (banking,
-     document-release, OTCS), the authority grant, intent and evidence fixtures
-     of each, and the live results the engine produces (operator result,
+  1. every profile, declaration, grant, intent and evidence fixture the package
+     ships for the banking, document-release, OTCS and task-handoff profiles
+     (the task-handoff example builds its intent and evidence at runtime), and
+     the live results the engine produces (operator result,
      execution receipt, registry record), validate against the JSON Schemas in
      `core/schemas/`; a profile directory without its own checks fails the
      population check instead of passing unread;
@@ -65,6 +66,8 @@ EXPECTED_CONFORMANCE_IDS = frozenset(
         "schema_second_declaration", "schema_authority_grant", "schema_intent",
         "schema_evidence_bundle", "schema_profile_population",
         "schema_otcs_profile", "schema_otcs_declaration",
+        "schema_task_handoff_profile", "schema_task_handoff_declaration",
+        "schema_task_handoff_authority_grant",
         "schema_second_authority_grant", "schema_second_intent",
         "schema_second_evidence_bundle", "schema_otcs_authority_grant",
         "schema_otcs_intent", "schema_otcs_evidence_bundle",
@@ -383,14 +386,20 @@ def schema_conformance() -> None:
         "schema_evidence_bundle",
     )
     shipped = sorted(path.name for path in (ROOT / "profiles").iterdir() if path.is_dir())
+    covered = ["banking", "document-release", "otcs", "task-handoff"]
     check(
-        shipped == ["banking", "document-release", "otcs"],
+        shipped == covered,
         "schema_profile_population",
-        f"profile directories without their own checks: {shipped}",
+        f"profile directories without their own checks: {sorted(set(shipped) - set(covered))};"
+        f" checked directories not shipped: {sorted(set(covered) - set(shipped))}",
     )
     otcs = load_json(ROOT / "profiles" / "otcs" / "reference-connection.json")
     validate(otcs["profile"], profile_schema, "schema_otcs_profile")
     validate(otcs["declaration"], declaration_schema, "schema_otcs_declaration")
+    task_handoff = load_json(ROOT / "profiles" / "task-handoff" / "reference-connection.json")
+    validate(task_handoff["profile"], profile_schema, "schema_task_handoff_profile")
+    validate(task_handoff["declaration"], declaration_schema, "schema_task_handoff_declaration")
+    validate(task_handoff["grant"], against("authority_grant"), "schema_task_handoff_authority_grant")
     for prefix, reference in (("second", bundle), ("otcs", otcs)):
         validate(reference["grant"], against("authority_grant"), f"schema_{prefix}_authority_grant")
         validate(reference["intent"], against("intent"), f"schema_{prefix}_intent")

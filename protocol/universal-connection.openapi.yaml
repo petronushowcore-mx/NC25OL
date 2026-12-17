@@ -1,11 +1,11 @@
 openapi: 3.1.0
 info:
   title: NC25OL - Navigational Cybernetics 2.5 Open Ledger API
-  version: 01.13.01
+  version: 01.13.02
   description: >-
     Role-separated reference contract for activating one connection
     declaration, issuing and revoking workload authority, evaluating bound
-    intents, consuming single-use permits, and reading architect or hash-only
+    intents, consuming single-use permits, and reading architect or closed
     registry projections. Every route requires mTLS and a scoped workload
     identity. Beyond the responses listed per route, any route returns 503 on a
     local integrity-halt condition and 400 on a malformed path parameter; a
@@ -201,8 +201,8 @@ paths:
         ambiguity flags.
         It MUST resolve approved evidence, verify provenance and hashes, derive
         those control results inside the independent evaluator boundary, bind
-        them to the request and current-state anchor, and overwrite the
-        connector claims before invoking evaluation. The reference engine
+        them to the request and current-state anchor, and use them in place of
+        the connector claims as gate inputs. The reference engine
         ships both injection points: an evidence resolver and a control
         resolver whose derived results replace the connector claims as gate
         inputs, are bound into the permit's own request hash, and fail closed
@@ -477,7 +477,7 @@ paths:
       tags:
         - Registry
       operationId: getRegistryRecord
-      summary: Read the hash-only connector projection
+      summary: Read the closed connector projection
       security:
         - mutualTLS: []
           OAuth2:
@@ -499,7 +499,12 @@ paths:
         "400":
           $ref: "#/components/responses/ContractError"
         "200":
-          description: Hash-only registry record
+          description: >-
+            Closed registry record: its schema version, the connector
+            identifier, the profile and declaration identifiers, versions and
+            hashes, the core anchor, status, activation time, the revocation
+            flag, the local ledger head hash and the latest receipt root, with
+            no intent or evidence body.
           content:
             application/json:
               schema:
@@ -524,7 +529,7 @@ components:
             nc25.governance: Activate declarations and manage authority.
             nc25.operator: Submit bound intents and receive minimal results.
             nc25.executor: Consume a live permit exactly once.
-            nc25.architect: Read post-event evidence and hash-only projections.
+            nc25.architect: Read post-event evidence and closed registry projections.
   parameters:
     PermitHash:
       name: permit_hash

@@ -7,9 +7,11 @@ import runpy
 import tempfile
 import time
 import os
+import platform
 import re
 import subprocess
 import sys
+import sysconfig
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,42 +35,57 @@ EXPECTED_STEP_PATHS = {
 EXAMPLE_STEP = (
     "example_checks", "tests/check_local_release_examples.py",
     (r"(?m)^EXAMPLE_CHECKS=[1-9]\d*/[1-9]\d* PASS$",),
-    r"EXAMPLE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS",
+    r"(?m)^EXAMPLE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS$",
 )
 
 # A report whose two digests the generator's bootstrap rebound carries this sentence until
 # a passing run regenerates it. The generator writes it and the package verifier reads it,
-# both from here; the verifier admits it only inside the acceptance run whose results
-# regenerate the report, the run with --json-output, which marks its steps' environment
-# with ACCEPTANCE_RUN_FLAG. Every other run, the final run and CI among them, refuses it.
+# both from here; the verifier admits it only inside a run that writes its results with
+# --json-output, the receipt a report is regenerated from. That run marks its steps'
+# environment with ACCEPTANCE_RUN_FLAG; every other run, the final run and CI among them,
+# refuses the sentence.
 ACCEPTANCE_RUN_FLAG = "NC25_ACCEPTANCE_RUN"
 REBIND_MARKER = (
     "The digests above were rebound without an acceptance run: the figures in this\n"
     "report are certified only once acceptance passes and the report is regenerated."
 )
 
-# The unittest steps require a bare `OK` line as well as the count. The
-# count is taken from `Ran N tests`, and that line does not change when a test
-# is skipped - unittest reports the skip on the verdict line instead, as
-# `OK (skipped=N)`, and still exits zero. Requiring `^OK$` is what makes a
-# silently skipped test visible to this runner. The script steps print no
-# such line and carry their own explicit PASS markers.
-UNITTEST_COUNT_PATTERN = r"Ran (?P<passed>\d+) tests?\b"
-UNITTEST_MARKERS = (UNITTEST_COUNT_PATTERN, r"(?m)^OK$")
+# The unittest steps require the count and a verdict that reads a bare `OK`. The
+# count is taken from unittest's summary line, `Ran N tests in S.SSSs` as a whole
+# line, and that line does not change when a test is
+# skipped - unittest reports the skip on the verdict line instead, as
+# `OK (skipped=N)`, and still exits zero. Requiring a bare `OK` verdict is what
+# makes a silently skipped test visible to this runner. The verdict is the first
+# verdict line after the one `Ran` line, in that line's stream; an `OK` line a
+# test prints before the summary, after it or in the other stream does not
+# count. The script steps print no such line and carry their own explicit PASS
+# markers.
+# Every count and marker pattern matches a whole line from its start, so a
+# diagnostic that mentions a summary line in passing is neither counted nor
+# taken for the marker.
+UNITTEST_COUNT_PATTERN = r"(?m)^Ran (?P<passed>\d+) tests? in \d+\.\d{3}s$"
+UNITTEST_OK = r"(?m)^OK$"
+UNITTEST_VERDICT = re.compile(r"(?m)^(?:OK|FAILED)(?: \(.*\))?$")
+# The Ran line as the count pattern reads it: the same pattern, matched at the start of a line.
+UNITTEST_RAN = re.compile(UNITTEST_COUNT_PATTERN)
+UNITTEST_MARKERS = (UNITTEST_COUNT_PATTERN, UNITTEST_OK)
+# The runner prints each step's output with this indent between the step's START and PASS lines, so that no line
+# of the output, a nested run's included, reads as one of the runner's own lines: those are never indented.
+STEP_OUTPUT_INDENT = "    "
 STEPS = (
     ("functional_behaviour", "tests/test_universal_connection.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     ("semantic_contracts", "tests/test_semantic_contracts.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
-    ("safety_mutations", "tests/test_safety_mutations.py", (r"SAFETY_MUTATIONS=\d+/\d+ PASS",), r"SAFETY_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
-    ("contract_conformance", "tests/test_contract_conformance.py", (r"CONTRACT_CONFORMANCE=\d+/\d+ PASS",), r"CONTRACT_CONFORMANCE=(?P<passed>\d+)/(?P<total>\d+) PASS"),
+    ("safety_mutations", "tests/test_safety_mutations.py", (r"(?m)^SAFETY_MUTATIONS=\d+/\d+ PASS$",), r"(?m)^SAFETY_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS$"),
+    ("contract_conformance", "tests/test_contract_conformance.py", (r"(?m)^CONTRACT_CONFORMANCE=\d+/\d+ PASS$",), r"(?m)^CONTRACT_CONFORMANCE=(?P<passed>\d+)/(?P<total>\d+) PASS$"),
     ("declaration_field_census", "tests/test_declaration_field_census.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     ("contract_regressions", "tests/test_contract_regressions.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     # Run the bridge separately so its failures keep their own step name
     # and its tests are counted once.
     ("otcs_bridge", "tests/test_otcs_bridge.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
     ("state_witness", "tests/test_state_witness.py", UNITTEST_MARKERS, UNITTEST_COUNT_PATTERN),
-    ("state_witness_mutations", "tests/test_state_witness_mutations.py", (r"STATE_WITNESS_MUTATIONS=\d+/\d+ PASS",), r"STATE_WITNESS_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
-    ("failure_surface_ratchet", "tests/check_failure_surface.py", (r"FAILURE_SURFACE_RATCHET=1/1 PASS",), r"FAILURE_SURFACE_RATCHET=(?P<passed>\d+)/(?P<total>\d+) PASS"),
-    ("package_verifier", "tests/verify_package.py", (r"PACKAGE_CHECKS=\d+/\d+ PASS",), r"PACKAGE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS"),
+    ("state_witness_mutations", "tests/test_state_witness_mutations.py", (r"(?m)^STATE_WITNESS_MUTATIONS=\d+/\d+ PASS$",), r"(?m)^STATE_WITNESS_MUTATIONS=(?P<passed>\d+)/(?P<total>\d+) PASS$"),
+    ("failure_surface_ratchet", "tests/check_failure_surface.py", (r"(?m)^FAILURE_SURFACE_RATCHET=1/1 PASS$",), r"(?m)^FAILURE_SURFACE_RATCHET=(?P<passed>\d+)/(?P<total>\d+) PASS$"),
+    ("package_verifier", "tests/verify_package.py", (r"(?m)^PACKAGE_CHECKS=\d+/\d+ PASS$",), r"(?m)^PACKAGE_CHECKS=(?P<passed>\d+)/(?P<total>\d+) PASS$"),
 )
 
 
@@ -76,18 +93,74 @@ def step_counts_pass(passed: int, total: int) -> bool:
     return passed == total and total >= 1
 
 
+def unittest_verdict(*streams: str) -> str | None:
+    """The verdict unittest printed after its one Ran line, or None.
+
+    unittest prints its verdict right after the Ran line, in the stream that
+    carries that line. None unless exactly one Ran line appears across the
+    streams; the verdict is the first verdict line after it in the same stream.
+    A verdict-shaped line that another thread of the same process writes
+    between the Ran line and unittest's own verdict is read as the verdict:
+    the text alone cannot tell the two apart.
+    """
+    found = []
+    for text in streams:
+        lines = text.split("\n")
+        for index, line in enumerate(lines):
+            if UNITTEST_RAN.match(line):
+                found.append(next((item for item in lines[index + 1:] if UNITTEST_VERDICT.fullmatch(item)), None))
+    return found[0] if len(found) == 1 else None
+
+
+def marker_present(marker: str, combined: str, streams: tuple[str, ...] | None = None) -> bool:
+    """Whether a step's output carries a required marker; a unittest verdict must be a bare OK.
+
+    The verdict is read from the separate streams when they are given, and
+    from the combined output otherwise.
+    """
+    if marker == UNITTEST_OK:
+        return unittest_verdict(*(streams if streams is not None else (combined,))) == "OK"
+    return re.search(marker, combined) is not None
+
+
+def count_family(pattern: str) -> str:
+    """The lines of a step's count family, whatever their outcome: for a count pattern of a marker and an
+    equals sign, every line that begins with them; for any other pattern, unittest's summary among them, the
+    lines the pattern itself matches."""
+    marker = re.match(r"\(\?m\)\^([A-Z][A-Z_]*)=", pattern)
+    return r"(?m)^%s=" % marker.group(1) if marker else pattern
+
+
+def external_core(combined: str) -> dict[str, str]:
+    """The package verifier's source mode and external source checks: every line that begins SOURCE_MODE= or
+    EXTERNAL_SOURCE_CHECKS= is read, whatever its value, and each must be given on exactly one line."""
+    found = {}
+    for name in ("SOURCE_MODE", "EXTERNAL_SOURCE_CHECKS"):
+        lines = re.findall(r"(?m)^%s=(.*)$" % name, combined)
+        if not lines:
+            raise SystemExit("ACCEPTANCE_EXTERNAL_CORE_MARKER_MISSING")
+        if len(lines) != 1 or re.fullmatch(r"\S+", lines[0]) is None:
+            raise SystemExit(f"ACCEPTANCE_EXTERNAL_CORE_MARKER_INVALID {name} lines={len(lines)}")
+        found[name] = lines[0]
+    return {"source_mode": found["SOURCE_MODE"], "external_source_checks": found["EXTERNAL_SOURCE_CHECKS"]}
+
+
 def extract_step_count(
     step_id: str, combined: str, pattern: str, declared_total: int | None = None
 ) -> tuple[int, int]:
-    """The step's passed/total pair; a unittest step's total is its declared count.
+    """The step's passed/total pair; a unittest step's total is what its loader collects.
 
     `Ran N tests` carries no total, and taking N for both halves made the pair
-    one number twice. A unittest step's total is the number of tests its module
-    declares, counted apart from the run, so a suite that ran fewer is refused.
+    one number twice. A unittest step's total is the number of tests the
+    module's loader collects (its load_tests hook included), counted apart
+    from the run, so a suite that ran fewer than that is refused. Every line
+    of the count's family is read first, whatever its outcome, and there must
+    be one: a passing count beside a contradicting one is refused.
     """
+    family = list(re.finditer(count_family(pattern), combined))
     matches = list(re.finditer(pattern, combined))
-    if len(matches) != 1:
-        raise SystemExit(f"ACCEPTANCE_COUNT_INVALID {step_id} matches={len(matches)}")
+    if len(family) != 1 or len(matches) != 1:
+        raise SystemExit(f"ACCEPTANCE_COUNT_INVALID {step_id} lines={len(family)} matches={len(matches)}")
     match = matches[0]
     passed = int(match.group("passed"))
     total_text = match.groupdict().get("total")
@@ -129,24 +202,29 @@ def validate_step_manifest(steps) -> None:
 
 
 def acceptance_environment(
-    source: dict[str, str], *, regenerates_report: bool = False
+    source: dict[str, str], *, writes_receipt: bool = False
 ) -> dict[str, str]:
     """The environment every step runs with: bytecode writes off, no mutant override.
 
     The reader and adapter suites take their subject from NC25_READER_MUTANT and
     NC25_ADAPTER_MUTANT so the mutation tools can swap it; inherited by a step,
     that swap would let acceptance count a reader or adapter it never shipped.
+    Colour is off (PYTHON_COLORS=0) whatever the caller's setting.
     ACCEPTANCE_RUN_FLAG admits a report that still carries REBIND_MARKER, so only
-    the run whose results regenerate the report sets it. An inherited flag is
-    dropped like an override: a run that regenerates nothing, the final run and
-    CI among them, must refuse a report no passing run has rewritten.
+    a run that writes its results with --json-output, the receipt a report is
+    regenerated from, sets it. An inherited flag is dropped like an override: a
+    run without that receipt, the final run and CI among them, must refuse a
+    report no passing run has rewritten.
     """
     environment = {
         key: value for key, value in source.items()
         if re.fullmatch(r"NC25_\w+_MUTANT", key) is None and key != ACCEPTANCE_RUN_FLAG
     }
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    if regenerates_report:
+    # From Python 3.14 unittest can colour its verdict; a coloured OK is not the bare OK the verdict reader
+    # requires, so the steps run with colour off.
+    environment["PYTHON_COLORS"] = "0"
+    if writes_receipt:
         environment[ACCEPTANCE_RUN_FLAG] = "1"
     return environment
 
@@ -154,7 +232,8 @@ def acceptance_environment(
 def declared_test_count(
     relative_path: str, environment: dict[str, str], *, timeout: float | None = None
 ) -> int:
-    """How many tests a unittest step's module declares, counted apart from its run."""
+    """How many tests the loader collects from a unittest step's module, its load_tests hook
+    included, counted apart from its run."""
     probe = (
         "import sys, unittest\n"
         "sys.path.insert(0, sys.argv[1])\n"
@@ -221,7 +300,7 @@ def main() -> None:
             stream.reconfigure(encoding='utf-8', errors='replace')
     validate_step_manifest(STEPS)
     provisional = args.json_output is not None
-    environment = acceptance_environment(dict(os.environ), regenerates_report=provisional)
+    environment = acceptance_environment(dict(os.environ), writes_receipt=provisional)
     # -O belongs to this invocation; explicitly preserve it in direct children.
     environment['PYTHONOPTIMIZE'] = str(sys.flags.optimize)
     environment['PYTHONUNBUFFERED'] = '1'
@@ -246,6 +325,9 @@ def main() -> None:
 
     save()
     print(f'ACCEPTANCE_PROGRESS={journal}', flush=True)
+    # The interpreter of this acceptance itself, so a record of the run can name what ran it.
+    print('ACCEPTANCE_RUNTIME python=%s platform=%s optimize=%d'
+          % (platform.python_version(), sysconfig.get_platform(), sys.flags.optimize), flush=True)
     current = None
     started = None
     try:
@@ -274,9 +356,10 @@ def main() -> None:
                     timeout=args.step_timeout,
                 )
             current['exit'] = result.returncode
-            combined = '\n'.join(path.read_text(encoding='utf-8', errors='replace') for path in (stdout_path, stderr_path))
+            streams = tuple(path.read_text(encoding='utf-8', errors='replace') for path in (stdout_path, stderr_path))
+            combined = '\n'.join(streams)
             if combined.strip():
-                print(combined.rstrip(), flush=True)
+                print("\n".join(STEP_OUTPUT_INDENT + line for line in combined.rstrip().split("\n")), flush=True)
             if result.returncode != 0:
                 raise SystemExit(f'ACCEPTANCE_STEP_FAIL {step_id} exit={result.returncode}')
             runtime = json.loads(runtime_path.read_text(encoding='utf-8'))
@@ -284,7 +367,7 @@ def main() -> None:
             if (runtime.get('target') != str((ROOT / relative_path).resolve())
                     or runtime.get('optimize') != sys.flags.optimize or runtime.get('dont_write_bytecode') is not True):
                 raise SystemExit(f'ACCEPTANCE_RUNTIME_MISMATCH {step_id}')
-            missing = [marker for marker in required_markers if re.search(marker, combined) is None]
+            missing = [marker for marker in required_markers if not marker_present(marker, combined, streams)]
             if missing:
                 raise SystemExit(f'ACCEPTANCE_MARKER_MISSING {step_id} patterns={missing}')
             declared = None
@@ -297,11 +380,7 @@ def main() -> None:
                 declared = declared_test_count(relative_path, environment, timeout=remaining)
             passed, total = extract_step_count(step_id, combined, count_pattern, declared)
             if step_id == 'package_verifier':
-                mode = re.search(r'^SOURCE_MODE=(\S+)$', combined, re.MULTILINE)
-                status = re.search(r'^EXTERNAL_SOURCE_CHECKS=(\S+)$', combined, re.MULTILINE)
-                if mode is None or status is None:
-                    raise SystemExit('ACCEPTANCE_EXTERNAL_CORE_MARKER_MISSING')
-                payload['external_core'] = {'source_mode': mode.group(1), 'external_source_checks': status.group(1)}
+                payload['external_core'] = external_core(combined)
             duration = round(time.monotonic() - started, 3)
             current.update(status='PASS', passed=passed, total=total, duration_seconds=duration,
                            completed_utc=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'))

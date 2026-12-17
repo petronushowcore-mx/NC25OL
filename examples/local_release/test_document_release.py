@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import socket
 import threading
@@ -360,6 +361,41 @@ class Cases(unittest.TestCase):
                 changed[index] = alternatives[index]
                 self.assertNotEqual(signature, dr.wire_mac(self.reader, *changed), 'MAC_BINDS_' + field)
         self.assertEqual(signature, dr.wire_mac(self.reader, *original), 'MAC_EXACT_REPLAY')
+
+    def test_target_start_does_not_resolve_its_own_address(self):
+        # The target printed its port only after the HTTP server resolved the bound address back to a
+        # host name. Where reverse lookup is slow (seen on hosted macOS) a start outlasted the scenario's
+        # ten-second wait. Both lookups fail in this child, so the port line arrives only without them.
+        boot = ('import runpy, socket, sys\n'
+                'def refuse(*args, **kwargs):\n'
+                '    raise AssertionError("TARGET_START_RESOLVED_ITS_ADDRESS")\n'
+                'socket.getfqdn = socket.gethostbyaddr = refuse\n'
+                'sys.argv = sys.argv[1:]\n'
+                'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+        process = subprocess.Popen([sys.executable, '-B', '-u', '-c', boot, str(Path(dr.__file__))], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+        try:
+            process.stdin.write(json.dumps({'database': str(self.path/'start.sqlite'), 'target_id': self.op['target_system_id'],
+                'fixed_time': '2026-08-01T10:00:00Z', 'reader': self.reader, 'executor': self.executor,
+                'drop_first_response': False})+'\n')
+            process.stdin.flush()
+            # The scenario waits ten seconds for this line (scenario.py); a start that hangs fails here by name.
+            lines = queue.Queue()
+            threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True).start()
+            try:
+                line = lines.get(timeout=10)
+            except queue.Empty:
+                self.fail('TARGET_START_TIMEOUT')
+            if not line:
+                process.wait(timeout=5)
+                self.fail(process.stderr.read())
+            self.assertGreater(json.loads(line)['port'], 0, 'TARGET_START_PORT')
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                stream.close()
 
 
 if __name__=='__main__':

@@ -223,6 +223,38 @@ class ProtectedStateTests(unittest.TestCase):
         engine.activate(self.fx.approval_owner,'evidence://test/activation',actor_scope='nc25.governance')
         self.assertEqual(self.engine().status,'ACTIVE')
 
+    def test_engine_is_restored_when_local_cleanup_fails(self):
+        # After a failed write the engine is restored even when the rollback or the close of the
+        # local connection raises; that error reaches the caller.
+        for broken in ('rollback','close'):
+            with self.subTest(cleanup=broken):
+                engine=self.engine()
+                store=engine._protected_store
+                signer=engine._permit_signer.key_id
+                opened=store._open
+                class Failing:
+                    def __init__(self,db):self._db=db
+                    def __getattr__(self,name):return getattr(self._db,name)
+                def failing_open():
+                    db=Failing(opened())
+                    def fail():
+                        getattr(db._db,broken)()
+                        raise RuntimeError(broken+' failed')
+                    setattr(db,broken,fail)
+                    return db
+                def mutate_then_fail(db,value):
+                    engine._permit_signer=HmacDetachedSigner(b'stray-signer-key','stray-key-1')
+                    engine._permit_verifiers['stray-key-1']=engine._permit_signer
+                    raise OSError('write failed')
+                with patch.object(store,'_open',side_effect=failing_open):
+                    with patch.object(store,'_write',side_effect=mutate_then_fail):
+                        with self.assertRaisesRegex(RuntimeError,'^'+broken+' failed$'):
+                            engine.activate(self.fx.approval_owner,'evidence://test/cleanup',actor_scope='nc25.governance')
+                self.assertEqual(engine.status,'DRAFT')
+                self.assertEqual(engine._permit_signer.key_id,signer)
+                self.assertNotIn('stray-key-1',engine._permit_verifiers)
+                self.assertFalse(store.in_call)
+
     def test_failure_after_cas_recovers_exact_pending_bundle(self):
         engine=self.engine()
         real=engine._protected_store._write
@@ -492,6 +524,16 @@ class ProtectedStateTests(unittest.TestCase):
         self.assertEqual(errors,[])
         self.assertEqual(self.client.read()['sequence'],2)
         self.assertEqual(self.engine().status,'ACTIVE')
+
+    def test_service_start_does_not_resolve_its_own_address(self):
+        # The base HTTP server resolved the bound address back to a host name at every start. Where
+        # reverse lookup is slow (seen on hosted macOS) each start waited on it; nothing uses the name.
+        def refuse(*args, **kwargs):
+            raise AssertionError('WITNESS_START_RESOLVED_ITS_ADDRESS')
+        with patch('socket.getfqdn', refuse), patch('socket.gethostbyaddr', refuse):
+            server = witness_server(('127.0.0.1', 0), self.store)
+        server.server_close()
+        self.assertGreater(server.server_port, 0)
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

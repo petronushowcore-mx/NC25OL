@@ -78,7 +78,7 @@ def _core_anchor() -> dict:
 
 CORE_ANCHOR = _core_anchor()
 SPEC_VERSION_MAJOR_MINOR = ".".join(SPEC_VERSION.split(".")[:2])
-SPEC_DATE_TEXT = "29 November 2026"
+SPEC_DATE_TEXT = "6 December 2026"
 
 CONFORMANCE_CHECK_COUNT = literal_collection_size(ROOT / "tests" / "test_contract_conformance.py", "EXPECTED_CONFORMANCE_IDS")
 # The two sets are counted apart, because the acceptance report names them
@@ -517,7 +517,7 @@ def add_title_page(doc: Document) -> None:
     doc.add_paragraph("NC25OL", style="Title")
     doc.add_paragraph("Navigational Cybernetics 2.5 Open Ledger", style="Subtitle")
     doc.add_paragraph(
-        "Domain-neutral connection contract with three reference profiles",
+        "Domain-neutral connection contract and executable examples",
         style="Subtitle",
     )
 
@@ -553,7 +553,7 @@ def add_title_page(doc: Document) -> None:
             "which role may activate, submit, evaluate, consume, observe, or audit;",
             "which runtime sequence produces a single-use permit;",
             "which failures remain non-executable;",
-            "which evidence stays local and which hashes may enter a registry;",
+            "which evidence stays local and which closed record may enter a registry;",
             "which demonstration components must be replaced before production.",
         ],
     )
@@ -578,7 +578,7 @@ def add_document_map(doc: Document) -> None:
         ("5", "Contract objects", "Profile, declaration, authority, intent, evidence, permit, receipt"),
         ("6", "Runtime state machine", "Preflight, binary gate, reservation, commit"),
         ("7", "Integrity and revision", "Hashes, idempotency, revocation, append-only state"),
-        ("8", "Registry projection", "Local full evidence and shared hash-only record"),
+        ("8", "Registry projection", "Local full evidence and shared closed record"),
         ("9", "Reference profiles", "Banking, document-release, and OTCS registry mappings"),
         ("10", "API contract", "Role-separated routes and security requirements"),
         ("11", "Failure matrix", "Deterministic non-executable outcomes"),
@@ -628,6 +628,7 @@ def add_executive_decision(doc: Document) -> None:
             "a strict schema envelope for profile, declaration, and runtime messages;",
             "a reference state machine implementing fail-closed behavior;",
             "banking, document-release, and OTCS registry profiles sharing one admission and receipt contract;",
+            "a local SDK example and profile for task delegation, result return and escalation;",
             "a local verification set for positive, contradictory, and deliberately broken cases.",
         ],
     )
@@ -724,7 +725,7 @@ def add_architecture(doc: Document) -> None:
             ("4", "Intent + evidence", "Binds one proposed action to hashes, state, derived controls, and resolved evidence", "Operator proposes; production adapter resolves evidence and controls"),
             ("5", "Independent evaluator", "Runs preflight and the binary structural/domain-resource-admissibility conjunction", "Read-only over profile and declaration"),
             ("6", "Reservation + permit", "Temporarily reserves capacity and authorizes one exact commit", "Evaluator issues; executor consumes once"),
-            ("7", "Local ledger + registry", "Keeps full local evidence and a minimal shared hash projection", "Append-only local writer"),
+            ("7", "Local ledger + registry", "Keeps full local evidence and a minimal closed shared projection", "Append-only local writer"),
         ],
         [650, 1750, 4550, 2410],
         font_size=8,
@@ -741,7 +742,7 @@ def add_architecture(doc: Document) -> None:
             "1 AND 1               ────────────────►  RESERVATION + SINGLE-USE PERMIT",
             "EXECUTOR              ──same binding──►  COMMIT / FAILED / ABORTED RECEIPT",
             "ALL EVENTS            ────────────────►  SIGNED LOCAL CHAIN",
-            "HASHES + STATUS ONLY  ────────────────►  OPTIONAL SHARED REGISTRY",
+            "CLOSED PROJECTION     ──no raw content──►  OPTIONAL SHARED REGISTRY",
         ],
     )
 
@@ -756,7 +757,7 @@ def add_architecture(doc: Document) -> None:
             "The executor cannot consume a refusal, hold, manual-review result, or expired permit.",
             "The architect store is post-event and cannot feed a score back into action selection.",
             "The observer sees normalized event messages only and has no mutating scope.",
-            "A registry projection cannot expand beyond hashes, status, revocation, and receipt roots.",
+            "A registry projection is closed to identifiers, versions, hashes, the core anchor, status, activation time, the revocation flag, the ledger head and the receipt root; it carries no raw intent, evidence or gate trace.",
         ],
     )
 
@@ -912,6 +913,9 @@ def add_state_machine(doc: Document) -> None:
     doc.add_paragraph(
         "The disposition alphabet is exactly these three values, and every one is producible by the reference engine. Integrity failures and availability faults halt as transport-level errors (HTTP 503 or 400); they are never surfaced as operator results, so there is no declared disposition the executable reference cannot emit."
     )
+    doc.add_paragraph(
+        "The effect gate checks the claimed resources in ascending resource_id order, each by its claim rule, per-intent limit and window in turn, so when several fail, the first failure in that order is the recorded reason."
+    )
 
     doc.add_heading("6.4 Minimal operator projection", level=2)
     add_code_block(
@@ -932,7 +936,7 @@ def add_state_machine(doc: Document) -> None:
         "The operator message code is fixed by disposition: ALLOW maps to EXECUTION_AUTHORIZED, REFUSAL to EXECUTION_DENIED, and MANUAL_REVIEW to HUMAN_REVIEW_REQUIRED. It never identifies the failed gate, threshold, margin, or limit. Detailed reason codes remain architect-only."
     )
     doc.add_paragraph(
-        "The disposition itself is an unavoidable one-bit decision channel. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Read across time, the channel carries more than one bit per request: the structural budget is never restored within a declaration while resource windows age out, so one ordinary resubmission after window_seconds tells a structural refusal from a window refusal. The rate limit and the alerting therefore cover resubmissions as well as distinct probes, and window parameters must be treated as known to the connector."
+        "Whether a request is executable is an unavoidable one-bit decision channel; the disposition itself takes three values. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Read across time, the answers tell more than whether each request was executable: debits against the structural budget are never restored within a declaration while resource windows age out, so, other conditions unchanged, one new request after window_seconds can tell a window refusal from a refusal by the debited structural budget. Active reservations also count at the structural gate and are freed when their permits expire or are invalidated, so a structural refusal that they caused can give the same picture. An exact replay of a refused request returns its original refusal without a new evaluation once it passes the checks made before the idempotency lookup (an active declaration, a valid request and submission times at most five seconds ahead among them); a replay that fails one of them gets that check's error instead. So after a refusal only a new request obtains a fresh evaluation; an exact replay of an allowed request can still show the lifecycle state of its permit. The rate limit and the alerting therefore cover resubmissions as well as distinct probes, and window parameters must be treated as known to the connector."
     )
 
 
@@ -952,7 +956,7 @@ def add_integrity_revision(doc: Document) -> None:
             "COMMITTED records the declared debits and consumes the permit.",
             "FAILED or ABORTED consumes the permit but releases the reservation without debit.",
             "The executor must present the same connector, profile hash, declaration hash, and state anchor.",
-            "The engine compares the state anchor the executor presents with the anchor sealed in the permit. It has no view of the downstream state and never retires an anchor after a commit: two permits issued for one anchor can both commit, and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. In the shipped integrations the executor derives both sides from one value, so STATE_ANCHOR_CHANGED cannot arise there.",
+            "The engine compares the state anchor the executor presents with the anchor sealed in the permit. It has no view of the downstream state and never retires an anchor after a commit: two permits issued for one anchor can both commit, and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. Apart from the task-handoff example, the shipped integrations derive both sides from one value, so STATE_ANCHOR_CHANGED cannot arise in them. A commit that reaches this comparison with a different anchor is refused with STATE_ANCHOR_CHANGED; an earlier check, such as permit expiry, can refuse it first with its own code. The task-handoff example presents its current task head when it builds a commit request, so a request it builds after another committed handoff has replaced that head is refused, with STATE_ANCHOR_CHANGED when the commit reaches the comparison.",
             "The executor's committed_at is checked against the trusted clock but not stored: the receipt and the event carry the trusted commit time, and the submitted time survives only inside the execution-request hash.",
             "An expired, changed, revoked, or tampered permit blocks a new commit. A state-anchor mismatch invalidates the permit and releases its reservation; restoring the old anchor cannot revive it. After a successful commit, an exact canonical retry returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work.",
         ],
@@ -973,6 +977,7 @@ def add_integrity_revision(doc: Document) -> None:
         doc,
         [
             "Every event carries an index, UTC time, event type, role, subject reference, payload, previous-event hash, event hash, and signature.",
+            "Event times and the receipt field recorded_at have one grammar: YYYY-MM-DDTHH:MM:SSZ when the microsecond is zero, otherwise YYYY-MM-DDTHH:MM:SS.ffffffZ with exactly six fraction digits. Both forms are UTC; compare parsed instants, not text.",
             "A profile-seal, declaration-seal, or event-chain mismatch blocks every later operation while the damage remains. A permit-hash or permit-signature mismatch refuses only the call that meets it; later calls proceed and the chain records nothing (see 12.1).",
             "The event chain verifies under one event key_id from genesis. There is no rotation for the event signer: replacing the event key starts a new chain, and therefore a new state, so a compromised event key cannot be retired inside an existing history.",
             "Raw secrets and reusable credentials must not enter even the local reference ledger, and keeping them out is the integrator's obligation: the engine refuses a mapping key that reads as a credential field name but does not inspect values, and three free-text references reach signed events after only a non-empty and length check: approval_evidence_ref on declaration activation and on an authority grant, and evidence_ref on a revocation.",
@@ -1004,7 +1009,7 @@ def add_registry(doc: Document) -> None:
         doc,
         ["Local evidence store", "Shared registry"],
         [
-            ("Profile and declaration approved bytes", "Profile and declaration identifiers, versions, and hashes"),
+            ("Profile and declaration approved bytes", "Registry record schema version; profile and declaration identifiers, versions, and hashes"),
             ("Authority, intent, evidence references, permit, decision trace", "Connector identifier and core anchor"),
             ("Reservations, execution requests, receipts, chain events", "Status, activation time, revocation flag"),
             ("Architect-only gate sub-verdicts and reason codes", "Local ledger head hash and latest receipt root"),
@@ -1146,7 +1151,7 @@ def add_api(doc: Document) -> None:
             ("GET /v1/architect/permits/{permit_hash}", "nc25.architect", "Read post-event permit trace"),
             ("GET /v1/architect/decisions/{request_hash}", "nc25.architect", "Read post-event decision trace"),
             ("GET /v1/architect/ledger/head", "nc25.architect", "Verify append-only chain head"),
-            ("GET /v1/registry/connectors/{connector_id}", "nc25.architect", "Read the exact connector hash-only projection or return 404"),
+            ("GET /v1/registry/connectors/{connector_id}", "nc25.architect", "Read the exact connector closed projection or return 404"),
         ],
         [3900, 1900, 3560],
         font_size=8,
@@ -1157,7 +1162,7 @@ def add_api(doc: Document) -> None:
             "Every route requires mTLS and a workload identity carrying the exact route scope.",
             "Every public SDK operation requires an explicit actor_scope; omission fails closed, no method supplies its required role as a default, and production derives the scope from verified workload identity. Identifier, version, hash and role arguments require native Python str values so caller-defined equality cannot impersonate an actor.",
             "Post-authorization resolver failures produce recorded REFUSAL/EXECUTION_DENIED with the submitted request hash and a consumed idempotency key. The architect decision names AUTHORITATIVE_RESOLUTION_FAILED; an exact retry preserves that refusal.",
-            "The runtime intent and evidence schemas are internal evaluator inputs; a production adapter ignores connector-asserted truth values and overwrites them with authoritative evidence resolution and independently derived controls.",
+            "The runtime intent and evidence schemas are internal evaluator inputs; a production adapter does not trust connector-asserted truth values: it resolves approved evidence and derives the controls inside the independent evaluator boundary, and uses those results in place of the connector claims as gate inputs.",
             "Resolved evidence and derived controls are bound to the request and current-state anchor before evaluation.",
             "The operator route requires an Idempotency-Key header exactly equal to intent.idempotency_key; mismatch is rejected before evaluation.",
             "Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values.",
@@ -1186,7 +1191,7 @@ def add_failure_matrix(doc: Document) -> None:
             ("Malformed submitted evidence object, hash, reference, or unknown status", "Contract error / halt", "No decision", "None"),
             ("Resolver failure or malformed/future authoritative output", "REFUSAL", "No", "None"),
             ("Ambiguous request", "MANUAL_REVIEW", "No", "None"),
-            ("Manual-review flag true", "MANUAL_REVIEW", "No", "None"),
+            ("Manual-review flag true, with no ambiguity flag, every prerequisite true and no hard-block flag true", "MANUAL_REVIEW", "No", "None"),
             ("Hard-block flag true or prerequisite false, with no ambiguity flag", "REFUSAL", "No", "None"),
             ("Binding, authority, action-target pairing, or scope mismatch", "REFUSAL", "No", "None"),
             ("Structural capacity unavailable", "REFUSAL", "Yes; structural=0", "None"),
@@ -1215,7 +1220,7 @@ def add_production(doc: Document) -> None:
             ("Optional Ed25519 permit/event envelope", "KMS/HSM-backed detached signature with managed key policy", "Tamper, wrong-key, rotation, and independent-verification evidence"),
             ("Versioned permit signature envelope (shipped; key_id-routed verification, rotation, revocation)", "Managed key custody source behind the same envelope; key ceremonies and revocation evidence", "Wire-contract conformance and independent signature verification"),
             ("Connector-supplied evidence claims", "Inject an authoritative evidence resolver; exceptions, malformed output, and intent mismatch fail closed", "Override, malformed-output, and request/state binding tests"),
-            ("Connector-supplied control and ambiguity flags", "Inject an authoritative control resolver (shipped injection point); derived results replace the intent flags and bind into the permit request hash; failures fail closed", "Independent control-derivation and spoofed-control-rejection tests"),
+            ("Connector-supplied control and ambiguity flags", "Inject an authoritative control resolver (shipped injection point); derived results replace the intent flags as gate inputs and bind into the permit request hash; failures fail closed", "Independent control-derivation and spoofed-control-rejection tests"),
             ("In-memory event list", "Transactional append-only or WORM storage", "Retention configuration and restore test"),
             ("Working-mode witnessed SQLite state", "Deploy the witness outside local rollback rights; retain matching full state and provide replication where required", "Genuine older-snapshot restore refusal, concurrency, restart, and failover tests"),
             ("In-memory execution replay", "Store execution request hash and receipt atomically with permit consumption", "Lost-response retry and changed-retry conflict tests"),
@@ -1295,12 +1300,12 @@ def acceptance_rows() -> list[tuple[str, str, str]]:
     acceptance report certifies.
     """
     rows = {
-        "functional_behaviour": ("Functional behavior", f"{FUNCTIONAL_TEST_COUNT} positive and negative state-machine tests, each run against all three shipped profiles", "All pass on all three profiles"),
+        "functional_behaviour": ("Functional behavior", f"{FUNCTIONAL_TEST_COUNT} positive and negative state-machine tests, each run against the banking, document-release, and OTCS registry profiles", "All pass on those three profiles"),
         "semantic_contracts": ("Semantic contradictions", f"{SEMANTIC_TEST_COUNT} profile, declaration, role, and input tests", "All rejected as designed"),
         "safety_mutations": ("Deliberate-break sensitivity", f"{SAFETY_MUTATION_COUNT} named safety facts", "Each mutation produces its own expected refusal or error"),
         "contract_conformance": ("Contract conformance", f"{CONFORMANCE_CHECK_COUNT} checks covering shipped artefacts, active format and length bounds, live outputs, wire references, route table, per-route security, and engine operations", "All validate and resolve; reported NOT_RUN, never as a pass, when the optional libraries are absent"),
         "declaration_field_census": ("Declaration field census", f"{CENSUS_TEST_COUNT} tests holding each fixed declaration and registry field to its classification in DECLARATION-FIELDS.md and to the engine line that consumes it", "The inventory and the document agree; a new field or a removed engine consumer is the first failure"),
-        "contract_regressions": ("Contract regressions", f"{EXTERNAL_REGRESSION_COUNT} focused tests derived from the executable suite", "Each pins one contract fact: a defect the engine once had, or a refusal code that no other check witnessed"),
+        "contract_regressions": ("Contract regressions", f"{EXTERNAL_REGRESSION_COUNT} focused tests derived from the executable suite", "Each pins one contract fact: a defect the engine or its acceptance checks once had, or a refusal code that no other check witnessed"),
         "otcs_bridge": ("OTCS bridge", f"{OTCS_BRIDGE_TEST_COUNT} tests over the permit-gated append seam, including every declared refusal code of its own vocabulary", "Each refusal answers with its own code, and the declared vocabulary equals the measured one"),
         "state_witness": ("Independent state witness", "Authenticated full-state commitments, cold rollback refusal, exact CAS recovery and lineage carry", "All scenarios pass"),
         "state_witness_mutations": ("State witness mutations", "Causal changes to the model and a false-refusal control", "Each named scenario detects its corresponding change"),
@@ -1365,7 +1370,7 @@ def add_new_domain(doc: Document) -> None:
             "Define prerequisites, hard blocks, review flags, and a zero-effect fallback.",
             "Define evidence requirements that cover every action.",
             "Create a mapping witness covering every action and effect class.",
-            "Define role visibility, forbidden operator fields, failure posture, and hash-only registry policy.",
+            "Define role visibility, forbidden operator fields, failure posture, and closed registry policy.",
             "Seal the profile and create a narrower instance declaration with explicit action-target bindings.",
             "Run positive, contradiction, and deliberate-break checks before integration.",
             "If the domain cannot be represented without weakening this contract, stop and create a new reviewed schema version instead of force-fitting it.",
@@ -1379,7 +1384,7 @@ def add_new_domain(doc: Document) -> None:
             ("The old action name is reused", "Declare its effect class and resources in the new domain"),
             ("The adapter already has approvals", "Bind immutable evidence and exact authority to the new declaration"),
             ("A manual reviewer can override refusal", "Proceed outside the automated path, or create a new approved version: through the connector's lineage registry it is counted against the revision budget and starts with at most the structural capacity its predecessor carried, so it cannot rescue an exhausted budget"),
-            ("A central ledger can keep all details", "Keep full evidence local and publish only the hash-only projection"),
+            ("A central ledger can keep all details", "Keep full evidence local and publish only the closed projection"),
         ],
         [4100, 5260],
     )
@@ -1425,7 +1430,7 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("core/schemas/profile.schema.json", "Domain profile contract"),
             ("core/schemas/connection-declaration.schema.json", "Instance declaration contract"),
             ("core/schemas/runtime-contracts.schema.json", "Authority, intent, evidence, result, execution, and receipt contracts"),
-            ("core/schemas/registry-record.schema.json", "Hash-only shared projection"),
+            ("core/schemas/registry-record.schema.json", "Closed shared projection"),
             ("protocol/universal-connection.openapi.yaml", "Role-separated API"),
             ("sdk/python/nc25_universal_ledger.py", "Reference state machine"),
             ("sdk/python/nc25_universal_adapter.py", "Reference WSGI HTTP adapter enforcing the wire contract"),
@@ -1438,6 +1443,7 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("profiles/banking/", "Bank profile and questionnaire crosswalk"),
             ("profiles/document-release/reference-connection.json", "Second executable reference profile"),
             ("profiles/otcs/reference-connection.json", "Third executable profile plus typed OTCS operation and receipt fixture"),
+            ("profiles/task-handoff/reference-connection.json", "Task delegation, return and escalation profile used by the local task-handoff example"),
             ("examples/", "Synthetic executable fixtures"),
             ("tests/test_otcs_bridge.py", "OTCS authority-boundary and crash-seam regression cases"),
             ("tests/", "Behavior, contradiction, deliberate-break, conformance, and package checks"),

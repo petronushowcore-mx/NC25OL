@@ -9,6 +9,7 @@ import http.client
 import json
 import re
 import secrets
+import socketserver
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -355,6 +356,12 @@ def serve(config):
                 return
             self.reply(200, receipt)
     class BoundedServer(HTTPServer):
+        def server_bind(self):
+            # HTTPServer resolves the bound address back to a host name here. Where reverse lookup
+            # is slow (seen on hosted macOS) that held back the port line; the name is never used.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
         def get_request(self):
             sock, address = super().get_request()
             sock.settimeout(1)

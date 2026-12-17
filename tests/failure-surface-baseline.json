@@ -201,8 +201,8 @@
     "sdk/python/nc25_universal_ledger.py:restore_pairs:restore-pairs-interpolation#0",
     "sdk/python/nc25_universal_ledger.py:restore_pairs:restore-pairs-interpolation#1"
   ],
-  "emission_points_all": 764,
-  "emission_points_static": 714,
+  "emission_points_all": 766,
+  "emission_points_static": 716,
   "engine_refusal_codes": [
     "ACTION_DESCRIPTION",
     "ACTION_RESOURCE_IDS",
@@ -1573,6 +1573,7 @@
       "engine|STATE_ROLLBACK|test_contract_regressions.ContractRegressions.test_a_stored_snapshot_with_less_history_than_this_process_has_seen_is_refused@assertRaisesRegex",
       "engine|STATE_ROLLBACK|test_contract_regressions.ContractRegressions.test_state_restore_keeps_non_event_terminal_facts@assertRaisesRegex",
       "engine|STATE_SHAPE|test_contract_regressions.ContractRegressions.test_malformed_state_representation_on_reopen@assertEqual",
+      "engine|STATE_SHAPE|test_contract_regressions.ContractRegressions.test_request_identity_normalises_declared_hashes_only@assertRaisesRegex",
       "engine|STATE_SHAPE|test_contract_regressions.ContractRegressions.test_restore_holds_every_stored_record_to_the_form_it_was_written_in@assertRaisesRegex",
       "engine|STATE_SHAPE|test_contract_regressions.ContractRegressions.test_sqlite_public_reads_reload_latest_snapshot@assertRaisesRegex",
       "engine|STATE_STATUS|test_contract_regressions.ContractRegressions.test_sqlite_public_reads_reload_latest_snapshot@assertRaisesRegex",
@@ -2096,7 +2097,7 @@
     ],
     "foreign_translated_codes": [],
     "script_markers": {
-      "test_contract_conformance": "65/65",
+      "test_contract_conformance": "68/68",
       "test_safety_mutations": "51/51",
       "test_state_witness_mutations": "18/18"
     },
@@ -2114,7 +2115,7 @@
       "test_state_witness",
       "test_reader"
     ],
-    "unittest_test_count": 426,
+    "unittest_test_count": 434,
     "unwitnessed_bridge_codes": [],
     "unwitnessed_codes": [
       "OBSERVER_EXPORT_ENGINE",

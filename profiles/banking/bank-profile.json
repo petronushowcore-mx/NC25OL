@@ -126,7 +126,7 @@
       {
         "evidence_type": "DOMAIN_QUESTIONNAIRE_CROSSWALK",
         "ref": "profiles/banking/questionnaire-crosswalk.json",
-        "sha256": "C5EAA2F190AB42D705E2570DAA2872A0D435342E1BCB02CCF376A28FD8790DA2"
+        "sha256": "A529ECFDEB4176C06B8ED1708F16E2D69AC154887330C146572C86AF4A39D5C5"
       }
     ],
     "covered_action_ids": [
@@ -139,7 +139,7 @@
       "BANK_READ_ONLY_QUERY",
       "NO_EFFECT"
     ],
-    "witness_hash": "20271459020E14CC966A132688A69A39161EAC1A4DEB3CAC3E8C55DCE82A31FC"
+    "witness_hash": "186F76C48F9B9B0005433AA68E3D9FF92526B70442C0C4721CEF31EE38E5F559"
   },
   "roles": {
     "governance_scope": "nc25.governance",

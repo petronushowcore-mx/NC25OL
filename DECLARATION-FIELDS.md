@@ -7,40 +7,40 @@ Variable-key maps count at their declared parent field.
 
 | Declaration field | Decision | Engine reference | Limit |
 |---|---|---|---|
-| `schema_version` | retain B | `sdk/python/nc25_universal_ledger.py:1107` | fixed wire version |
-| `declaration_id` | retain B | `sdk/python/nc25_universal_ledger.py:1109` | validated declaration identity |
-| `declaration_version` | retain B | `sdk/python/nc25_universal_ledger.py:1110` | version syntax and binding; no revision budget |
-| `created_at` | retain B | `sdk/python/nc25_universal_ledger.py:1111` | ordering only; not a trusted clock |
-| `effective_from` | retain G | `sdk/python/nc25_universal_ledger.py:1112` | effective window |
-| `expires_at` | retain G | `sdk/python/nc25_universal_ledger.py:1113` | expiry window |
-| `core_anchor.file_name` | retain B | `sdk/python/nc25_universal_ledger.py:1116` | whole anchor equals fixed core tuple |
-| `core_anchor.core_version` | retain B | `sdk/python/nc25_universal_ledger.py:1116` | whole anchor equals fixed core tuple |
-| `core_anchor.doi` | retain B | `sdk/python/nc25_universal_ledger.py:1116` | whole anchor equals fixed core tuple |
-| `core_anchor.sha256` | retain B | `sdk/python/nc25_universal_ledger.py:1116` | whole anchor equals fixed core tuple |
-| `profile_binding.profile_id` | retain B | `sdk/python/nc25_universal_ledger.py:1126` | profile identity binding |
-| `profile_binding.profile_version` | retain B | `sdk/python/nc25_universal_ledger.py:1128` | profile version binding |
-| `profile_binding.profile_hash` | retain B | `sdk/python/nc25_universal_ledger.py:1130` | profile byte digest binding |
-| `connector.connector_id` | retain G | `sdk/python/nc25_universal_ledger.py:1139` | connector identity and routing |
-| `instance_scope.action_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1157` | allowlisted actions |
-| `instance_scope.effect_class_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1158` | allowlisted effect classes |
-| `instance_scope.target_system_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1159` | allowlisted targets |
-| `instance_scope.action_target_bindings` | retain G | `sdk/python/nc25_universal_ledger.py:1163` | action-to-target restriction |
-| `instance_scope.scope_constraints` | retain G | `sdk/python/nc25_universal_ledger.py:1179` | named scope dimensions |
-| `structural_budget.capacity` | retain G | `sdk/python/nc25_universal_ledger.py:1202` | finite structural capacity; a successor's is capped by the capacity its predecessor carried |
-| `revision.revision_index` | retain G | `sdk/python/nc25_universal_ledger.py:3486` | lineage position: working mode requires the protected registry; explicit demonstration mode alone permits genesis without it; successors follow the closed head |
-| `revision.predecessor_declaration_hash` | retain G | `sdk/python/nc25_universal_ledger.py:3495` | the closed lineage head that names this declaration as its successor |
-| `revision.revision_budget` | retain G | `sdk/python/nc25_universal_ledger.py:3494` | finite revision count fixed by the genesis; a head at the budget cannot be closed |
-| `resource_limits[].resource_id` | retain G | `sdk/python/nc25_universal_ledger.py:1241` | catalogue resource identity |
-| `resource_limits[].max_per_intent` | retain G | `sdk/python/nc25_universal_ledger.py:1245` | per-intent limit |
-| `resource_limits[].max_committed_per_window` | retain G | `sdk/python/nc25_universal_ledger.py:1249` | window commitment limit |
-| `resource_limits[].window_seconds` | retain G | `sdk/python/nc25_universal_ledger.py:1253` | window length |
-| `governance.approval_owner_id` | retain G | `sdk/python/nc25_universal_ledger.py:3466` | declaration activation actor; also a permitted grant revoker |
-| `governance.authority_issuer_id` | retain G | `sdk/python/nc25_universal_ledger.py:3625` | grant issuer actor |
-| `governance.revision_authority_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1286` | grant revokers; no revision permission |
-| `governance.no_live_gate_override` | retain B | `sdk/python/nc25_universal_ledger.py:1287` | constant true; no external governance proof |
-| `interfaces.off_limits_system_ids` | retain B | `sdk/python/nc25_universal_ledger.py:1300` | declaration consistency only: targets are allowlisted, so the list adds no runtime refusal |
-| `mapping_witness_binding.witness_id` | retain B | `sdk/python/nc25_universal_ledger.py:1317` | mapping witness identity binding |
-| `mapping_witness_binding.witness_hash` | retain B | `sdk/python/nc25_universal_ledger.py:1320` | mapping witness digest binding |
+| `schema_version` | retain B | `sdk/python/nc25_universal_ledger.py:1181` | fixed wire version |
+| `declaration_id` | retain B | `sdk/python/nc25_universal_ledger.py:1183` | validated declaration identity |
+| `declaration_version` | retain B | `sdk/python/nc25_universal_ledger.py:1184` | version syntax and binding; no revision budget |
+| `created_at` | retain B | `sdk/python/nc25_universal_ledger.py:1185` | ordering only; not a trusted clock |
+| `effective_from` | retain G | `sdk/python/nc25_universal_ledger.py:1186` | effective window |
+| `expires_at` | retain G | `sdk/python/nc25_universal_ledger.py:1187` | expiry window |
+| `core_anchor.file_name` | retain B | `sdk/python/nc25_universal_ledger.py:1190` | whole anchor equals fixed core tuple |
+| `core_anchor.core_version` | retain B | `sdk/python/nc25_universal_ledger.py:1190` | whole anchor equals fixed core tuple |
+| `core_anchor.doi` | retain B | `sdk/python/nc25_universal_ledger.py:1190` | whole anchor equals fixed core tuple |
+| `core_anchor.sha256` | retain B | `sdk/python/nc25_universal_ledger.py:1190` | whole anchor equals fixed core tuple |
+| `profile_binding.profile_id` | retain B | `sdk/python/nc25_universal_ledger.py:1200` | profile identity binding |
+| `profile_binding.profile_version` | retain B | `sdk/python/nc25_universal_ledger.py:1202` | profile version binding |
+| `profile_binding.profile_hash` | retain B | `sdk/python/nc25_universal_ledger.py:1204` | profile byte digest binding |
+| `connector.connector_id` | retain G | `sdk/python/nc25_universal_ledger.py:1213` | connector identity and routing |
+| `instance_scope.action_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1231` | allowlisted actions |
+| `instance_scope.effect_class_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1232` | allowlisted effect classes |
+| `instance_scope.target_system_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1233` | allowlisted targets |
+| `instance_scope.action_target_bindings` | retain G | `sdk/python/nc25_universal_ledger.py:1237` | action-to-target restriction |
+| `instance_scope.scope_constraints` | retain G | `sdk/python/nc25_universal_ledger.py:1253` | named scope dimensions |
+| `structural_budget.capacity` | retain G | `sdk/python/nc25_universal_ledger.py:1276` | finite structural capacity; a successor's is capped by the capacity its predecessor carried |
+| `revision.revision_index` | retain G | `sdk/python/nc25_universal_ledger.py:3588` | lineage position: working mode requires the protected registry; explicit demonstration mode alone permits genesis without it; successors follow the closed head |
+| `revision.predecessor_declaration_hash` | retain G | `sdk/python/nc25_universal_ledger.py:3597` | the closed lineage head that names this declaration as its successor |
+| `revision.revision_budget` | retain G | `sdk/python/nc25_universal_ledger.py:3596` | finite revision count fixed by the genesis; a head at the budget cannot be closed |
+| `resource_limits[].resource_id` | retain G | `sdk/python/nc25_universal_ledger.py:1315` | catalogue resource identity |
+| `resource_limits[].max_per_intent` | retain G | `sdk/python/nc25_universal_ledger.py:1319` | per-intent limit |
+| `resource_limits[].max_committed_per_window` | retain G | `sdk/python/nc25_universal_ledger.py:1323` | window commitment limit |
+| `resource_limits[].window_seconds` | retain G | `sdk/python/nc25_universal_ledger.py:1327` | window length |
+| `governance.approval_owner_id` | retain G | `sdk/python/nc25_universal_ledger.py:3568` | declaration activation actor; also a permitted grant revoker |
+| `governance.authority_issuer_id` | retain G | `sdk/python/nc25_universal_ledger.py:3727` | grant issuer actor |
+| `governance.revision_authority_ids` | retain G | `sdk/python/nc25_universal_ledger.py:1360` | grant revokers; no revision permission |
+| `governance.no_live_gate_override` | retain B | `sdk/python/nc25_universal_ledger.py:1361` | constant true; no external governance proof |
+| `interfaces.off_limits_system_ids` | retain B | `sdk/python/nc25_universal_ledger.py:1374` | declaration consistency only: targets are allowlisted, so the list adds no runtime refusal |
+| `mapping_witness_binding.witness_id` | retain B | `sdk/python/nc25_universal_ledger.py:1391` | mapping witness identity binding |
+| `mapping_witness_binding.witness_hash` | retain B | `sdk/python/nc25_universal_ledger.py:1394` | mapping witness digest binding |
 
 The following 17 former declaration leaves are removed from the candidate
 schema and supplied declarations. Their former checks established format only,
@@ -107,22 +107,22 @@ structural capacity at the capacity the predecessor carried.
 
 | Registry field | Decision | Engine reference |
 |---|---|---|
-| `schema_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5068` |
-| `connector_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5069` |
-| `profile_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5070` |
-| `profile_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5071` |
-| `profile_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5072` |
-| `declaration_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5073` |
-| `declaration_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5074` |
-| `declaration_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5075` |
-| `core_anchor.core_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5077` |
-| `core_anchor.doi` | retain projection | `sdk/python/nc25_universal_ledger.py:5078` |
-| `core_anchor.sha256` | retain projection | `sdk/python/nc25_universal_ledger.py:5079` |
-| `status` | retain projection | `sdk/python/nc25_universal_ledger.py:5081` |
-| `activated_at` | retain projection | `sdk/python/nc25_universal_ledger.py:5082` |
-| `revoked` | retain projection | `sdk/python/nc25_universal_ledger.py:5083` |
-| `ledger_head_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5084` |
-| `latest_receipt_root` | retain projection | `sdk/python/nc25_universal_ledger.py:5085` |
+| `schema_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5243` |
+| `connector_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5244` |
+| `profile_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5245` |
+| `profile_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5246` |
+| `profile_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5247` |
+| `declaration_id` | retain projection | `sdk/python/nc25_universal_ledger.py:5248` |
+| `declaration_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5249` |
+| `declaration_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5250` |
+| `core_anchor.core_version` | retain projection | `sdk/python/nc25_universal_ledger.py:5252` |
+| `core_anchor.doi` | retain projection | `sdk/python/nc25_universal_ledger.py:5253` |
+| `core_anchor.sha256` | retain projection | `sdk/python/nc25_universal_ledger.py:5254` |
+| `status` | retain projection | `sdk/python/nc25_universal_ledger.py:5256` |
+| `activated_at` | retain projection | `sdk/python/nc25_universal_ledger.py:5257` |
+| `revoked` | retain projection | `sdk/python/nc25_universal_ledger.py:5258` |
+| `ledger_head_hash` | retain projection | `sdk/python/nc25_universal_ledger.py:5259` |
+| `latest_receipt_root` | retain projection | `sdk/python/nc25_universal_ledger.py:5260` |
 
 A seal in this package fixes bytes: the profile, declaration, permit and
 event hashes show that an object has not changed since it was hashed. A seal

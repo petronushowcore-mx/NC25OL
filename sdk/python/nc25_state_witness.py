@@ -12,6 +12,7 @@ from contextlib import closing
 import hashlib
 import json
 import secrets
+import socketserver
 import sqlite3
 import urllib.request
 import urllib.error
@@ -215,7 +216,14 @@ def witness_server(address, store):
 
         def log_message(self, *args):
             pass
-    return ThreadingHTTPServer(address, Handler)
+
+    class Server(ThreadingHTTPServer):
+        def server_bind(self):
+            # The base class resolves the bound address back to a host name here. Where reverse
+            # lookup is slow (seen on hosted macOS) every start waited on it; the name is never used.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+    return Server(address, Handler)
 
 
 class ProtectedStateStore:
@@ -389,13 +397,16 @@ class ProtectedStateStore:
             return result
         finally:
             try:
+                # The engine is restored even when the rollback or close raises.
                 try:
-                    if db.in_transaction:
-                        db.rollback()
+                    try:
+                        if db.in_transaction:
+                            db.rollback()
+                    finally:
+                        db.close()
                 finally:
-                    db.close()
-                if before is not None:
-                    engine._permit_signer, engine._permit_verifiers = signer_before
-                    self._restore(engine, before)
+                    if before is not None:
+                        engine._permit_signer, engine._permit_verifiers = signer_before
+                        self._restore(engine, before)
             finally:
                 self.in_call = False

@@ -48,7 +48,7 @@
         "profile.mapping_witness.evidence_refs",
         "profile.registry_policy"
       ],
-      "connection_effect": "Defines immutable local evidence and a minimal hash-only shared projection."
+      "connection_effect": "Defines immutable local evidence and a minimal closed shared projection."
     },
     {
       "questionnaire_section": "6. Ownership and Change Control",

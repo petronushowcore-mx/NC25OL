@@ -468,6 +468,22 @@ def parse_utc(value: str) -> datetime:
         raise ContractViolation("INVALID_TIMESTAMP", _short_detail(value)) from exc
 
 
+def _permit_time_refusal(body: Mapping[str, Any], observed_at: datetime) -> str | None:
+    """The refusal a permit's time bounds give at an observation, or None.
+
+    An observation at or after `expires_at` finds the permit expired
+    (PERMIT_EXPIRED); one more than five seconds before `issued_at` precedes it
+    (EXECUTION_TIME_PRECEDES_PERMIT). The check before a send applies exactly
+    this, and a caller that reads its clock again immediately before the send
+    applies it to that reading.
+    """
+    if observed_at >= parse_utc(body["expires_at"]):
+        return "PERMIT_EXPIRED"
+    if parse_utc(body["issued_at"]) - observed_at > timedelta(seconds=5):
+        return "EXECUTION_TIME_PRECEDES_PERMIT"
+    return None
+
+
 def load_json(path: str | Path) -> dict[str, Any]:
     with Path(path).open("r", encoding="utf-8") as handle:
         value = json.load(handle)
@@ -563,8 +579,39 @@ DECLARED_HASH_FIELDS = frozenset(
     }
 )
 
+# The fields whose value is a map keyed by DATA: the scope dimensions a
+# declaration names, resource names and flag names. A key inside such a map is
+# not a schema field, so a scope dimension spelled like a field above does not
+# make its value a hash: the value keeps its case in the request identity, as
+# the scope check compares it. The schemas type none of these maps' values as a
+# SHA-256, and the same regression check compares this inventory against them.
+DATA_KEYED_FIELDS = frozenset(
+    {
+        "action_target_bindings",
+        "hard_block_flags",
+        "manual_review_flags",
+        "prerequisite_results",
+        "resource_claims",
+        "resource_debits",
+        "scope",
+        "scope_constraints",
+    }
+)
 
-def _normalize_declared_hash_case(value: Any, field: str | None = None) -> Any:
+# Passed down in place of a field name to everything inside a map keyed by data,
+# at any depth: no key below such a map names a field.
+_DATA_VALUE = object()
+
+# The version of the state this SDK writes. A state of version 2.0.0 was written under
+# the earlier identity rule, which also upper-cased a SHA-256 under a declared hash field
+# below a map in DATA_KEYED_FIELDS. Restored, every idempotency key it records is listed
+# in earlier_identity_keys, which each 2.1.0 state carries, so the mark stays with those
+# records and a key recorded later is not under it.
+STATE_VERSION = "2.1.0"
+STATE_VERSION_EARLIER_IDENTITY = "2.0.0"
+
+
+def _normalize_declared_hash_case(value: Any, field: Any = None) -> Any:
     """Upper-case the SHA-256 fields the schemas DECLARE, however deeply nested.
 
     This builds the replay identity of a request, and it honours the wire rule
@@ -580,6 +627,11 @@ def _normalize_declared_hash_case(value: Any, field: str | None = None) -> Any:
     been erased. The inventory is not a
     maintenance burden invented here - it is the schemas' own, and it is
     checked against them.
+
+    A field is known by its name as a schema property. The keys of a map named in
+    DATA_KEYED_FIELDS are data, not fields, so nothing inside such a map is
+    normalised: a scope dimension a declaration calls `payload_hash` keeps its
+    value's case, and two requests that differ only there are two requests.
     """
     # The value's real type, and the base `upper`: `isinstance` asks `__class__`, which a
     # caller's object can answer as it likes - measured through the bridge, an object that
@@ -592,8 +644,10 @@ def _normalize_declared_hash_case(value: Any, field: str | None = None) -> Any:
             return str.upper(value)
         return value
     if issubclass(kind, Mapping):
+        # A map keyed by data, and anything inside it, passes no field name down: its keys are not fields.
+        named = field is not _DATA_VALUE and field not in DATA_KEYED_FIELDS
         return {
-            key: _normalize_declared_hash_case(item, key)
+            key: _normalize_declared_hash_case(item, key if named else _DATA_VALUE)
             for key, item in value.items()
         }
     if issubclass(kind, (list, tuple)):
@@ -601,6 +655,26 @@ def _normalize_declared_hash_case(value: Any, field: str | None = None) -> Any:
         # holding a list of hashes is still normalised.
         return [_normalize_declared_hash_case(item, field) for item in value]
     return value
+
+
+def _earlier_rule_folds_data(value: Any, field: Any = None, below: bool = False) -> bool:
+    """Whether the identity rule of a 2.0.0 state upper-cased a value this rule keeps.
+
+    That rule read every key as a field name, those of the maps in DATA_KEYED_FIELDS
+    included, so it upper-cased a SHA-256 under a declared hash field below such a map,
+    at any depth. This rule keeps that value's case. A record of the earlier rule cannot
+    tell apart two requests that differ only there; a request without such a value is
+    treated alike by both rules.
+    """
+    kind = type(value)
+    if issubclass(kind, str):
+        return below and field in DECLARED_HASH_FIELDS and SHA256_RE.fullmatch(value) is not None
+    if issubclass(kind, Mapping):
+        inside = below or field in DATA_KEYED_FIELDS
+        return any(_earlier_rule_folds_data(item, key, inside) for key, item in value.items())
+    if issubclass(kind, (list, tuple)):
+        return any(_earlier_rule_folds_data(item, field, below) for item in value)
+    return False
 
 
 def _require_non_negative_int(value: Any, code: str) -> int:
@@ -1278,10 +1352,10 @@ def validate_declaration(
         },
         "GOVERNANCE",
     )
-    for key in {
+    for key in (
         "approval_owner_id",
         "authority_issuer_id",
-    }:
+    ):
         _require_identifier(governance[key], "GOVERNANCE_ID")
     _unique_ids(governance["revision_authority_ids"], "REVISION_AUTHORITIES")
     if governance["no_live_gate_override"] is not True:
@@ -2698,13 +2772,20 @@ def _state_locked(required_scope: str) -> Any:
                     rollback_state = None
                     return result
                 except BaseException:
-                    if connection.in_transaction:
-                        with store._translate():
-                            connection.rollback()
-                    if rollback_state is not None:
-                        self._restore_state(rollback_state)
-                        self._permit_signer = signer_rollback[0]
-                        self._permit_verifiers = dict(signer_rollback[1])
+                    # The in-memory state is restored even when the rollback itself
+                    # raises; that error then reaches the caller instead, unless the
+                    # restore or the closing of the connection raises after it.
+                    try:
+                        if connection.in_transaction:
+                            with store._translate():
+                                connection.rollback()
+                    finally:
+                        if rollback_state is not None:
+                            # The signer registry first, so the snapshot is checked
+                            # and filtered against the registry it was taken with.
+                            self._permit_signer = signer_rollback[0]
+                            self._permit_verifiers = dict(signer_rollback[1])
+                            self._restore_state(rollback_state)
                     raise
                 finally:
                     connection.close()
@@ -2838,6 +2919,9 @@ class UniversalConnectionLedger:
         self.permits: dict[str, PermitRecord] = {}
         self.decisions: dict[str, dict[str, Any]] = {}
         self.idempotency: dict[str, tuple[str, dict[str, Any]]] = {}
+        # Keys of the idempotency records the earlier identity rule computed: every key of
+        # a restored 2.0.0 state (STATE_VERSION_EARLIER_IDENTITY), and no key recorded since.
+        self._earlier_identity_keys: frozenset[str] = frozenset()
         self.execution_replays: dict[str, tuple[str, dict[str, Any]]] = {}
         self.structural_remaining = self.declaration["structural_budget"]["capacity"]
         self.committed_resources: list[tuple[datetime, dict[str, int]]] = []
@@ -2972,7 +3056,8 @@ class UniversalConnectionLedger:
 
     def _snapshot_state(self) -> dict[str, Any]:
         return {
-            "state_version": "2.0.0",
+            "state_version": STATE_VERSION,
+            "earlier_identity_keys": sorted(self._earlier_identity_keys),
             "profile_hash": self.profile_hash,
             "declaration_hash": self.declaration_hash,
             "permit_ttl_seconds": self.permit_ttl_seconds,
@@ -3149,8 +3234,13 @@ class UniversalConnectionLedger:
             "receipt_hashes",
             "ledger_events",
         }
+        # A 2.0.0 state predates the list of the keys the earlier identity rule recorded:
+        # all of its keys are such. A state of any other version carries the list.
+        earlier = isinstance(state, Mapping) and state.get("state_version") == STATE_VERSION_EARLIER_IDENTITY
+        if not earlier:
+            required.add("earlier_identity_keys")
         _require_exact_keys(state, required, "STATE_FIELDS")
-        if state["state_version"] != "2.0.0":
+        if state["state_version"] not in (STATE_VERSION, STATE_VERSION_EARLIER_IDENTITY):
             raise IntegrityViolation("STATE_VERSION")
         if state["profile_hash"] != self.profile_hash:
             raise IntegrityViolation("STATE_PROFILE_MISMATCH")
@@ -3309,6 +3399,16 @@ class UniversalConnectionLedger:
                 _check_stored_result(result)
             except ContractViolation as exc:
                 raise IntegrityViolation("STATE_IDEMPOTENCY_PAIR", f"result: {exc.detail}") from exc
+        if earlier:
+            earlier_keys = frozenset(idempotency)
+        else:
+            listed = state["earlier_identity_keys"]
+            # Written sorted and without repeats, and naming only keys the state records.
+            if type(listed) is not list or not all(
+                type(key) is str and key in idempotency for key in listed
+            ) or listed != sorted(set(listed)):
+                raise IntegrityViolation("STATE_SHAPE", "earlier_identity_keys")
+            earlier_keys = frozenset(listed)
         for key, (_, receipt) in execution_replays.items():
             try:
                 _check_receipt_fields(receipt, RECEIPT_FIELDS)
@@ -3356,6 +3456,7 @@ class UniversalConnectionLedger:
         self.permits = permits
         self.decisions = decisions
         self.idempotency = idempotency
+        self._earlier_identity_keys = earlier_keys
         self.execution_replays = execution_replays
         self.structural_remaining = state["structural_remaining"]
         self.committed_resources = committed_resources
@@ -3414,7 +3515,7 @@ class UniversalConnectionLedger:
         if not self.ledger.verify():
             raise IntegrityViolation("LEDGER_CHAIN_FAILURE")
 
-    def _assert_active(self, *, superseded_commit: bool = False) -> None:
+    def _assert_active(self, *, superseded_commit: bool = False) -> datetime:
         # A superseded declaration admits no new work. Only the commit of a permit
         # issued before the supersession is still accepted: its reservation was left
         # out of the capacity carried to the successor, so its debit stays here.
@@ -3429,6 +3530,7 @@ class UniversalConnectionLedger:
             < parse_utc(self.declaration["expires_at"])
         ):
             raise ContractViolation("DECLARATION_OUTSIDE_VALIDITY")
+        return now
 
     def _binding(self) -> dict[str, Any]:
         return {
@@ -3608,7 +3710,7 @@ class UniversalConnectionLedger:
         _require_exact_keys(grant, required, "AUTHORITY_GRANT_FIELDS")
         if grant["message_type"] != "authority_grant":
             raise ContractViolation("AUTHORITY_MESSAGE_TYPE")
-        for key in {"grant_id", "subject_id", "connector_id", "issued_by"}:
+        for key in ("grant_id", "subject_id", "connector_id", "issued_by"):
             _require_identifier(grant[key], "AUTHORITY_IDENTIFIER")
         if grant["connector_id"] != self.declaration["connector"]["connector_id"]:
             raise ContractViolation("AUTHORITY_CONNECTOR_MISMATCH")
@@ -3825,7 +3927,7 @@ class UniversalConnectionLedger:
             _require_version(binding[key], "INTENT_BINDING")
         for key in ("profile_hash", "declaration_hash"):
             _require_sha256(binding[key], "INTENT_BINDING")
-        for key in {
+        for key in (
             "intent_id",
             "idempotency_key",
             "connector_id",
@@ -3833,10 +3935,10 @@ class UniversalConnectionLedger:
             "authority_grant_id",
             "action_id",
             "target_system_id",
-        }:
+        ):
             _require_identifier(intent[key], "INTENT_IDENTIFIER")
         parse_utc(intent["received_at"])
-        for key in {"payload_hash", "history_summary_hash", "state_anchor_hash"}:
+        for key in ("payload_hash", "history_summary_hash", "state_anchor_hash"):
             _require_sha256(intent[key], "INTENT_HASH")
         scope = _require_mapping(intent["scope"], "INTENT_SCOPE")
         if not scope:
@@ -4123,7 +4225,10 @@ class UniversalConnectionLedger:
         if set(claims) != required_resources:
             return False, "RESOURCE_CLAIM_SET"
         effect = self._effects[action["effect_class_id"]]
-        for resource_id in required_resources:
+        # Ascending resource_id, the order of the commit-time window check: when checks of
+        # several resources fail, the first in this order names the refusal, so the reason
+        # an architect reads is the same under every hash seed.
+        for resource_id in sorted(required_resources):
             amount = claims[resource_id]
             resource = self._resources[resource_id]
             rule = resource["claim_rule"]
@@ -4269,7 +4374,8 @@ class UniversalConnectionLedger:
         # request and must replay rather than conflict. Fields the schemas
         # type as identifiers - the idempotency key and the requester among
         # them - are case-sensitive and stay out of that equivalence, so two
-        # different principals never share one identity. Normalizing a copy
+        # different principals never share one identity; so are the scope
+        # values, whatever their dimensions are called. Normalizing a copy
         # leaves the intent itself untouched for the permit body.
         submitted_request_hash = sha256_hex(
             _normalize_declared_hash_case(
@@ -4283,7 +4389,16 @@ class UniversalConnectionLedger:
         idempotency_key = intent["idempotency_key"]
         if idempotency_key in self.idempotency:
             old_submitted_hash, old_result = self.idempotency[idempotency_key]
-            if old_submitted_hash != submitted_request_hash:
+            # A record of the earlier identity rule cannot tell apart requests that differ
+            # only in the case of a hash under a hash-named key below a map keyed by data:
+            # that rule folded it. On such a key, such a request is a conflict, never the
+            # stored decision; any other is treated alike by both rules and compares as it did.
+            if old_submitted_hash != submitted_request_hash or (
+                idempotency_key in self._earlier_identity_keys
+                and _earlier_rule_folds_data(
+                    {"intent": dict(intent), "evidence_bundle": dict(evidence_bundle)}
+                )
+            ):
                 raise ContractViolation("IDEMPOTENCY_CONFLICT")
             if old_result["disposition"] == "ALLOW":
                 permit_hash = old_result["permit_hash"]
@@ -4909,22 +5024,78 @@ class UniversalConnectionLedger:
             "invalidated_reason": record.invalidated_reason,
         }
 
+    def _transport_retry_refusal(self, record: PermitRecord, state_anchor_hash: str) -> str | None:
+        observed_at = self._assert_active()
+        if record.consumed:
+            return "PERMIT_ALREADY_CONSUMED"
+        if record.invalidated_reason:
+            return record.invalidated_reason
+        if not record.reservation_active:
+            return "RESERVATION_INACTIVE"
+        _, authority_failure = self._grant_validity(record.body["authority_grant_id"], observed_at)
+        if authority_failure is not None:
+            return authority_failure
+        time_refusal = _permit_time_refusal(record.body, observed_at)
+        if time_refusal is not None:
+            return time_refusal
+        if type(state_anchor_hash) is not str:
+            return "STATE_ANCHOR_CHANGED"
+        try:
+            anchor = _require_sha256(state_anchor_hash, "STATE_ANCHOR_CHANGED")
+        except ContractViolation as error:
+            return error.code
+        return "STATE_ANCHOR_CHANGED" if anchor != record.body["state_anchor_hash"] else None
+
     @_state_read_locked(ROLE_ARCHITECT)
     def architect_permit_verification(
         self,
         permit_hash: str,
         actor_scope: str | None = None,
+        *,
+        state_anchor_hash: str | None = None,
     ) -> dict[str, Any]:
-        """Report, changing nothing, whether this engine can verify the permit's seal.
+        """Verify the permit seal without changing state.
+
+        With a state anchor, also require a live reservation for that anchor before
+        a new effect. After the permit lookup and the seal checks, the declaration
+        is checked before the anchored checks: one that is not active, is superseded
+        or is outside its validity raises ContractViolation, for a consumed permit
+        too. The commit differs on two points: a commit for a consumed permit
+        is answered before any declaration check, with its stored receipt for
+        the saved request and EXECUTION_REPLAY_CONFLICT for another, and a
+        superseded declaration does not by itself refuse
+        the commit of a permit issued before the supersession. When the declaration
+        passes, a consumed or invalidated permit, an inactive reservation, an invalid
+        grant, an expired permit, an observation more than five seconds before issue,
+        or another anchor returns verified=False and its reason. The read does not
+        reserve a remote effect.
+
+        The issue-time check here compares the Ledger's own observation time with
+        `issued_at`, with five seconds of tolerance. A commit compares its request's
+        `committed_at` instead, which may itself run up to five seconds ahead of the
+        Ledger clock, so a commit can be admitted at an observation where this check
+        refuses. While the clock does not step back, a commit stamped at the
+        observation this check admitted meets the commit's bound. The check admits
+        a send; it does not admit the commit that follows. A positive answer has
+        the same form with and without an anchor and does not name the check that
+        ran; a caller that keeps it as evidence of a live reservation keeps the
+        anchor it passed and the time it asked.
 
         These are the two checks `commit_execution` makes after its liveness checks: the
         body against its hash, and the signature through the verifier registry. A caller
-        about to cause an external effect for a permit asks here first, so a permit this
-        engine cannot verify - a key it does not hold after a restart whose rotation
-        ceremony was not replayed, a signature that fails - is refused before the effect
-        and not discovered by the commit that follows it. Refuses with the codes the
-        commit would: PERMIT_UNKNOWN, PERMIT_HASH_FAILURE, PERMIT_SIGNATURE_ENVELOPE,
-        PERMIT_KEY_REVOKED, PERMIT_KEY_UNKNOWN and PERMIT_SIGNATURE_FAILURE.
+        that asks here before it causes an external effect for a permit learns of a
+        permit this engine cannot verify - a key it does not hold after a restart whose
+        rotation ceremony was not replayed, a signature that fails - before that effect,
+        not from the commit that follows it. Refuses with the codes the commit uses for
+        the lookup and these checks: PERMIT_UNKNOWN, PERMIT_HASH_FAILURE,
+        PERMIT_SIGNATURE_ENVELOPE, PERMIT_KEY_REVOKED, PERMIT_KEY_UNKNOWN and
+        PERMIT_SIGNATURE_FAILURE. It makes them first, before the declaration and the
+        permit's lifecycle state, so the two answers differ for a permit that one of the
+        commit's earlier checks settles first: a consumed, invalidated or expired permit,
+        one whose reservation is inactive or whose grant fails, or one met while the
+        declaration is not active or is outside its validity, when its seal also fails;
+        and an unknown permit while the declaration is not active or is outside its
+        validity.
         """
         self._assert_integrity()
         record = self.permits.get(_require_sha256(permit_hash, "PERMIT_HASH"))
@@ -4933,6 +5104,10 @@ class UniversalConnectionLedger:
         if sha256_hex(record.body) != record.permit_hash:
             raise IntegrityViolation("PERMIT_HASH_FAILURE")
         self._verify_permit_signature(record)
+        if state_anchor_hash is not None:
+            reason = self._transport_retry_refusal(record, state_anchor_hash)
+            if reason is not None:
+                return {"permit_hash": record.permit_hash, "verified": False, "reason": reason}
         return {"permit_hash": record.permit_hash, "verified": True}
 
     @_state_read_locked(ROLE_ARCHITECT)

@@ -1,4 +1,4 @@
-# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.13.01
+# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.13.02
 
 **Explicit admission. Single-use permits. Recorded execution.**
 
@@ -89,6 +89,10 @@ and the full suite, continue with [Getting started](#getting-started) and the
 [integration path](#integration-path).
 
 ---
+
+## Task handoff example
+
+The [task handoff example](examples/task_handoff/README.md) uses the SDK to delegate a content-bound capsule, commit its delivery, and return a result.
 
 ## Local document-release example
 
@@ -420,8 +424,9 @@ against trusted time.
 - `tests/test_otcs_bridge.py` — authority-boundary, idempotency, and crash-seam regressions.
 - `tests/` — behavior, semantic contradiction, deliberate-break, contract
   conformance, contract regression, failure-surface ratchet, and package
-  verification checks. The behavioral suite runs in full against all three
-  shipped profiles, so portability is exercised by every test rather than claimed.
+  verification checks. The behavioral suite runs in full against the banking,
+  document-release, and OTCS registry profiles. The task-handoff profile runs
+  through its own unit tests, quickstart and mutations in the example checks.
 - `tools/` — deterministic builders for the specification document, its review
   projection, the package manifest, the acceptance report, and the review
   bundle, plus the failure-surface ratchet.
@@ -441,22 +446,30 @@ against trusted time.
 - The evaluator computes a binary conjunction:
   `structural_gate AND effect_gate`.
 
-`effect_gate` is the effect-conditioned domain-resource admissibility gate. It validates the declared effect's resource claim against the active domain profile; it does not execute or simulate the external effect.
+`effect_gate` is the effect-conditioned domain-resource admissibility gate. It validates the declared effect's resource claim against the active domain profile; it does not execute or simulate the external effect. The gate takes the claimed resources in ascending `resource_id` order and checks each one's claim rule, per-intent limit and window in turn, so when several fail, the first failure in that order is the recorded reason, the same in every run.
 - Gate geometry, margins, sub-verdicts, reason vectors, and retained statistics
   never enter operator selection.
 
 The operator `message_code` is fixed by disposition:
 `ALLOW` -> `EXECUTION_AUTHORIZED`, `REFUSAL` -> `EXECUTION_DENIED`, and
 `MANUAL_REVIEW` -> `HUMAN_REVIEW_REQUIRED`. It never identifies the failed
-gate or limit. The
-disposition itself is an unavoidable one-bit decision channel; a production
+gate or limit. Whether
+a request is executable is an unavoidable one-bit decision channel, and the
+disposition itself takes three values; a production
 adapter MUST rate-limit distinct probes per connector and alert on systematic
 boundary-seeking sequences. The SDK exposes this closed set as the immutable
 `PUBLIC_MESSAGE_CODES`; observer projection fails closed on any code outside it.
-Read across time the channel carries more than one bit per request: the
-structural budget is never restored within a declaration while resource windows
-age out, so one ordinary resubmission after `window_seconds` tells a structural
-refusal from a window refusal. The rate limit and the alerting therefore cover
+Read across time, the answers tell more than whether each request was
+executable: debits against the structural budget are never restored within a
+declaration while resource windows age out, so, other conditions unchanged, one
+new request after `window_seconds` can tell a window refusal from a refusal by
+the debited structural budget. Active reservations also count at the structural
+gate and are freed when their permits expire or are invalidated, so a structural
+refusal that they caused can give the same picture. An exact replay of a refused
+request returns its original refusal without a new evaluation, so after a
+refusal only a new request obtains a fresh evaluation; an exact replay of an
+allowed request can still show the lifecycle state of its permit. The rate
+limit and the alerting therefore cover
 resubmissions as well as distinct probes, and window parameters must be treated
 as known to the connector. Commit refusals reach the executor with their codes,
 including `RESOURCE_WINDOW_LIMIT` and `STATE_ANCHOR_CHANGED`, which name a gate;
@@ -476,15 +489,18 @@ operator's response time independent of the stage that decided.
   fixtures and are rebound in place when the package changes them: their hashes
   change under the same version. The version rule binds approved production
   profiles and declarations.
-- A permit is state-bound, reservation-bound, and debited at most once; its configured TTL cannot exceed 900 seconds, its expiry is capped by the authority grant and declaration, and the sealed `ttl_seconds` is that effective lifetime, so `issued_at + ttl_seconds` equals `expires_at` to the second. After a successful commit, an exact retry of the same execution request returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work. A state-anchor mismatch invalidates the permit and releases its reservation, so returning to the old anchor cannot revive it. The engine compares the anchor the executor presents with the anchor sealed in the permit; it has no view of the downstream state and never retires an anchor after a commit, so two permits issued for one anchor can both commit and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. In the shipped integrations the executor derives both sides of the comparison from one value, so `STATE_ANCHOR_CHANGED` cannot arise there. `intent_id` is not required to be unique: the idempotency key is the request identity, the same `intent_id` can be authorized and executed under different keys, and an evidence bundle binds to its intent only by that identifier. The reference engine restores its pre-call ledger, debit, permit, receipt, and replay state if an in-process exception interrupts commit, except for the four commit refusals that invalidate the permit on purpose (an `AUTHORITY_*` grant failure, `PERMIT_EXPIRED`, `STATE_ANCHOR_CHANGED`, and `RESOURCE_WINDOW_LIMIT`): they keep the invalidation, and a later commit with that permit is refused with the same code.
+- A permit is state-bound, reservation-bound, and debited at most once; its configured TTL cannot exceed 900 seconds, its expiry is capped by the authority grant and declaration, and the sealed `ttl_seconds` is that effective lifetime rounded up to whole seconds and never below one, so `issued_at + ttl_seconds` can exceed `expires_at` by less than one second and `expires_at` is the exact cutoff. After a successful commit, an exact retry of the same execution request returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work. A state-anchor mismatch invalidates the permit and releases its reservation, so returning to the old anchor cannot revive it. The engine compares the anchor the executor presents with the anchor sealed in the permit; it has no view of the downstream state and never retires an anchor after a commit, so two permits issued for one anchor can both commit and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. Apart from the task-handoff example, the shipped integrations derive both sides of the comparison from one value, so `STATE_ANCHOR_CHANGED` cannot arise in them. A commit that reaches this comparison with a different anchor is refused with `STATE_ANCHOR_CHANGED`; an earlier check, such as permit expiry, can refuse it first with its own code. The task-handoff example presents its current task head when it builds a commit request, so a request it builds after another committed handoff has replaced that head is refused, with `STATE_ANCHOR_CHANGED` when the commit reaches the comparison. Event times and the receipt field `recorded_at` have one grammar: `YYYY-MM-DDTHH:MM:SSZ` when the microsecond is zero, otherwise `YYYY-MM-DDTHH:MM:SS.ffffffZ` with exactly six fraction digits; both forms are UTC, so compare parsed instants, not text. `intent_id` is not required to be unique: the idempotency key is the request identity, the same `intent_id` can be authorized and executed under different keys, and an evidence bundle binds to its intent only by that identifier. The reference engine restores its pre-call ledger, debit, permit, receipt, and replay state if an in-process exception interrupts commit, except for the four commit refusals that invalidate the permit on purpose (an `AUTHORITY_*` grant failure, `PERMIT_EXPIRED`, `STATE_ANCHOR_CHANGED`, and `RESOURCE_WINDOW_LIMIT`): they keep the invalidation, and a later commit with that permit is refused with the same code.
 - Revocation before commit invalidates outstanding permits for the grant.
 - After binding, authority, action, declared action-target pairing, effect, target, and scope authorization,
   structurally valid negative evidence (INVALID, REVOKED, or EXPIRED)
   yields a recorded pre-gate refusal; malformed submitted evidence remains a
   contract error with no business decision. Invalid authoritative resolver
   output instead produces a recorded generic refusal.
-- Local evidence may be complete, but a shared registry stores hashes, status,
-  revocation, and receipt roots only.
+- Local evidence may be complete. The shared registry uses a closed projection
+  with schema and connector identification, profile and declaration identifiers
+  and versions, the core anchor, activation time, hashes, status, revocation
+  and receipt roots. The `HASH_ONLY` policy label excludes raw intent and
+  evidence bodies.
 - Observer output is an out-of-band, non-mutating projection, uses the same
   disposition-bound public message codes as the operator surface, and is not
   an authority principal. The draft observer export is the exception to the
@@ -773,8 +789,9 @@ relative path and, finding it there, runs the same checks in source mode
 
 ## Repository
 
-- `.github/workflows/ci.yml` runs the acceptance suite and the review-bundle
-  build, adapter schema-ingress checks and mutations, independent-reader
+- `.github/workflows/ci.yml` records each cell's interpreter and runs the
+  acceptance suite and the review-bundle build, adapter schema-ingress checks
+  and mutations, independent-reader
   JSON-refusal mutations, plus local example checks and source mutations, on pushes to
   `main` and `release/**`, and on pull requests targeting
   `main` or `release/**`; the badge above reports
@@ -837,7 +854,7 @@ Registry lookup is selector-bound. `registry_record` requires the exact connecto
 
 ## Reproducible release evidence
 
-The canonical acceptance command is `python -B tests/run_acceptance.py`; `python` must resolve to a supported interpreter. Supported versions are Python 3.11, 3.12 and 3.14 — the three the continuous-integration matrix runs; the dependency lock was generated on 3.12, and its hashes also cover the 3.14 wheels. The command blocks below use the equivalent Windows launcher form `py -3 -B`.
+The canonical acceptance command is `python -B tests/run_acceptance.py`; `python` must resolve to a supported interpreter. Supported versions are Python 3.11, 3.12 and 3.14 — the three the continuous-integration matrix runs on Linux x86_64 and ARM64, Windows x64, Windows on ARM and macOS ARM64; the dependency lock was generated on 3.12, and its hashes also cover the 3.14 wheels. On Windows on ARM the matrix uses an x64 interpreter under emulation, because the locked cryptography release publishes no win_arm64 wheel. The command blocks below use the equivalent Windows launcher form `py -3 -B`.
 
 After any intentional package or specification change, rebuild the specification document first; its acceptance numbers and version are derived from the executable suites and `SOURCE-MANIFEST.json` at build time:
 

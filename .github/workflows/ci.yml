@@ -12,18 +12,34 @@ permissions:
 
 jobs:
   acceptance:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        # Linux x86_64 and ARM64, Windows x64, Windows on ARM and macOS ARM64.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
         python-version: ["3.11", "3.12", "3.14"]
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
+      # On Windows on ARM the interpreter is x64 under emulation: the pinned cryptography
+      # release publishes no win_arm64 wheel, and building it from source is not a supported path.
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.os == 'windows-11-arm' && 'x64' || '' }}
+
+      # Each cell records the commit it checked out, and then the interpreter it runs:
+      # its version, build platform and machine, the runner's architecture and the
+      # optimization level.
+      - name: Record the checkout
+        shell: bash
+        run: echo "CI_CHECKOUT head=$(git rev-parse HEAD)"
+      - name: Record the interpreter
+        shell: bash
+        run: python -c "import os, platform, sys, sysconfig; print('CI_RUNTIME python=%d.%d.%d platform=%s machine=%s runner_arch=%s optimize=%d' % (*sys.version_info[:3], sysconfig.get_platform(), platform.machine(), os.environ.get('RUNNER_ARCH', ''), sys.flags.optimize))"
 
       - name: Install pinned dependencies
         run: python -m pip install --require-hashes -r requirements-lock.txt

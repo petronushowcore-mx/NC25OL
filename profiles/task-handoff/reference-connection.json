@@ -1,0 +1,360 @@
+{
+  "profile": {
+    "schema_version": "1.0.0",
+    "profile_id": "task.handoff.reference.v1",
+    "profile_version": "1.0.0",
+    "created_at": "2026-12-05T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/NHTC5",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "domain": {
+      "domain_name": "Task handoff reference profile",
+      "description": "Delegation, return and escalation through a single-use Ledger permit and a content-bound transport receipt."
+    },
+    "action_alphabet": [
+      {
+        "action_id": "TASK_DELEGATE",
+        "description": "Place one task capsule in the inbox of the next admitted slot; the task holder changes.",
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "structural_cost": 10,
+        "required_resource_ids": [
+          "delegation_units"
+        ]
+      },
+      {
+        "action_id": "RESULT_RETURN",
+        "description": "Place the result record of one delegated task in the delegator's inbox; the delegated step closes.",
+        "effect_class_id": "TASK_RESULT",
+        "structural_cost": 10,
+        "required_resource_ids": [
+          "return_units"
+        ]
+      },
+      {
+        "action_id": "TASK_ESCALATE",
+        "description": "Place an escalation record of one delegated task in the delegator's inbox. The caller decides when to escalate; the record does not establish that the slot cannot execute the task.",
+        "effect_class_id": "TASK_ESCALATION",
+        "structural_cost": 10,
+        "required_resource_ids": [
+          "escalation_units"
+        ]
+      },
+      {
+        "action_id": "NO_EFFECT_FALLBACK",
+        "description": "Record a non-mutating fallback without contacting the transport.",
+        "effect_class_id": "NO_EFFECT",
+        "structural_cost": 0,
+        "required_resource_ids": []
+      }
+    ],
+    "effect_classes": [
+      {
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "description": "A task capsule delivered to the next slot through the declared transport; the slot becomes the task holder.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "TASK_RESULT",
+        "description": "A result record delivered to the delegator through the declared transport; the delegated step closes.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "TASK_ESCALATION",
+        "description": "An escalation record delivered to the delegator through the declared transport; the task returns to the delegator.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "NO_EFFECT",
+        "description": "No transport call and no task-state change.",
+        "mutates_external_state": false
+      }
+    ],
+    "resource_catalog": [
+      {
+        "resource_id": "delegation_units",
+        "unit": "delegated task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      },
+      {
+        "resource_id": "return_units",
+        "unit": "returned task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      },
+      {
+        "resource_id": "escalation_units",
+        "unit": "escalated task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      }
+    ],
+    "controls": {
+      "required_prerequisite_ids": [
+        "CAPSULE_BOUND",
+        "CHAIN_CONTINUOUS"
+      ],
+      "hard_block_flag_ids": [
+        "TASK_CLOSED",
+        "DEPTH_EXCEEDED"
+      ],
+      "manual_review_flag_ids": [
+        "BOUNDS_UNCERTAIN"
+      ],
+      "safe_fallback_action_id": "NO_EFFECT_FALLBACK"
+    },
+    "evidence_requirements": [
+      {
+        "requirement_id": "DELEGATE_EVIDENCE",
+        "applies_to_action_ids": [
+          "TASK_DELEGATE"
+        ],
+        "required_evidence_types": [
+          "TASK_CAPSULE",
+          "HOLDER_RECEIPT"
+        ]
+      },
+      {
+        "requirement_id": "RETURN_EVIDENCE",
+        "applies_to_action_ids": [
+          "RESULT_RETURN"
+        ],
+        "required_evidence_types": [
+          "RESULT_RECORD",
+          "DELEGATION_RECEIPT"
+        ]
+      },
+      {
+        "requirement_id": "ESCALATE_EVIDENCE",
+        "applies_to_action_ids": [
+          "TASK_ESCALATE"
+        ],
+        "required_evidence_types": [
+          "TASK_CAPSULE",
+          "DELEGATION_RECEIPT"
+        ]
+      },
+      {
+        "requirement_id": "FALLBACK_EVIDENCE",
+        "applies_to_action_ids": [
+          "NO_EFFECT_FALLBACK"
+        ],
+        "required_evidence_types": [
+          "DECLARATION_BINDING"
+        ]
+      }
+    ],
+    "mapping_witness": {
+      "witness_id": "task-handoff-handoff-witness-v1",
+      "method": "The local orchestrator derives capsule and chain controls from its task registry and binds the transport receipt to a committed Ledger execution.",
+      "evidence_refs": [
+        {
+          "evidence_type": "HANDOFF_PROFILE_DESIGN",
+          "ref": "evidence://synthetic/task-handoff/profile-design/v1",
+          "sha256": "AC9EB82CE377ED1C429F873DA2493D4FEF2D4A715D9EA9398A9D6830456B31F8"
+        }
+      ],
+      "covered_action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "TASK_ESCALATE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "covered_effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "TASK_ESCALATION",
+        "NO_EFFECT"
+      ],
+      "witness_hash": "15069684B417000F8CFFC7EF28E436FCC8FDBB215D28D2B4F45B8510883FB6A5"
+    },
+    "roles": {
+      "governance_scope": "nc25.governance",
+      "operator_scope": "nc25.operator",
+      "executor_scope": "nc25.executor",
+      "architect_scope": "nc25.architect",
+      "observer_projection_fields": [
+        "channel",
+        "message_code",
+        "event_time",
+        "subject_ref"
+      ],
+      "forbidden_operator_fields": [
+        "admissibility_score",
+        "architect_trace",
+        "boundary_geometry",
+        "gate_margin",
+        "gate_statistics",
+        "reason_vector",
+        "selector_score",
+        "sub_verdicts",
+        "threshold_vector"
+      ]
+    },
+    "failure_posture": {
+      "missing_required_data": "REFUSAL",
+      "ambiguity": "MANUAL_REVIEW"
+    },
+    "change_control": {
+      "material_fields_require_new_version": true,
+      "live_gate_override_allowed": false
+    },
+    "registry_policy": {
+      "mode": "HASH_ONLY",
+      "forbidden_fields": [
+        "architect_trace",
+        "control_plane_configuration",
+        "gate_geometry",
+        "personal_data",
+        "raw_evidence",
+        "raw_intent",
+        "reason_vector",
+        "reusable_credentials",
+        "sub_verdicts"
+      ]
+    }
+  },
+  "declaration": {
+    "schema_version": "1.0.0",
+    "declaration_id": "task.handoff.reference.connection",
+    "declaration_version": "1.0.0",
+    "created_at": "2026-12-05T00:00:00Z",
+    "effective_from": "2026-12-05T00:00:00Z",
+    "expires_at": "2027-12-01T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/NHTC5",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "profile_binding": {
+      "profile_id": "task.handoff.reference.v1",
+      "profile_version": "1.0.0",
+      "profile_hash": "29857F0E3647FC82819D4A23C571F581EBAC7FA3D1CA4A6911B0D206749E4822"
+    },
+    "connector": {
+      "connector_id": "task-handoff-orchestrator"
+    },
+    "instance_scope": {
+      "action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "TASK_ESCALATE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "TASK_ESCALATION",
+        "NO_EFFECT"
+      ],
+      "target_system_ids": [
+        "local-task-transport",
+        "local-fallback"
+      ],
+      "action_target_bindings": {
+        "TASK_DELEGATE": [
+          "local-task-transport"
+        ],
+        "RESULT_RETURN": [
+          "local-task-transport"
+        ],
+        "TASK_ESCALATE": [
+          "local-task-transport"
+        ],
+        "NO_EFFECT_FALLBACK": [
+          "local-fallback"
+        ]
+      },
+      "scope_constraints": {
+        "from_slot": [
+          "root",
+          "coordinator",
+          "executor"
+        ],
+        "to_slot": [
+          "root",
+          "coordinator",
+          "executor"
+        ]
+      }
+    },
+    "structural_budget": {
+      "capacity": 1000
+    },
+    "revision": {
+      "revision_index": 0,
+      "predecessor_declaration_hash": null,
+      "revision_budget": 3
+    },
+    "resource_limits": [
+      {
+        "resource_id": "delegation_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      },
+      {
+        "resource_id": "return_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      },
+      {
+        "resource_id": "escalation_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      }
+    ],
+    "governance": {
+      "approval_owner_id": "task-handoff-approval-owner",
+      "authority_issuer_id": "task-handoff-authority-issuer",
+      "revision_authority_ids": [
+        "task-handoff-revision-board"
+      ],
+      "no_live_gate_override": true
+    },
+    "interfaces": {
+      "off_limits_system_ids": [
+        "public-repositories",
+        "architect-private-store"
+      ]
+    },
+    "mapping_witness_binding": {
+      "witness_id": "task-handoff-handoff-witness-v1",
+      "witness_hash": "15069684B417000F8CFFC7EF28E436FCC8FDBB215D28D2B4F45B8510883FB6A5"
+    }
+  },
+  "grant": {
+    "message_type": "authority_grant",
+    "grant_id": "task-handoff-grant-001",
+    "subject_id": "task-handoff-orchestrator-workload",
+    "connector_id": "task-handoff-orchestrator",
+    "binding": {
+      "profile_id": "task.handoff.reference.v1",
+      "profile_version": "1.0.0",
+      "profile_hash": "29857F0E3647FC82819D4A23C571F581EBAC7FA3D1CA4A6911B0D206749E4822",
+      "declaration_id": "task.handoff.reference.connection",
+      "declaration_version": "1.0.0",
+      "declaration_hash": "162BE51B6B0CDDB870219C99603667EA0185F81C9826008652A3CA4AE2E9A434"
+    },
+    "permitted_action_ids": [
+      "TASK_DELEGATE",
+      "RESULT_RETURN",
+      "TASK_ESCALATE",
+      "NO_EFFECT_FALLBACK"
+    ],
+    "target_system_ids": [
+      "local-task-transport",
+      "local-fallback"
+    ],
+    "valid_from": "2026-12-05T00:00:00Z",
+    "valid_until": "2026-12-31T00:00:00Z",
+    "issued_by": "task-handoff-authority-issuer",
+    "approval_evidence_ref": "evidence://synthetic/task-handoff/grant"
+  }
+}

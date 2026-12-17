@@ -33,6 +33,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 from nc25_universal_ledger import (  # noqa: E402
     ContractViolation,
+    STATE_VERSION,
+    STATE_VERSION_EARLIER_IDENTITY,
+    _earlier_rule_folds_data,
     _normalize_declared_hash_case,
     Ed25519DetachedSigner,
     HmacDetachedSigner,
@@ -47,6 +50,7 @@ from nc25_universal_ledger import (  # noqa: E402
     SQLiteStateStore,
     sha256_hex,
     UniversalConnectionLedger,
+    DATA_KEYED_FIELDS,
     DECLARED_HASH_FIELDS,
     bind_fixture,
     canonical_json,
@@ -349,6 +353,611 @@ def _nested_list(levels: int) -> list:
     return value
 
 
+_SET_ANNOTATIONS = {"set", "frozenset", "Set", "FrozenSet", "AbstractSet"}
+_SET_OPERATORS = (ast.Sub, ast.BitOr, ast.BitAnd, ast.BitXor)
+_SET_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def unordered_set_orderings(source: str | dict[str, str]) -> list[str]:
+    """Follow explicit set values through the audited Python source.
+
+    An unknown consumer is a finding, including a call across an unresolved boundary.
+    A comparison is accepted as a consumer: a set that a comparison hands to a
+    user-defined __eq__ or __contains__ is outside the analysis. Only overrides
+    defined on a derived class are followed; a method that a subclass receives
+    from another base class, such as a mixin, is outside the analysis too.
+    A shape is a path to the set inside lists, tuples or mapping values. Analysis
+    unions all assignments in a lexical scope. It can therefore ask for review of
+    a harmless use. The checks cover literal field lookups and flag unproved
+    consumers. Types supplied only by external callers are outside the analysis.
+    Ordinary imports between the supplied modules
+    are resolved together. Dynamic code loading and monkey-patching cannot be
+    inferred from the source text.
+    """
+    single = isinstance(source, str)
+    texts = {"": source} if single else source
+    file_trees = {name: ast.parse(text) for name, text in texts.items()}
+    module_names = {tree: name for name, tree in file_trees.items()}
+    modules = {name.removesuffix(".__init__"): tree for name, tree in file_trees.items()}
+    if len(modules) != len(file_trees):
+        return ["unresolved module/package name collision"]
+    parent, scope, module = {}, {}, {}
+    bindings, functions, imports, loads, returns, fields = {}, {}, {}, {}, {}, {}
+    all_nodes = []
+    rebound = set()
+    comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    scope_types = (*_SET_FUNCTIONS, ast.Lambda, ast.ClassDef, *comprehensions)
+    enclosing_scopes = {}
+
+    def index(node, owner, root):
+        all_nodes.append(node)
+        scope[node], module[node] = owner, root
+        if isinstance(node, (*_SET_FUNCTIONS, ast.ClassDef)):
+            bindings[owner].add(node.name)
+            if (owner, node.name) in functions:
+                rebound.add((owner, node.name))
+            functions[owner, node.name] = node
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings[owner].add(node.id)
+            rebound.add((owner, node.id))
+        elif isinstance(node, ast.arg):
+            bindings[owner].add(node.arg)
+        elif isinstance(node, ast.Import):
+            for entry in node.names:
+                key = (owner, entry.asname or entry.name.split(".")[0])
+                imports[key] = (entry.name if entry.asname else key[1], "")
+                bindings[owner].add(key[1])
+        elif isinstance(node, ast.ImportFrom):
+            for entry in node.names:
+                key = (owner, entry.asname or entry.name)
+                package = module_names[root].split(".")[:-1]
+                if node.level > len(package):
+                    owner_module = None
+                elif node.level:
+                    parts = package[:len(package) + 1 - node.level]
+                    owner_module = ".".join(parts + ([node.module] if node.module else []))
+                else:
+                    owner_module = node.module
+                imports[key] = (owner_module, entry.name)
+                bindings[owner].add(key[1])
+        if isinstance(node, comprehensions):
+            enclosing_scopes[node.generators[0].iter] = owner
+        elif isinstance(node, ast.NamedExpr):
+            # A walrus in a comprehension binds in the containing non-comprehension scope.
+            binding_owner = owner
+            while isinstance(binding_owner, comprehensions):
+                binding_owner = scope[binding_owner]
+            enclosing_scopes[node.target] = binding_owner
+        elif isinstance(node, (*_SET_FUNCTIONS, ast.Lambda)):
+            # Defaults and decorators are evaluated where the function is defined.
+            for expr in (*node.args.defaults, *node.args.kw_defaults, *getattr(node, "decorator_list", ())):
+                if expr is not None:
+                    enclosing_scopes[expr] = owner
+        elif isinstance(node, ast.ClassDef):
+            for expr in (*node.bases, *node.keywords, *node.decorator_list):
+                enclosing_scopes[expr] = owner
+        if isinstance(node, scope_types):
+            owner = node
+            bindings[owner] = set()
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+            index(child, enclosing_scopes.get(child, owner), root)
+
+    for tree in modules.values():
+        bindings[tree] = set()
+        index(tree, tree, tree)
+
+    def symbol(node, name):
+        owner = scope[node]
+        while name not in bindings[owner] and owner is not module[node]:
+            owner = scope[owner]
+            # Class bodies provide their own locals but never a lexical parent
+            # for a nested method, lambda, class body or comprehension.
+            while isinstance(owner, ast.ClassDef):
+                owner = scope[owner]
+        return owner, name
+
+    def containing(node, kinds):
+        owner = scope[node]
+        while not isinstance(owner, kinds) and owner is not module[node]:
+            owner = scope[owner]
+        return owner
+
+    def builtin(node, names):
+        if isinstance(node, ast.Name):
+            key = symbol(node, node.id)
+            return ((node.id in names and node.id not in bindings[key[0]])
+                    or key not in rebound and key in imports and imports[key][0] == "builtins" and imports[key][1] in names)
+        return (isinstance(node, ast.Attribute) and node.attr in names and isinstance(node.value, ast.Name)
+                and imports.get(symbol(node.value, node.value.id)) == ("builtins", ""))
+
+    def module_ref(node):
+        if isinstance(node, ast.Name):
+            key = symbol(node, node.id)
+            if key in rebound or key not in imports:
+                return None
+            name, member = imports[key]
+            if name is None:
+                return None
+            return name + "." + member if member else name
+        if isinstance(node, ast.Attribute):
+            prefix = module_ref(node.value)
+            return prefix + "." + node.attr if prefix else None
+        return None
+
+    def imported_symbol(key):
+        seen = set()
+        while key not in seen and key not in rebound and key in imports:
+            seen.add(key)
+            name, member = imports[key]
+            if not member or name not in modules:
+                break
+            key = modules[name], member
+        return key
+
+    def definition(node):
+        if not isinstance(node, ast.Name):
+            return None
+        key = symbol(node, node.id)
+        if key in rebound:
+            return None
+        return functions.get(imported_symbol(key))
+
+    # Instance fields initialised with a local class constructor have a known
+    # method table, e.g. the OTCS bridge's outbox. Other receivers stay unknown.
+    for node in all_nodes:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            cls = definition(node.value.func)
+            if isinstance(cls, ast.ClassDef):
+                for target in node.targets:
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+                        fields[containing(target, ast.ClassDef), target.attr] = cls
+
+    def subclass_overrides(fn):
+        """Methods of the same name in the audited subclasses of fn's class: a call on an instance reaches them too."""
+        owner = scope.get(fn)
+        if not isinstance(owner, ast.ClassDef):
+            return []
+        found = []
+        for node in all_nodes:
+            if not isinstance(node, ast.ClassDef) or node is owner:
+                continue
+            bases, seen, derived = list(node.bases), set(), False
+            while bases and not derived:
+                base = definition(bases.pop())
+                derived = base is owner
+                if isinstance(base, ast.ClassDef) and base not in seen:
+                    seen.add(base)
+                    bases.extend(base.bases)
+            override = functions.get((node, fn.name))
+            if derived and isinstance(override, _SET_FUNCTIONS):
+                found.append(override)
+        return found
+
+    def callee(call):
+        fn = call.func
+        if isinstance(fn, ast.Name):
+            return definition(fn), 0
+        if isinstance(fn, ast.Attribute):
+            source_module = module_ref(fn.value)
+            if source_module in modules:
+                return functions.get(imported_symbol((modules[source_module], fn.attr))), 0
+            cls = containing(call, ast.ClassDef)
+            if isinstance(fn.value, ast.Name) and fn.value.id == "self":
+                return functions.get((cls, fn.attr)), 1
+            if (isinstance(fn.value, ast.Attribute) and isinstance(fn.value.value, ast.Name)
+                    and fn.value.value.id == "self"):
+                cls = fields.get((cls, fn.value.attr))
+                return functions.get((cls, fn.attr)), 1
+        return None, 0
+
+    # Read references are indexed independently of traversal / declaration order.
+    # An attribute spelling is tracked on every receiver, including instance aliases.
+    for node in all_nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            key = symbol(node, node.id)
+            loads.setdefault(imported_symbol(key), []).append(node)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            loads.setdefault(("field", node.attr), []).append(node)
+            source_module = module_ref(node.value)
+            if source_module in modules:
+                key = imported_symbol((modules[source_module], node.attr))
+                loads.setdefault(key, []).append(node)
+        elif isinstance(node, ast.Call):
+            target, _ = callee(node)
+            if target:
+                returns.setdefault(target, []).append(node)
+
+    indirect_fields = [node for node in all_nodes
+                       if isinstance(node, ast.Call) and node.args and builtin(node.func, {"getattr", "vars"})
+                       or isinstance(node, ast.Attribute) and node.attr == "__dict__" and not builtin(node.value, {"type"})]
+    # Calling a plain callback stored directly from an __init__ parameter does
+    # not pass the instance as an implicit method receiver.
+    callback_fields = set()
+    for cls in (node for node in all_nodes if isinstance(node, ast.ClassDef)):
+        init = functions.get((cls, "__init__"))
+        if isinstance(init, ast.FunctionDef):
+            parameters = {p.arg for p in init.args.posonlyargs + init.args.args + init.args.kwonlyargs}
+            for statement in init.body:
+                if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name) and statement.value.id in parameters:
+                    for target in statement.targets:
+                        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+                            callback_fields.add((cls, target.attr))
+    found, visited, pending = set(), set(), []
+    checked_receivers = []
+    bound_fields = set()
+
+    def issue(node, how):
+        prefix = "" if single else module_names[module[node]].replace(".", "/") + ".py:"
+        found.add((prefix, node.lineno, how))
+
+    def follow(node, shape=()):
+        key = node, shape
+        if len(shape) > 4:
+            issue(node, "unresolved nested set")
+        elif key not in visited:
+            visited.add(key)
+            pending.append(key)
+
+    def bind(target, shape):
+        class_field = isinstance(target, ast.Name) and isinstance(scope[target], ast.ClassDef)
+        if isinstance(target, (ast.Name, ast.arg)) and not class_field:
+            key = (scope[target], target.arg) if isinstance(target, ast.arg) else symbol(target, target.id)
+        elif isinstance(target, ast.Attribute) or class_field:
+            name = target.id if class_field else target.attr
+            key = "field", name
+            declaring = containing(target, ast.ClassDef)
+            if class_field:
+                for read in loads.get((declaring, name), ()):
+                    follow(read, shape)
+            if not class_field and not (isinstance(declaring, ast.ClassDef) and isinstance(target.value, ast.Name)
+                                        and target.value.id == "self"):
+                issue(target, "unresolved field store")
+            elif (declaring, name, shape) not in bound_fields:
+                bound_fields.add((declaring, name, shape))
+                # Carry the object when it escapes as an argument or alias as well
+                # as tracking direct reads of the field. Identity is lexical.
+                field_shape = ((declaring, name), *shape)
+                for method in declaring.body:
+                    if isinstance(method, _SET_FUNCTIONS):
+                        for read in loads.get((method, "self"), ()):
+                            follow(read, field_shape)
+                for call in returns.get(declaring, ()):
+                    follow(call, field_shape)
+            for read in indirect_fields:
+                instance = read.args[0] if isinstance(read, ast.Call) else read.value
+                if (isinstance(instance, ast.Name) and instance.id == "self"
+                        and containing(read, ast.ClassDef) is not declaring):
+                    continue
+                if isinstance(read, ast.Call) and builtin(read.func, {"getattr"}):
+                    key_arg = read.args[1] if len(read.args) > 1 else None
+                    if isinstance(key_arg, ast.Constant) and key_arg.value == "__dict__":
+                        follow(read, ("value", *shape))
+                    elif isinstance(key_arg, ast.Constant) and str(key_arg.value).startswith("__"):
+                        issue(read, "unresolved " + str(key_arg.value))
+                    elif not isinstance(key_arg, ast.Constant) or key_arg.value == name:
+                        follow(read, shape)
+                else:
+                    follow(read, ("value", *shape))
+        elif isinstance(target, (ast.List, ast.Tuple)) and shape and isinstance(shape[0], int):
+            if shape[0] < len(target.elts) and not any(isinstance(item, ast.Starred) for item in target.elts):
+                bind(target.elts[shape[0]], shape[1:])
+                return
+            issue(target, "unresolved unpacking")
+            return
+        else:
+            issue(target, "unpacking" if isinstance(target, (ast.List, ast.Tuple)) else "unresolved store")
+            return
+        for read in loads.get(key, ()):
+            follow(read, shape)
+
+    def annotation(node, site):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            node = ast.parse(node.value, mode="eval").body
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return annotation(node.left, site) + annotation(node.right, site)
+        base = node.value if isinstance(node, ast.Subscript) else node
+        name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", "")
+        if isinstance(base, ast.Name):
+            imported, member = imports.get(symbol(site, name), (None, None))
+            if imported in {"builtins", "typing", "collections.abc"}:
+                name = member
+        if name in _SET_ANNOTATIONS:
+            return [()]
+        if not isinstance(node, ast.Subscript):
+            return []
+        if name == "Annotated":
+            first = node.slice.elts[0] if isinstance(node.slice, ast.Tuple) else node.slice
+            return annotation(first, site)
+        parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        paths = []
+        for i, part in enumerate(parts):
+            for child in annotation(part, site):
+                if name in {"Union", "Optional"}:
+                    paths.append(child)
+                    continue
+                label = "value" if name in {"dict", "Dict", "Mapping"} and i == 1 else i
+                paths.append((label, *child))
+        return paths
+
+    def follow_function_result(owner, shape):
+        """Follow calls that can expose a set from the implementation or its return annotation."""
+        for call in returns.get(owner, ()):
+            follow(call, shape)
+        refs = list(loads.get((scope[owner], owner.name), ()))
+        if isinstance(scope[owner], ast.ClassDef):
+            refs.extend(loads.get(("field", owner.name), ()))
+        if isinstance(scope[owner], ast.ClassDef):
+            for read in indirect_fields:
+                if not (isinstance(read, ast.Call) and builtin(read.func, {"getattr"}) and len(read.args) > 1):
+                    continue
+                instance, selected = read.args[:2]
+                if (isinstance(instance, ast.Name) and instance.id == "self"
+                        and containing(read, ast.ClassDef) is not scope[owner]):
+                    continue
+                if isinstance(selected, ast.Constant) and selected.value != owner.name:
+                    continue
+                use_of_read = parent[read]
+                if isinstance(use_of_read, ast.Call) and use_of_read.func is read:
+                    follow(use_of_read, shape)
+                elif not isinstance(use_of_read, (ast.Compare, ast.Expr)):
+                    issue(read, "unresolved method reference")
+        for ref in refs:
+            call = parent[ref]
+            if not (isinstance(call, ast.Call) and call.func is ref):
+                issue(ref, "unresolved function reference")
+            elif callee(call)[0] is None:
+                follow(call, shape)
+
+    annotation_nodes = set()
+    for node in all_nodes:
+        anno = getattr(node, "annotation", None) or getattr(node, "returns", None)
+        if anno:
+            annotation_nodes.update(ast.walk(anno))
+    for node in all_nodes:
+        if node in annotation_nodes:
+            continue
+        if isinstance(node, (ast.Name, ast.Attribute)) and module_ref(node) in modules:
+            use = parent[node]
+            if not (isinstance(use, ast.Attribute) and use.value is node):
+                issue(node, "unresolved module reference")
+        if isinstance(node, ast.ImportFrom) and any(entry.name == "*" for entry in node.names):
+            issue(node, "unresolved wildcard import")
+        if isinstance(node, (ast.Nonlocal, ast.Global)):
+            issue(node, "unresolved scope declaration")
+        if isinstance(node, ast.Call) and builtin(node.func, {"eval", "exec", "globals", "locals"}):
+            issue(node, "unresolved dynamic scope")
+        if builtin(node, {"set", "frozenset"}):
+            use = parent[node]
+            if not (isinstance(use, ast.Call) and (use.func is node or builtin(use.func, {"isinstance", "issubclass"}))):
+                issue(node, "unresolved constructor reference")
+        if isinstance(node, (ast.Set, ast.SetComp)) or isinstance(node, ast.Call) and builtin(node.func, {"set", "frozenset"}):
+            follow(node)
+        elif isinstance(node, (ast.AnnAssign, ast.arg)):
+            for shape in annotation(node.annotation, node):
+                bind(node if isinstance(node, ast.arg) else node.target, shape)
+        elif isinstance(node, _SET_FUNCTIONS):
+            for shape in annotation(node.returns, node):
+                follow_function_result(node, shape)
+
+    def passed(call, argument, shape):
+        """Pass the same shape to a resolved Python parameter, including a pure forwarding wrapper."""
+        fn, skip = callee(call)
+        if not isinstance(fn, _SET_FUNCTIONS):
+            return False
+        if fn.decorator_list:
+            if len(fn.decorator_list) != 1 or not builtin(fn.decorator_list[0], {"classmethod", "staticmethod"}):
+                return False
+            if builtin(fn.decorator_list[0], {"staticmethod"}):
+                skip = 0
+        keyword = argument.arg if isinstance(argument, ast.keyword) else None
+        position = None if keyword else call.args.index(argument)
+        params = fn.args
+        if not (params.posonlyargs or params.args or params.kwonlyargs) and params.vararg and params.kwarg:
+            # A wrapper can forward positional/keyword arguments intact. Every use
+            # of either input must belong to this same *args, **kwargs call.
+            args_uses = loads.get((fn, params.vararg.arg), [])
+            kwargs_uses = loads.get((fn, params.kwarg.arg), [])
+            if len(args_uses) != 1 or len(kwargs_uses) != 1:
+                return False
+            star, dstar = parent[args_uses[0]], parent[kwargs_uses[0]]
+            forwarded = parent[star]
+            if not (isinstance(forwarded, ast.Call) and forwarded.args == [star]
+                    and forwarded.keywords == [dstar] and isinstance(star, ast.Starred)
+                    and isinstance(dstar, ast.keyword) and dstar.arg is None):
+                return False
+            fn, skip = callee(forwarded)
+            if not isinstance(fn, _SET_FUNCTIONS):
+                return False
+            params = fn.args
+        def reach(params):
+            positional = params.posonlyargs + params.args
+            if keyword:
+                return next((p for p in positional + params.kwonlyargs if p.arg == keyword), None)
+            i = position + skip
+            return positional[i] if i < len(positional) and not any(isinstance(a, ast.Starred) for a in call.args[:position]) else None
+
+        targets = [reach(params)]
+        if skip:
+            # A call on an instance reaches a subclass's method of the same name as well.
+            for override in subclass_overrides(fn):
+                targets.append(None if override.decorator_list else reach(override.args))
+        if any(target is None for target in targets):
+            return False
+        for target in targets:
+            bind(target, shape)
+        return True
+
+    while pending:
+        value, shape = pending.pop()
+        use = parent.get(value)
+        if isinstance(use, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and use.value is value:
+            for target in use.targets if isinstance(use, ast.Assign) else [use.target]:
+                bind(target, shape)
+            if isinstance(use, ast.NamedExpr):
+                follow(use, shape)
+        elif isinstance(use, ast.AugAssign) and isinstance(use.op, _SET_OPERATORS):
+            bind(use.target, shape)
+        elif isinstance(use, ast.BinOp) and isinstance(use.op, _SET_OPERATORS):
+            follow(use, shape)
+        elif isinstance(use, ast.BoolOp) or isinstance(use, ast.IfExp) and use.test is not value:
+            follow(use, shape)
+        elif isinstance(use, (ast.List, ast.Tuple)):
+            follow(use, (use.elts.index(value), *shape))
+        elif isinstance(use, ast.Dict) and value in use.values:
+            follow(use, ("value", *shape))
+        elif isinstance(use, ast.Subscript) and use.value is value and shape:
+            follow(use, shape if isinstance(use.slice, ast.Slice) else shape[1:])
+        elif isinstance(use, ast.Return):
+            follow_function_result(containing(value, _SET_FUNCTIONS), shape)
+        elif isinstance(use, (ast.If, ast.While, ast.IfExp)) and use.test is value:
+            continue
+        elif isinstance(use, (ast.Compare, ast.Expr)) or isinstance(use, ast.UnaryOp) and isinstance(use.op, ast.Not):
+            continue
+        elif isinstance(use, ast.Attribute) and use.value is value:
+            call = parent[use]
+            if shape and isinstance(shape[0], tuple):
+                cls, field = shape[0]
+                if use.attr == field and isinstance(use.ctx, ast.Load):
+                    follow(use, shape[1:])
+                elif isinstance(call, ast.Call) and call.func is use and (cls, use.attr) not in functions and (cls, use.attr) not in callback_fields:
+                    issue(call, "unresolved method " + use.attr)
+                elif use.attr.startswith("__") and use.attr != "__dict__":
+                    issue(use, "unresolved " + use.attr)
+                continue
+            if isinstance(call, ast.Call) and call.func is use:
+                if not shape and use.attr in {"add", "discard", "remove", "clear", "update", "issubset", "issuperset", "isdisjoint"}:
+                    continue
+                if not shape and use.attr in {"copy", "union", "intersection", "difference", "symmetric_difference"}:
+                    follow(call)
+                    continue
+                if shape and shape[0] == "value" and use.attr == "get":
+                    follow(call, shape[1:])
+                    continue
+            issue(use, use.attr if use.attr == "pop" else "unresolved attribute")
+        elif isinstance(use, (ast.Call, ast.keyword)):
+            call = use if isinstance(use, ast.Call) else parent[use]
+            argument = value if isinstance(use, ast.Call) else use
+            fn = call.func
+            if (shape and isinstance(shape[0], tuple) and call.args
+                    and call.args[0] is value and builtin(fn, {"getattr", "vars"})):
+                # Attribute and mapping lookup of the instance is followed at its field binding.
+                continue
+            if value is fn:
+                issue(call, "unresolved callable")
+            elif builtin(fn, {"len", "bool", "set", "frozenset"}) and not shape:
+                continue
+            elif builtin(fn, {"sorted"}) and not shape and not call.keywords:
+                continue
+            elif isinstance(fn, ast.Attribute) and fn.attr == "get" and len(call.args) == 2 and value is call.args[1]:
+                checked_receivers.append((fn.value, call, "value"))
+                follow(call, shape)
+            elif isinstance(fn, ast.Attribute) and fn.attr in {"issubset", "issuperset", "isdisjoint", "update",
+                                                              "intersection", "union", "difference", "symmetric_difference"} and not shape:
+                checked_receivers.append((fn.value, call, "set"))
+            elif isinstance(argument, ast.keyword) and argument.arg is None:
+                issue(call, "unresolved keyword expansion")
+            elif not passed(call, argument, shape):
+                name = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", "call")
+                issue(call, name)
+        elif isinstance(use, ast.comprehension) and use.iter is value:
+            comp = parent[use]
+            consumer = parent.get(comp)
+            if not shape and isinstance(comp, ast.SetComp):
+                # Lookup / projection into another set does not expose a traversal order.
+                expressions = [comp.elt, *(g.iter for g in comp.generators), *(c for g in comp.generators for c in g.ifs)]
+                if all(isinstance(part, (ast.Name, ast.Load, ast.Subscript, ast.Constant, ast.Tuple))
+                       for expr in expressions for part in ast.walk(expr)):
+                    continue
+            identity = (isinstance(comp, (ast.GeneratorExp, ast.ListComp, ast.SetComp))
+                        and isinstance(comp.elt, ast.Name) and isinstance(use.target, ast.Name)
+                        and comp.elt.id == use.target.id)
+            count = isinstance(comp, ast.GeneratorExp) and isinstance(comp.elt, ast.Constant) and comp.elt.value == 1
+            if (not shape and len(comp.generators) == 1 and not use.ifs and isinstance(consumer, ast.Call)
+                    and consumer.args == [comp] and not consumer.keywords
+                    and (identity and builtin(consumer.func, {"sorted", "set", "frozenset"}) or count and builtin(consumer.func, {"sum"}))):
+                continue
+            issue(comp, "comprehension")
+        elif isinstance(use, (ast.For, ast.AsyncFor)):
+            issue(use, "for")
+        elif isinstance(use, ast.FormattedValue):
+            issue(use, "text")
+        else:
+            issue(value, "unresolved " + type(use).__name__)
+    for receiver, call, kind in checked_receivers:
+        safe = ((receiver, ()) in visited if kind == "set" else
+                isinstance(receiver, ast.Dict) or any(node is receiver and shape and shape[0] == "value"
+                                                      for node, shape in visited))
+        if not safe:
+            issue(call, "unresolved " + call.func.attr)
+    return [f"{prefix}{line}: {how}" for prefix, line, how in sorted(found)]
+
+
+# One payment that claims an amount and a count and breaks both limits: the amount its
+# per-intent limit, the count its window, which a first payment has already filled. Prints the
+# first payment's disposition and the second's disposition, operator code and architect code.
+HASH_SEED_TWO_LIMIT_CHILD = r"""
+import copy, hashlib, json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+root, mode = Path(sys.argv[1]), sys.argv[2]
+# The order in which the action declares the resources and the intent claims them.
+ids = ["money_minor_units", "query_units"]
+if len(sys.argv) > 3 and sys.argv[3] == "reversed":
+    ids.reverse()
+sys.path.insert(0, str(root / "sdk" / "python"))
+from nc25_universal_ledger import FixedClock, UniversalConnectionLedger, bind_fixture, load_json
+examples = root / "examples"
+profile = load_json(root / "profiles" / "banking" / "bank-profile.json")
+declaration = load_json(examples / "synthetic-connection-declaration.json")
+grant = load_json(examples / "synthetic-authority-grant.json")
+intent = load_json(examples / "synthetic-intent-allow.json")
+evidence = load_json(examples / "synthetic-evidence-bundle.json")
+for action in profile["action_alphabet"]:
+    if action["action_id"] == intent["action_id"]:
+        action["required_resource_ids"] = list(ids)
+for limit in declaration["resource_limits"]:
+    if limit["resource_id"] == "query_units":
+        limit["max_per_intent"] = 1
+        limit["max_committed_per_window"] = 1
+
+
+def claims(amount):
+    values = {"money_minor_units": amount, "query_units": 1}
+    return {key: values[key] for key in ids}
+
+
+intent["resource_claims"] = claims(100)
+profile, declaration, grant, intent = bind_fixture(profile, declaration, grant, intent)
+engine = UniversalConnectionLedger(
+    profile, declaration, signing_key=b"synthetic-reference-signing-key",
+    clock=FixedClock(datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)), runtime_mode="demonstration",
+)
+engine.activate("synthetic-approval-owner", "evidence://synthetic/declaration-activation",
+                actor_scope="nc25.governance")
+engine.issue_grant(grant, actor_scope="nc25.governance")
+
+
+def submit(suffix, claims):
+    changed = copy.deepcopy(intent)
+    changed["intent_id"] = "synthetic-intent-" + suffix
+    changed["idempotency_key"] = "synthetic-idempotency-" + suffix
+    changed["payload_hash"] = hashlib.sha256(suffix.encode()).hexdigest()
+    changed["resource_claims"] = claims
+    bundle = copy.deepcopy(evidence)
+    bundle["intent_id"] = changed["intent_id"]
+    return engine.evaluate_intent(changed, bundle, actor_scope="nc25.operator")
+
+
+first = None
+if mode != "amount":
+    first = submit("first", claims(100))["disposition"]
+second = submit("second", claims(100 if mode == "count" else 50001))
+architect = engine.architect_decision(second["request_hash"], actor_scope="nc25.architect")
+print(json.dumps([first, second["disposition"], second["message_code"], architect["message_code"]]))
+"""
+
+
 class ContractRegressions(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -454,6 +1063,64 @@ class ContractRegressions(unittest.TestCase):
             set(DECLARED_HASH_FIELDS),
             "the engine's hash-field inventory and the schemas disagree",
         )
+
+        # The maps keyed by data have the same two homes. Every object whose keys
+        # are data (it admits additional properties) must sit under a property
+        # name the engine lists, that name must never name an ordinary field, and
+        # no value inside such a map may be a hash: the engine normalises nothing
+        # there, so a hash-typed value would lose the either-case rule.
+        keyed: set[str] = set()
+        plain: set[str] = set()
+        maps_found, maps_named = [0], [0]
+
+        def data_keyed(node) -> bool:
+            return (
+                isinstance(node, dict)
+                and node.get("type") == "object"
+                and node.get("additionalProperties") not in (None, False)
+            )
+
+        def holds_a_hash(node) -> bool:
+            if admits_a_hash(node):
+                return True
+            if isinstance(node, dict):
+                return any(holds_a_hash(child) for child in node.values())
+            if isinstance(node, list):
+                return any(holds_a_hash(child) for child in node)
+            return False
+
+        def collect_keyed(node) -> None:
+            if isinstance(node, dict):
+                if data_keyed(node):
+                    maps_found[0] += 1
+                    self.assertFalse(
+                        holds_a_hash(node["additionalProperties"]),
+                        "a map keyed by data holds a hash-typed value",
+                    )
+                for name, child in (node.get("properties") or {}).items():
+                    if data_keyed(child):
+                        keyed.add(name)
+                        maps_named[0] += 1
+                    else:
+                        plain.add(name)
+                for child in node.values():
+                    collect_keyed(child)
+            elif isinstance(node, list):
+                for child in node:
+                    collect_keyed(child)
+
+        for schema_path in sorted((ROOT / "core" / "schemas").glob("*.json")):
+            collect_keyed(json.loads(schema_path.read_text(encoding="utf-8")))
+        self.assertEqual(
+            keyed,
+            set(DATA_KEYED_FIELDS),
+            "the engine's inventory of maps keyed by data and the schemas disagree",
+        )
+        self.assertEqual(
+            maps_found[0], maps_named[0], "a map keyed by data is not the value of a named property"
+        )
+        self.assertFalse(keyed & plain, "a name is a map keyed by data in one place and a field in another")
+        self.assertFalse(keyed & declared, "a name is both a map keyed by data and a hash field")
 
         fixture = self.fixture()
         grant = copy.deepcopy(fixture.grant)
@@ -1041,7 +1708,7 @@ class ContractRegressions(unittest.TestCase):
 
         # The copies are rebound by `_rebind_acceptance_report`, which is the
         # acceptance bootstrap, and the verifier admits a rebound report only
-        # inside the acceptance run that regenerates the report; the copy's
+        # inside a run that writes its results with --json-output; the copy's
         # verifier runs as that run's step does.
         result = subprocess.run(
             [sys.executable, "-B", str(package_root / "tests" / "verify_package.py")],
@@ -1101,9 +1768,9 @@ class ContractRegressions(unittest.TestCase):
     def test_rebound_report_is_refused_outside_an_acceptance_run(self) -> None:
         # The digests prove which bytes a report names; REBIND_MARKER says whether a run
         # produced its figures. The bootstrap writes the marker; the verifier admits it
-        # only inside the acceptance run whose results regenerate the report - the run
-        # with --json-output - and refuses it in every other run, the final run and CI
-        # included; and the rewrite from a passing run removes it.
+        # only inside a run that writes its results with --json-output - the receipt a
+        # report is regenerated from - and refuses it in every other run, the final run
+        # and CI included; and the rewrite from a passing run removes it.
         import subprocess
         import run_acceptance
 
@@ -1130,7 +1797,7 @@ class ContractRegressions(unittest.TestCase):
         evidence = str(Path(tempfile.gettempdir()) / "nc25-acceptance.json")
         self.assertEqual(
             first_step_flag(["--json-output", evidence], {}), "1",
-            "the run that regenerates the report does not mark its steps",
+            "the run that writes the receipt does not mark its steps",
         )
         self.assertIsNone(
             first_step_flag([], {ACCEPTANCE_RUN_FLAG: "1"}),
@@ -2585,6 +3252,151 @@ class ContractRegressions(unittest.TestCase):
                     stranger, fixture.evidence, actor_scope=ROLE_OPERATOR
                 )
 
+        with self.subTest(claim="a scope dimension named like a hash field keeps its case"):
+            # The keys of a scope are dimensions a declaration names, not schema
+            # fields. A dimension spelled like a declared hash field once carried
+            # its value into the either-case equivalence: two requests whose values
+            # differed only in case shared one identity, and the second replayed
+            # the first's permit instead of conflicting.
+            declaration = copy.deepcopy(fixture.declaration)
+            declaration["instance_scope"]["scope_constraints"]["payload_hash"] = ["a" * 64, "A" * 64]
+            requested = copy.deepcopy(fixture.intent)
+            requested["scope"]["payload_hash"] = "a" * 64
+            engine, lower, _grant = fixture.engine(declaration=declaration, intent=requested)
+            upper = copy.deepcopy(lower)
+            upper["scope"]["payload_hash"] = "A" * 64
+            self.assertNotEqual(
+                sha256_hex(_normalize_declared_hash_case({"intent": lower})),
+                sha256_hex(_normalize_declared_hash_case({"intent": upper})),
+                "a scope value lost its case in the request identity",
+            )
+            # Nothing below such a map is a field either, however deep: a nested key spelled like a
+            # hash field keeps its value's case.
+            nested = {"intent": {"scope": {"payload_hash": {"payload_hash": "a" * 64}}}}
+            self.assertEqual(
+                _normalize_declared_hash_case(nested),
+                nested,
+                "a key below a map keyed by data was read as a field name",
+            )
+            authorised = engine.evaluate_intent(
+                lower, fixture.evidence, actor_scope=ROLE_OPERATOR
+            )
+            self.assertEqual(authorised["disposition"], "ALLOW")
+            with self.assertRaisesRegex(
+                ContractViolation, r"^IDEMPOTENCY_CONFLICT(:|$)"
+            ):
+                engine.evaluate_intent(
+                    upper, fixture.evidence, actor_scope=ROLE_OPERATOR
+                )
+
+        with self.subTest(claim="a state of the earlier identity rule never replays a request it cannot tell apart"):
+            # A 2.0.0 state holds digests of the earlier rule, which upper-cased a hash under a
+            # hash-named key below a map keyed by data. Its record of one value's case matches
+            # the other case under this rule, so on a key it recorded such a request conflicts;
+            # any other request replays as before, and the state keeps those keys listed.
+            def earlier_rule(value, field=None):
+                if isinstance(value, str):
+                    return value.upper() if field in DECLARED_HASH_FIELDS and SHA256_RE.fullmatch(value) else value
+                if isinstance(value, dict):
+                    return {key: earlier_rule(item, key) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [earlier_rule(item, field) for item in value]
+                return value
+
+            self.assertTrue(
+                _earlier_rule_folds_data({"intent": {"scope_constraints": {"payload_hash": ["a" * 64]}}}),
+                "EARLIER_RULE_BLIND: a hash in a list below a map keyed by data was not seen",
+            )
+            for outside in ({"intent": {"payload_hash": "a" * 64}}, {"intent": {"scope": {"from_slot": "a" * 64}}}):
+                self.assertFalse(
+                    _earlier_rule_folds_data(outside),
+                    "EARLIER_RULE_OVERREACH: a value both rules treat alike was taken as folded",
+                )
+            declaration = copy.deepcopy(fixture.declaration)
+            declaration["instance_scope"]["scope_constraints"]["payload_hash"] = ["a" * 64, "A" * 64]
+            requested = copy.deepcopy(fixture.intent)
+            requested["scope"]["payload_hash"] = "a" * 64
+            engine, lower, _grant = fixture.engine(declaration=declaration, intent=requested)
+            upper = copy.deepcopy(lower)
+            upper["scope"]["payload_hash"] = "A" * 64
+            stored = engine.evaluate_intent(lower, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            self.assertEqual(stored["disposition"], "ALLOW")
+            state = engine._snapshot_state()
+            self.assertEqual(
+                (state["state_version"], state["earlier_identity_keys"]), (STATE_VERSION, []),
+                "STATE_MARKED_EARLIER: a state of this rule is written as the earlier one",
+            )
+            key = lower["idempotency_key"]
+            state["idempotency"][key][0] = sha256_hex(
+                earlier_rule({"intent": dict(lower), "evidence_bundle": dict(fixture.evidence)})
+            )
+            state["state_version"] = STATE_VERSION_EARLIER_IDENTITY
+            del state["earlier_identity_keys"]
+
+            def restored(snapshot, claim):
+                try:
+                    engine._restore_state(snapshot)
+                except IntegrityViolation as error:
+                    self.fail(f"EARLIER_STATE_REFUSED: {claim} did not load: {error}")
+
+            def replayed(request, claim):
+                try:
+                    return engine.evaluate_intent(request, fixture.evidence, actor_scope=ROLE_OPERATOR)
+                except ContractViolation as error:
+                    self.fail(f"NEW_RECORD_CONFLICTS: {claim} was refused: {error}")
+
+            def conflicts(request, claim, marker="EARLIER_RULE_REPLAYED"):
+                with self.assertRaisesRegex(
+                    ContractViolation, r"^IDEMPOTENCY_CONFLICT(:|$)",
+                    msg=f"{marker}: a record of the earlier rule replayed {claim}",
+                ):
+                    engine.evaluate_intent(request, fixture.evidence, actor_scope=ROLE_OPERATOR)
+
+            restored(state, "a 2.0.0 state")
+            conflicts(upper, "the other case")
+            conflicts(lower, "the same request")
+            # A key recorded after the upgrade is not the earlier rule's: its exact retry replays,
+            # after a restart too, while the earlier key keeps refusing.
+            later = copy.deepcopy(lower)
+            later["idempotency_key"] = "recorded-after-the-upgrade"
+            fresh = replayed(later, "a key recorded after the upgrade")
+            self.assertEqual(
+                replayed(later, "the exact retry of a key recorded after the upgrade"), fresh,
+                "NEW_RECORD_CONFLICTS: the exact retry of a later key did not replay",
+            )
+            state = engine._snapshot_state()
+            self.assertEqual(
+                (state["state_version"], state["earlier_identity_keys"]), (STATE_VERSION, [key]),
+                "EARLIER_MARK_LOST: the keys of the earlier identity rule were not written",
+            )
+            # A restart is a new engine of the same declaration, holding nothing but what it reads.
+            engine, _intent, _grant = fixture.engine(declaration=declaration, intent=requested)
+            restored(copy.deepcopy(state), "the state written after the upgrade, in a new engine")
+            self.assertEqual(
+                replayed(later, "after a restart, the retry of a later key"), fresh,
+                "NEW_RECORD_CONFLICTS: after a restart the retry of a later key did not replay",
+            )
+            conflicts(upper, "after a restart", marker="EARLIER_KEYS_NOT_READ")
+            for listed in ([key, key], ["never-recorded-key"], key):
+                broken = copy.deepcopy(state)
+                broken["earlier_identity_keys"] = listed
+                with self.assertRaisesRegex(
+                    IntegrityViolation, r"^STATE_SHAPE(:|$)",
+                    msg=f"EARLIER_KEYS_UNCHECKED: the list {listed!r} loaded",
+                ):
+                    engine._restore_state(broken)
+
+            engine, ordinary, _grant = fixture.engine()
+            first = engine.evaluate_intent(ordinary, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            state = engine._snapshot_state()
+            state["state_version"] = STATE_VERSION_EARLIER_IDENTITY
+            del state["earlier_identity_keys"]
+            restored(state, "a 2.0.0 state of an ordinary request")
+            self.assertEqual(
+                engine.evaluate_intent(ordinary, fixture.evidence, actor_scope=ROLE_OPERATOR), first,
+                "EARLIER_RULE_OVERREACH: an ordinary record of a 2.0.0 state no longer replays",
+            )
+
         with self.subTest(claim="the executor surface narrows the same way"):
             # Asked of commit_execution itself, not of the helper it uses: after
             # a commit, a retry differing only in a declared hash field's case
@@ -4004,7 +4816,8 @@ class ContractRegressions(unittest.TestCase):
         # nominal: when expires_at is capped by the grant or the declaration, a
         # nominal ttl would let a reader of one signed permit computing
         # issued_at + ttl_seconds land three hundred seconds past the real
-        # expiry. Pinned: issued_at + ttl_seconds == expires_at, to the second.
+        # expiry. Pinned: issued_at + ttl_seconds == expires_at for a whole-second
+        # lifetime, and less than one second past expires_at for a fractional one.
         fixture = self.fixture()
 
         def issued(grant_valid_until: str | None = None):
@@ -4031,8 +4844,8 @@ class ContractRegressions(unittest.TestCase):
         with self.subTest(case="sub-second remainder rounds up to one"):
             body, issued_at, expires_at = issued("2026-08-01T10:00:00.500000Z")
             self.assertEqual(body["ttl_seconds"], 1)
-            # Equality holds to the second, as documented: the cap keeps its
-            # fraction, the integer field cannot.
+            # The cap keeps its fraction and the integer field cannot, so the
+            # sum lies less than one second past expires_at, as documented.
             self.assertLessEqual(expires_at, issued_at + timedelta(seconds=1))
             self.assertGreater(expires_at, issued_at)
 
@@ -4465,12 +5278,14 @@ class ContractRegressions(unittest.TestCase):
         # reader suite is in the run with no step, so its verdicts were only
         # ever taken under observation.
         import failure_surface
-        from run_acceptance import STEPS
+        from run_acceptance import STEPS, UNITTEST_COUNT_PATTERN
 
         stepped = {Path(path).stem for _, path, _, _ in STEPS}
+        # A unittest step is one the runner counts by its unittest summary pattern.
         unittest_stepped = {
-            Path(path).stem for _, path, _, count in STEPS if count.startswith("Ran ")
+            Path(path).stem for _, path, _, count in STEPS if count == UNITTEST_COUNT_PATTERN
         }
+        self.assertTrue(unittest_stepped, "STEP_SUITE_SELECTION_EMPTY")
         self.assertLessEqual(
             unittest_stepped, set(failure_surface.UNITTEST_SUITE_MODULES),
             "STEP_SUITE_NOT_RECORDED",
@@ -5455,83 +6270,110 @@ class ContractRegressions(unittest.TestCase):
             )
             self.assertEqual(receipt["permit_hash"], result["permit_hash"])
 
+    class _RollbackFails:
+        """A store connection that rolls back, then raises as if the rollback had failed."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def rollback(self):
+            self._inner.rollback()
+            raise RuntimeError("SYNTHETIC_ROLLBACK_FAILURE")
+
     def test_signer_rotation_rolls_back_on_persist_failure(self) -> None:
         # A signer rotation whose SQLite persist fails must not leave the new
         # signer active in memory while the database has rolled back: the
         # process-local signer registry is captured and restored with the rest
         # of the state, so the active key stays what it was before the failure.
-        fixture = self.fixture()
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            state_path = Path(temporary_directory) / "ledger-state.sqlite3"
-            engine, _profile, _declaration, intent = self.persistent_engine(
-                fixture,
-                state_path,
-            )
-            original_key = engine._permit_signer.key_id
-            store = engine._state_store
-            self.assertIsNotNone(store)
-            original_save = store.save
-
-            def fail_save(*args, **kwargs) -> None:
-                raise RuntimeError("SYNTHETIC_SQLITE_PERSIST_FAILURE")
-
-            store.save = fail_save
-            try:
-                with self.assertRaisesRegex(
-                    RuntimeError, "^SYNTHETIC_SQLITE_PERSIST_FAILURE(:|$)"
-                ):
-                    engine.rotate_permit_signer(
-                        HmacDetachedSigner(b"rotated-signer-key", "rotated-key-1"),
-                        actor_scope=ROLE_GOVERNANCE,
+        # It is restored too when the rollback itself raises; that error then
+        # reaches the caller.
+        for rollback_fails, expected in (
+            (False, "^SYNTHETIC_SQLITE_PERSIST_FAILURE(:|$)"),
+            (True, "^SYNTHETIC_ROLLBACK_FAILURE(:|$)"),
+        ):
+            with self.subTest(rollback_fails=rollback_fails):
+                fixture = self.fixture()
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    state_path = Path(temporary_directory) / "ledger-state.sqlite3"
+                    engine, _profile, _declaration, intent = self.persistent_engine(
+                        fixture,
+                        state_path,
                     )
-            finally:
-                store.save = original_save
+                    original_key = engine._permit_signer.key_id
+                    store = engine._state_store
+                    self.assertIsNotNone(store)
+                    original_save, original_begin = store.save, store.begin_immediate
 
-            self.assertEqual(engine._permit_signer.key_id, original_key)
-            self.assertNotIn("rotated-key-1", engine._permit_verifiers)
-            result = engine.evaluate_intent(
-                intent, fixture.evidence, actor_scope=ROLE_OPERATOR
-            )
-            permit = engine.architect_permit(
-                result["permit_hash"], actor_scope=ROLE_ARCHITECT
-            )
-            self.assertEqual(permit["signature"]["key_id"], original_key)
+                    def fail_save(*args, **kwargs) -> None:
+                        raise RuntimeError("SYNTHETIC_SQLITE_PERSIST_FAILURE")
+
+                    store.save = fail_save
+                    if rollback_fails:
+                        store.begin_immediate = lambda: self._RollbackFails(original_begin())
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            engine.rotate_permit_signer(
+                                HmacDetachedSigner(b"rotated-signer-key", "rotated-key-1"),
+                                actor_scope=ROLE_GOVERNANCE,
+                            )
+                    finally:
+                        store.save, store.begin_immediate = original_save, original_begin
+
+                    self.assertEqual(engine._permit_signer.key_id, original_key)
+                    self.assertNotIn("rotated-key-1", engine._permit_verifiers)
+                    result = engine.evaluate_intent(
+                        intent, fixture.evidence, actor_scope=ROLE_OPERATOR
+                    )
+                    permit = engine.architect_permit(
+                        result["permit_hash"], actor_scope=ROLE_ARCHITECT
+                    )
+                    self.assertEqual(permit["signature"]["key_id"], original_key)
 
     def test_signer_revocation_rolls_back_on_persist_failure(self) -> None:
         # CLASS ratchet sibling: revocation is the second locked method that
         # mutates the process-local signer registry. A revocation whose persist
         # fails must not leave the key deleted from the verifiers or added to
-        # the durable revoked set while the database rolled back.
-        fixture = self.fixture()
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            state_path = Path(temporary_directory) / "ledger-state.sqlite3"
-            engine, _profile, _declaration, _intent = self.persistent_engine(
-                fixture,
-                state_path,
-            )
-            retired_key = engine._permit_signer.key_id
-            engine.rotate_permit_signer(
-                HmacDetachedSigner(b"active-signer-key", "active-key-1"),
-                actor_scope=ROLE_GOVERNANCE,
-            )
-            store = engine._state_store
-            self.assertIsNotNone(store)
-            original_save = store.save
+        # the durable revoked set while the database rolled back. The revoked
+        # set is part of the persisted snapshot, so this case also observes
+        # the snapshot restore, the rollback-failure case included.
+        for rollback_fails, expected in (
+            (False, "^SYNTHETIC_SQLITE_PERSIST_FAILURE(:|$)"),
+            (True, "^SYNTHETIC_ROLLBACK_FAILURE(:|$)"),
+        ):
+            with self.subTest(rollback_fails=rollback_fails):
+                fixture = self.fixture()
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    state_path = Path(temporary_directory) / "ledger-state.sqlite3"
+                    engine, _profile, _declaration, _intent = self.persistent_engine(
+                        fixture,
+                        state_path,
+                    )
+                    retired_key = engine._permit_signer.key_id
+                    engine.rotate_permit_signer(
+                        HmacDetachedSigner(b"active-signer-key", "active-key-1"),
+                        actor_scope=ROLE_GOVERNANCE,
+                    )
+                    store = engine._state_store
+                    self.assertIsNotNone(store)
+                    original_save, original_begin = store.save, store.begin_immediate
 
-            def fail_save(*args, **kwargs) -> None:
-                raise RuntimeError("SYNTHETIC_SQLITE_PERSIST_FAILURE")
+                    def fail_save(*args, **kwargs) -> None:
+                        raise RuntimeError("SYNTHETIC_SQLITE_PERSIST_FAILURE")
 
-            store.save = fail_save
-            try:
-                with self.assertRaisesRegex(
-                    RuntimeError, "^SYNTHETIC_SQLITE_PERSIST_FAILURE(:|$)"
-                ):
-                    engine.revoke_permit_key(retired_key, actor_scope=ROLE_GOVERNANCE)
-            finally:
-                store.save = original_save
+                    store.save = fail_save
+                    if rollback_fails:
+                        store.begin_immediate = lambda: self._RollbackFails(original_begin())
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            engine.revoke_permit_key(retired_key, actor_scope=ROLE_GOVERNANCE)
+                    finally:
+                        store.save, store.begin_immediate = original_save, original_begin
 
-            self.assertIn(retired_key, engine._permit_verifiers)
-            self.assertNotIn(retired_key, engine._revoked_permit_keys)
+                    self.assertIn(retired_key, engine._permit_verifiers)
+                    self.assertNotIn(retired_key, engine._revoked_permit_keys)
 
     def test_operator_message_code_is_bound_to_disposition(self) -> None:
         fixture = self.fixture()
@@ -6910,7 +7752,7 @@ class ContractRegressions(unittest.TestCase):
         anchor = "| Package integrity checks |"
         self.assertEqual(source.count(anchor), 1)
         first = next(line for line in source.splitlines() if line.startswith(
-            "| Functional behavior across all three reference profiles |"))
+            "| Functional behavior across the banking, document-release, and OTCS registry profiles |"))
         second = next(line for line in source.splitlines() if line.startswith(
             "| Semantic contracts |"))
         variants = {
@@ -6971,7 +7813,7 @@ class ContractRegressions(unittest.TestCase):
         header = "| Gate | Recorded result |\n|---|---:|"
         table_end = source.index("\n\n", source.index(header))
         first = next(line for line in source.splitlines() if line.startswith(
-            "| Functional behavior across all three reference profiles |"))
+            "| Functional behavior across the banking, document-release, and OTCS registry profiles |"))
         second = next(line for line in source.splitlines() if line.startswith(
             "| Semantic contracts |"))
         refused = {
@@ -8879,6 +9721,333 @@ class ContractRegressions(unittest.TestCase):
                 self.assertEqual(engine.ledger.head(), head)
             self.assertEqual(first["outcome"], "COMMITTED")
 
+    def test_ledger_timestamps_follow_the_documented_grammar(self) -> None:
+        # The specification gives one grammar for event times and recorded_at:
+        # six fraction digits when the microsecond is nonzero, none otherwise.
+        from nc25_universal_ledger import utc_text
+        grammar = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?Z")
+        whole = datetime.fromisoformat("2026-12-06T12:00:00+00:00")
+        cases = [
+            (whole, "2026-12-06T12:00:00Z"),
+            (whole + timedelta(microseconds=5), "2026-12-06T12:00:00.000005Z"),
+            (whole + timedelta(microseconds=500000), "2026-12-06T12:00:00.500000Z"),
+        ]
+        written = [utc_text(value) for value, _ in cases]
+        self.assertEqual(written, [text for _, text in cases])
+        self.assertTrue(all(grammar.fullmatch(text) for text in written))
+        # The writers themselves: a real commit at a whole second and at two
+        # fractional ones writes the receipt's recorded_at and the event's
+        # event_time in this grammar; five microseconds needs the leading zeros.
+        # The expectation is spelled here, without utc_text.
+        for microseconds in (0, 5, 500000):
+            with self.subTest(microseconds=microseconds):
+                fixture = self.fixture()
+                engine, intent, _ = fixture.engine()
+                result = self.allow_permit(fixture, engine, intent)
+                fixture.clock.advance(microseconds=microseconds)
+                now = fixture.clock.now()
+                expected = now.strftime("%Y-%m-%dT%H:%M:%S") + (
+                    ".%06d" % now.microsecond if now.microsecond else "") + "Z"
+                receipt = engine.commit_execution(
+                    fixture.execution_request(engine, result, intent),
+                    actor_scope=ROLE_EXECUTOR,
+                    route_permit_hash=result["permit_hash"],
+                )
+                event = [item for item in engine.ledger.events_copy()
+                         if item["event_type"] == "EXECUTION_RECORDED"][-1]
+                self.assertEqual((receipt["recorded_at"], event["event_time"]), (expected, expected))
+                self.assertTrue(grammar.fullmatch(expected))
+
+    def test_two_failed_resource_limits_name_one_reason_under_every_hash_seed(self) -> None:
+        # Resources are checked in ascending resource_id order, so when the amount and the count
+        # both fail, the amount (money_minor_units) names the refusal under every hash seed.
+        def run(mode: str, seed: int, order: str = "ascending") -> list:
+            environment = dict(os.environ, PYTHONHASHSEED=str(seed))
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", HASH_SEED_TWO_LIMIT_CHILD, str(ROOT), mode, order],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=environment,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            return json.loads(result.stdout.strip().splitlines()[-1])
+
+        # Each limit alone refuses with a reason of its own, so the combined case is two failures.
+        self.assertEqual(
+            run("amount", 0),
+            [None, "REFUSAL", "EXECUTION_DENIED", "RESOURCE_PER_INTENT_LIMIT"],
+            "TWO_LIMIT_AMOUNT_ALONE",
+        )
+        self.assertEqual(
+            run("count", 0),
+            ["ALLOW", "REFUSAL", "EXECUTION_DENIED", "RESOURCE_WINDOW_LIMIT"],
+            "TWO_LIMIT_COUNT_ALONE",
+        )
+        expected = ["ALLOW", "REFUSAL", "EXECUTION_DENIED", "RESOURCE_PER_INTENT_LIMIT"]
+        reasons = {seed: run("both", seed) for seed in range(12)}
+        self.assertEqual(reasons, {seed: expected for seed in range(12)}, "TWO_LIMIT_REASON_BY_SEED")
+        # Declared and claimed in the opposite order, the amount still names the refusal: the order
+        # is the resource_id order, not the order of the declaration or of the claims.
+        reasons = {seed: run("both", seed, "reversed") for seed in range(3)}
+        self.assertEqual(reasons, {seed: expected for seed in range(3)}, "TWO_LIMIT_REASON_BY_RESOURCE_ID")
+
+    def test_engine_modules_never_give_an_unordered_set_an_order(self) -> None:
+        planted = (
+            "def gate(ids):\n"
+            "    pending = set(ids)\n"
+            "    for item in pending:\n"
+            "        return item\n"
+            "    first = next(iter(pending))\n"
+            "    return f'{pending}' + ','.join(pending) + str(sorted(pending)) + str(len(pending))\n"
+            "\n"
+            "\n"
+            "def other(items):\n"
+            "    pending = [item for item in items]\n"
+            "    for item in pending:\n"
+            "        return item\n"
+            "    return sorted(item for item in set(items)), sum(1 for item in set(items))\n"
+        )
+        self.assertEqual(
+            unordered_set_orderings(planted),
+            ["3: for", "5: iter", "6: join", "6: text"],
+            "SET_ORDER_DETECTOR",
+        )
+        cases = [
+            ("named expression result and binding",
+             "print((ids := {'x'}))\nprint(ids)", ["1: print", "2: print"]),
+            ("nested named expressions in an ordered container",
+             "print([(a := (b := frozenset()))][0])\nprint(sorted(b))", ["1: print"]),
+            ("named expression in a comprehension binds in its containing scope",
+             "def emit():\n"
+             "    marks = [bool((ids := set())) for x in [0]]\n"
+             "    print(ids)", ["3: print"]),
+            ("sorted named expression and order-independent alias",
+             "print(sorted(ids := set()))\nprint(len(ids))", []),
+            ("method looks past a class binding",
+             "ids = set()\nclass Box:\n    ids = ()\n    def emit(self): print(ids)", ["4: print"]),
+            ("method closes over a function outside its class",
+             "def outer():\n    ids = set()\n    class Box:\n"
+             "        ids = ()\n        def emit(self): print(ids)", ["5: print"]),
+            ("class constructor alias does not hide builtin in a method",
+             "class Box:\n    set = list\n    def emit(self): print(set())", ["3: print"]),
+            ("method parameter shadows the module independently",
+             "ids = set()\nclass Box:\n    def emit(self, ids): print(ids)", []),
+            ("class field is separate from the bare name in a method",
+             "ids = []\nclass Box:\n    ids = set()\n    def emit(self): print(ids)", []),
+            ("class body and method default use class namespace",
+             "ids = []\nclass Box:\n    ids = set()\n    print(ids)\n"
+             "    def emit(self, ids=print(ids)): pass", ["4: print", "5: print"]),
+            ("method decorator uses class namespace",
+             "class Box:\n    ids = set()\n    @decorate(print(ids))\n"
+             "    def emit(self, ids): pass", ["3: print"]),
+            ("nested class bases use enclosing class namespace",
+             "class Outer:\n    ids = set()\n    class Inner(base(print(ids))):\n"
+             "        ids = ()", ["3: print"]),
+            ("first comprehension iterable and body have different scopes",
+             "ids = set()\nclass Box:\n    ids = ()\n"
+             "    values = [print(ids) for i in ids]", ["4: print"]),
+            ("instance field",
+             "class Box:\n"
+             "    def save(self): self.ids = set()\n"
+             "    def take(self): return next(iter(self.ids))", ["3: iter"]),
+            ("lexical closure",
+             "def outer(items):\n"
+             "    pending = set(items)\n"
+             "    def consume(): print(pending)\n"
+             "    return consume()", ["3: print"]),
+            ("local return",
+             "def make(items): return set(items)\n"
+             "def take(items): a, b = make(items)", ["2: unpacking"]),
+            ("container and alias",
+             "def emit(items):\n"
+             "    box = {'items': set(items)}\n"
+             "    alias = box\n"
+             "    print(alias['items'])", ["4: print"]),
+            ("later zip argument",
+             "def pair(items): return zip(range(4), set(items))", ["1: zip"]),
+            ("unknown helper",
+             "def emit(items): external(items=set(items))", ["1: external"]),
+            ("unknown storage",
+             "def put(items, box): box['items'] = set(items)", ["1: unresolved store"]),
+            ("unknown conversion",
+             "def expose(items): return getattr(set(items), 'pop')()", ["1: getattr"]),
+            ("mutable field escapes",
+             "class Box:\n"
+             "    def __init__(self): self.ids = set()\n"
+             "    def save(self): external(self)", ["3: external"]),
+            ("nested container",
+             "def emit(items):\n"
+             "    wrapped = [[set(items)]]\n"
+             "    print(wrapped[:][0][0])", ["3: print"]),
+            ("field via lookup",
+             "class Box:\n"
+             "    def __init__(self): self.ids = set()\n"
+             "    def emit(self, field): print(getattr(self, field))", ["3: print"]),
+            ("constructor alias",
+             "def make(items):\n"
+             "    build = set\n"
+             "    print(build(items))", ["2: unresolved constructor reference"]),
+            ("builtin alias",
+             "from builtins import set as unique\n"
+             "def emit(items): print(unique(items))", ["2: print"]),
+            ("helper forwarding",
+             "def emit(*values, **options): return external(*values, **options)\n"
+             "emit(set())", ["2: emit"]),
+            ("order independent uses",
+             "def check(items):\n"
+             "    ids = set(items)\n"
+             "    alias = ids\n"
+             "    return (len(alias), not alias, 'x' in ids, ids == {'x'}, sorted(alias), frozenset(alias) <= ids)", []),
+            ("known helper",
+             "def show(items): return sorted(items)\n"
+             "def outer(items):\n"
+             "    bag = set(items)\n"
+             "    def emit(): return show(bag)\n"
+             "    return emit()", []),
+            ("same spelling in independent functions",
+             "def store(items):\n"
+             "    bag = set(items)\n"
+             "    return sorted(bag)\n"
+             "def use(items):\n"
+             "    bag = [1, 2]\n"
+             "    return print(bag)", []),
+            ("sorted field and container",
+             "class Box:\n"
+             "    def __init__(self): self.ids = set()\n"
+             "    def read(self): return sorted([self.ids][0])", []),
+            ("method return through an instance",
+             "class Box:\n"
+             "    def result(self): return set()\n"
+             "def emit(box): print(box.result())", ["3: print"]),
+            ("subclass method receives an instance call",
+             "class Base:\n"
+             "    def show(self, ids): return len(ids)\n"
+             "    def emit(self): return self.show(set())\n"
+             "class Loud(Base):\n"
+             "    def show(self, ids): print(ids)", ["5: print"]),
+            ("subclass method that only counts",
+             "class Base:\n"
+             "    def show(self, ids): return len(ids)\n"
+             "    def emit(self): return self.show(set())\n"
+             "class Quiet(Base):\n"
+             "    def show(self, ids): return len(ids)", []),
+            ("comprehension shadow",
+             "bag = set()\n"
+             "def use():\n"
+             "    other = [bag for bag in [1, 2]]\n"
+             "    print(bag)", ["4: print"]),
+            ("stable count",
+             "def size(items): return sum(1 for item in set(items))", []),
+            ("side effects inside sorted",
+             "def work(items): return sorted(emit(item) for item in set(items))", ["1: comprehension"]),
+            ("unsafe reducer",
+             "def work(items): return sum(weight(item) for item in set(items))", ["1: comprehension"]),
+            ("field annotation",
+             "class Box:\n"
+             "    def configure(self): self.ids: set[str]\n"
+             "    def emit(self): print(self.ids)", ["3: print"]),
+            ("rebound helper",
+             "def submit(ids): return len(ids)\n"
+             "submit = external\n"
+             "submit(set())", ["3: submit"]),
+            ("borrowed annotation",
+             "from typing import Set as Unique\n"
+             "def submit(ids: 'Unique[str]'): print(ids)", ["2: print"]),
+            ("unsafe reflection",
+             "class Box:\n"
+             "    def save(self): self.ids = set()\n"
+             "    def emit(self): print(getattr(self, '__dict__')['ids'])", ["3: print"]),
+            ("static method",
+             "class Box:\n"
+             "    @staticmethod\n"
+             "    def emit(ids): print(ids)\n"
+             "    def run(self): self.emit(set())", ["3: print"]),
+            ("decorator boundary",
+             "@replace\n"
+             "def emit(ids): return len(ids)\n"
+             "emit(set())", ["3: emit"]),
+            ("class method fallback",
+             "def emit():\n"
+             "    import builtins as b\n"
+             "    print(b.frozenset(('a', 'b')))", ["3: print"]),
+            ("dynamic result method",
+             "class Box:\n"
+             "    def make(self): return set()\n"
+             "def emit(obj): print(getattr(obj, 'make')())", ["3: print"]),
+            ("opaque instance method",
+             "class Box:\n"
+             "    def configure(self): self.ids = set()\n"
+             "    def emit(self): self.unknown()", ["3: unresolved method unknown"]),
+            ("stored callback",
+             "class Box:\n"
+             "    def __init__(self, callback):\n"
+             "        self.ids = set()\n"
+             "        self.callback = callback\n"
+             "    def emit(self): self.callback(123)", []),
+            ("class field",
+             "class Bag:\n    retained = frozenset()\n    def emit(self): print(self.retained)\n"
+             "print(Bag.retained)\nprint(sorted(Bag.retained))", ["3: print", "4: print"]),
+        ]
+        for label, snippet, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(unordered_set_orderings(snippet), expected, "SET_ORDER_DETECTOR")
+        imported = {
+            "source": "IDS = set()\ndef make(): return frozenset()",
+            "pkg.__init__": "",
+            "pkg.source": "from source import IDS, make",
+            "pkg.consumer": "from . import source as s\nfrom .source import IDS as alias\nprint(s.IDS)\nprint(s.make())\nprint(alias)\nprint(sorted(s.IDS))",
+            "reader": "import source as s\nfrom source import make\nprint(s.IDS)\nprint(s.make())\nprint(make())",
+        }
+        self.assertEqual(unordered_set_orderings(imported), [
+            "pkg/consumer.py:3: print", "pkg/consumer.py:4: print", "pkg/consumer.py:5: print",
+            "reader.py:3: print", "reader.py:4: print", "reader.py:5: print",
+        ], "SET_ORDER_IMPORTS")
+
+        # A caller can rely on a declared return type even if the body calls an external provider.
+        annotated_api = {"ext.api": "class View:\n    def ids(self) -> set[str]: return backend()"}
+        callers = {
+            "iteration": ("for key in view.ids(): print(key)", ["2: for"]),
+            "join": ("return ','.join(view.ids())", ["2: join"]),
+            "pick": ("return view.ids().pop()", ["2: pop"]),
+            "print": ("print(view.ids())", ["2: print"]),
+            "attribute lookup": ("print(getattr(view, 'ids')())", ["2: print"]),
+            "sorted result": ("print(sorted(view.ids()))", []),
+            "different method": ("print(view.count())", []),
+        }
+        for label, (statement, expected) in callers.items():
+            with self.subTest(annotated_return=label):
+                modules = {**annotated_api, "more.output": "def write(view):\n    " + statement}
+                self.assertEqual(unordered_set_orderings(modules),
+                                 ["more/output.py:" + issue for issue in expected],
+                                 "SET_ORDER_ANNOTATED_RETURN")
+
+        source_root = (ROOT / "sdk" / "python").resolve(strict=True)
+        sdk = {}
+        directories = [source_root]
+        while directories:
+            for path in sorted(directories.pop().iterdir()):
+                resolved = path.resolve(strict=True)
+                self.assertEqual(resolved, path, f"SET_ORDER_LINK {path}")
+                if path.is_dir():
+                    directories.append(path)
+                elif path.suffix == ".py":
+                    parts = path.relative_to(source_root).with_suffix("").parts
+                    self.assertTrue(all(part.isidentifier() for part in parts), f"SET_ORDER_MODULE_NAME {path}")
+                    sdk[".".join(parts)] = path.read_text(encoding="utf-8")
+        required = {
+            "nc25ol_reader", "nc25_otcs_bridge", "nc25_state_witness",
+            "nc25_universal_adapter", "nc25_universal_ledger",
+        }
+        self.assertFalse(required - sdk.keys(), "SET_ORDER_MODULES")
+        self.assertEqual(unordered_set_orderings(sdk), [], "SET_ORDER")
+        # Give each module an unsafe projection independently in the same scan.
+        mutated = {name: text + "\ndef emit_local_ids(items):\n    print(set(items))\n" for name, text in sdk.items()}
+        expected = sorted(f"{name.replace('.', '/')}.py:{len(text.splitlines())}: print"
+                          for name, text in mutated.items())
+        self.assertEqual(unordered_set_orderings(mutated), expected, "SET_ORDER_MODULE_COVERAGE")
+
     def test_operator_replays_hide_policy_invalidation_reasons(self) -> None:
         from nc25_universal_adapter import UniversalConnectionHttpAdapter
         from test_contract_conformance import _http_call
@@ -10126,13 +11295,15 @@ class ContractRegressions(unittest.TestCase):
 
     def test_schema_conformance_covers_every_shipped_profile(self) -> None:
         # The conformance docstring promises every shipped profile directory:
-        # its profile, declaration, grant, intent and evidence validate, and a
-        # directory without its own checks fails the population check.
+        # every shipped fixture validates. The task-handoff example builds its
+        # intent and evidence at runtime. An unchecked profile directory fails
+        # schema_profile_population.
         import test_contract_conformance as conformance
         expected = {
             "banking": {"schema_banking_profile", "schema_declaration", "schema_authority_grant", "schema_intent", "schema_evidence_bundle"},
             "document-release": {"schema_second_profile", "schema_second_declaration", "schema_second_authority_grant", "schema_second_intent", "schema_second_evidence_bundle"},
             "otcs": {"schema_otcs_profile", "schema_otcs_declaration", "schema_otcs_authority_grant", "schema_otcs_intent", "schema_otcs_evidence_bundle"},
+            "task-handoff": {"schema_task_handoff_profile", "schema_task_handoff_declaration", "schema_task_handoff_authority_grant"},
         }
         root = conformance.ROOT
         shipped = sorted(path.name for path in (root / "profiles").iterdir() if path.is_dir())
@@ -10162,12 +11333,29 @@ class ContractRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "candidate"
             shutil.copytree(root, copy_root, ignore=shutil.ignore_patterns("proof", "__pycache__"))
-            (copy_root / "profiles" / "unchecked").mkdir()
+            extra = copy_root / "profiles" / "unchecked"
+            extra.mkdir()
             _, failed, _ = run_schema(copy_root)
-        self.assertTrue(
-            any(item.startswith("schema_profile_population") for item in failed),
-            "population check passed an unchecked profile directory",
-        )
+            self.assertTrue(
+                any(item.startswith("schema_profile_population") for item in failed),
+                "population check passed an unchecked profile directory",
+            )
+            extra.rmdir()
+
+            fixture = copy_root / "profiles" / "task-handoff" / "reference-connection.json"
+            original = json.loads(fixture.read_text(encoding="utf-8"))
+            for kind, field, check_id in (
+                ("profile", "profile_id", "schema_task_handoff_profile"),
+                ("declaration", "declaration_id", "schema_task_handoff_declaration"),
+                ("grant", "grant_id", "schema_task_handoff_authority_grant"),
+            ):
+                with self.subTest(kind=kind):
+                    malformed = copy.deepcopy(original)
+                    malformed[kind][field] = ""
+                    fixture.write_text(json.dumps(malformed), encoding="utf-8")
+                    _, failed, skipped = run_schema(copy_root)
+                    self.assertEqual(skipped, [])
+                    self.assertEqual([item.partition(":")[0] for item in failed], [check_id])
 
     def test_http_conformance_without_date_time_checker_is_not_run(self) -> None:
         # Without its date-time checker the adapter fails closed on every POST,
@@ -10279,7 +11467,7 @@ class ContractRegressions(unittest.TestCase):
 
     def test_acceptance_unittest_total_is_the_declared_count(self) -> None:
         # 'Ran N tests' carries no total; taking N for both halves made N/N one
-        # number twice. The total is the module's declared count, counted apart.
+        # number twice. The total is what the module's loader collects, counted apart.
         import run_acceptance
         def transcript(suite):
             lines = io.StringIO()
@@ -10297,13 +11485,13 @@ class ContractRegressions(unittest.TestCase):
             if "(?P<total>" in count_pattern:
                 continue
             for summary, count in ((one, 1), (two, 2)):
-                self.assertTrue(all(re.search(marker, summary) for marker in markers),
+                self.assertTrue(all(run_acceptance.marker_present(marker, summary) for marker in markers),
                                 f"ACCEPTANCE_UNITTEST_TRANSCRIPT {step_id}: {summary}")
                 self.assertEqual(run_acceptance.extract_step_count(
                     step_id, summary, count_pattern, count), (count, count))
             with self.assertRaisesRegex(SystemExit, rf"^ACCEPTANCE_COUNT_NOT_PASS {step_id} passed=0 total=0$"):
                 run_acceptance.extract_step_count(step_id, empty, count_pattern, 0)
-            self.assertFalse(all(re.search(marker, skipped_summary) for marker in markers),
+            self.assertFalse(all(run_acceptance.marker_present(marker, skipped_summary) for marker in markers),
                              f"ACCEPTANCE_UNITTEST_SKIP {step_id}: {skipped_summary}")
 
         pattern = r"Ran (?P<passed>\d+) tests"
@@ -10330,6 +11518,250 @@ class ContractRegressions(unittest.TestCase):
             run_acceptance.declared_test_count("tests/test_reader.py", environment, timeout=10),
             unittest.defaultTestLoader.loadTestsFromName("test_reader").countTestCases(),
         )
+
+    def test_counts_markers_and_verdicts_are_read_from_one_whole_line(self) -> None:
+        # Counts, markers and verdicts are read only from whole lines that begin where they are read. The
+        # verdict is the first verdict line after the one Ran line, in that line's stream: an OK a test
+        # prints before the summary, after it or in the other stream must not stand in for it, and a second
+        # Ran line leaves the run's count and verdict ambiguous. Every line of a count's family, and of the
+        # package verifier's external-core markers, is read whatever its outcome, and there must be one.
+        import run_acceptance
+        import check_local_release_examples as examples
+        from types import SimpleNamespace
+
+        def transcript(*tests):
+            lines = io.StringIO()
+            unittest.TextTestRunner(stream=lines).run(unittest.TestSuite(tests))
+            return lines.getvalue()
+
+        def skipped():
+            raise unittest.SkipTest("synthetic skip")
+
+        def failed():
+            raise AssertionError("synthetic failure")
+
+        passing = unittest.FunctionTestCase(lambda: None)
+        clean = transcript(passing, unittest.FunctionTestCase(lambda: None))
+        skip = transcript(passing, unittest.FunctionTestCase(skipped))
+        fail = transcript(passing, unittest.FunctionTestCase(failed))
+        # Each case is (stdout, stderr); unittest writes its summary to stderr unless told otherwise.
+        planted = {
+            "skip, OK before": ("", "OK\n" + skip),
+            "failure, OK before": ("", "OK\n" + fail),
+            "skip, OK after": ("", skip + "OK\n"),
+            "failure, OK after": ("", fail + "OK\n"),
+            "skip, OK in stdout": ("OK\n", skip),
+            "skip in stdout, OK in stderr": (skip, "OK\n"),
+            "two Ran lines": ("", "Ran 2 tests in 0.000s\n\nOK\n" + clean),
+        }
+        self.assertEqual(run_acceptance.unittest_verdict(clean), "OK")
+        self.assertTrue(run_acceptance.marker_present(run_acceptance.UNITTEST_OK, clean, ("", clean)), clean)
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "test_pair.py").write_text(
+                "import unittest\n\n\nclass Pair(unittest.TestCase):\n"
+                "    def test_one(self):\n        pass\n\n    def test_two(self):\n        pass\n",
+                encoding="utf-8", newline="\n")
+            expected = examples.defined_test_ids(Path(directory))
+            verbose = "test_one (test_pair.Pair.test_one) ... ok\ntest_two (test_pair.Pair.test_two) ... ok\n"
+            self.assertTrue(examples.complete(SimpleNamespace(stdout="", stderr=verbose + clean), expected), clean)
+            for case, (stdout, stderr) in planted.items():
+                with self.subTest(case=case):
+                    self.assertFalse(run_acceptance.marker_present(
+                        run_acceptance.UNITTEST_OK, stdout + "\n" + stderr, (stdout, stderr)),
+                        f"ACCEPTANCE_VERDICT_AFTER_RAN {case}")
+                    self.assertFalse(examples.complete(SimpleNamespace(stdout=stdout, stderr=verbose + stderr), expected),
+                                     f"EXAMPLE_VERDICT_AFTER_RAN {case}")
+            # A diagnostic that mentions a summary line in passing is not that line: counts and markers
+            # are read only from the start of a line.
+            mentioned = "note: expected Ran 9 tests in 0.001s\n" + clean
+            self.assertTrue(examples.complete(SimpleNamespace(stdout="", stderr=verbose + mentioned), expected),
+                            "EXAMPLE_COUNT_LINE_START")
+            # A line that only begins like the summary is not the summary.
+            prose = "Ran 2 tests scheduled\n\nOK\n"
+            self.assertFalse(examples.complete(SimpleNamespace(stdout="", stderr=verbose + prose), expected),
+                             "EXAMPLE_COUNT_WHOLE_LINE")
+
+        def counted(step_id, output, pattern, declared=None):
+            try:
+                return run_acceptance.extract_step_count(step_id, output, pattern, declared)
+            except SystemExit as error:
+                return str(error)
+
+        self.assertEqual(counted("contract_regressions", mentioned, run_acceptance.UNITTEST_COUNT_PATTERN, 2), (2, 2),
+                         "ACCEPTANCE_COUNT_LINE_START")
+        script = next(row for row in run_acceptance.STEPS if row[0] == "safety_mutations")
+        noted = "note: SAFETY_MUTATIONS=9/9 PASS was expected\nSAFETY_MUTATIONS=1/1 PASS\n"
+        self.assertEqual(counted("safety_mutations", noted, script[3]), (1, 1), "ACCEPTANCE_COUNT_LINE_START")
+        self.assertFalse(run_acceptance.marker_present(script[2][0], "note: SAFETY_MUTATIONS=1/1 PASS was expected\n"),
+                         "ACCEPTANCE_MARKER_LINE_START")
+        self.assertIn("ACCEPTANCE_COUNT_INVALID",
+                      str(counted("contract_regressions", prose, run_acceptance.UNITTEST_COUNT_PATTERN, 2)),
+                      "ACCEPTANCE_COUNT_WHOLE_LINE")
+        example = run_acceptance.EXAMPLE_STEP
+        diagnostic = "note: EXAMPLE_CHECKS=9/9 PASS was expected\n"
+        self.assertEqual(counted("example_checks", diagnostic + "EXAMPLE_CHECKS=10/10 PASS\n", example[3]), (10, 10),
+                         "EXAMPLE_STEP_COUNT_LINE_START")
+        self.assertIn("ACCEPTANCE_COUNT_INVALID", str(counted("example_checks", diagnostic, example[3])),
+                      "EXAMPLE_STEP_COUNT_LINE_START")
+        self.assertFalse(run_acceptance.marker_present(example[2][0], diagnostic), "EXAMPLE_STEP_MARKER_LINE_START")
+        conformance = next(row for row in run_acceptance.STEPS if row[0] == "contract_conformance")
+        self.assertEqual(counted("contract_conformance", "CONTRACT_CONFORMANCE=68/68 PASS\n", conformance[3]), (68, 68),
+                         "COUNT_FAMILY_ONE_LINE")
+        self.assertIn("ACCEPTANCE_COUNT_INVALID", str(counted(
+            "contract_conformance", "CONTRACT_CONFORMANCE=68/68 PASS\nCONTRACT_CONFORMANCE=67/68 FAIL\n",
+            conformance[3])), "COUNT_FAMILY_ONE_LINE")
+        self.assertIn("ACCEPTANCE_COUNT_INVALID", str(counted(
+            "example_checks", "EXAMPLE_CHECKS=10/10 PASS\nEXAMPLE_CHECKS=9/10 FAIL\n", example[3])),
+            "COUNT_FAMILY_ONE_LINE")
+        core = "SOURCE_MODE=strict\nEXTERNAL_SOURCE_CHECKS=PASS\n"
+        self.assertEqual(run_acceptance.external_core(core),
+                         {"source_mode": "strict", "external_source_checks": "PASS"}, "EXTERNAL_CORE_ONE_LINE")
+        for label, planted in (("a second source mode", core + "SOURCE_MODE=standalone\n"),
+                               ("a second check status", core + "EXTERNAL_SOURCE_CHECKS=NOT_RUN\n"),
+                               ("a value with a space", "SOURCE_MODE=strict mode\nEXTERNAL_SOURCE_CHECKS=PASS\n")):
+            with self.subTest(external_core=label):
+                with self.assertRaises(SystemExit, msg=f"EXTERNAL_CORE_ONE_LINE {label}") as stopped:
+                    run_acceptance.external_core(planted)
+                self.assertIn("ACCEPTANCE_EXTERNAL_CORE_MARKER_INVALID", str(stopped.exception),
+                              f"EXTERNAL_CORE_ONE_LINE {label}")
+
+    def test_example_test_count_reads_every_definition(self) -> None:
+        import check_local_release_examples as examples
+        from types import SimpleNamespace
+
+        source = ("import unittest\nclass A(unittest.TestCase):\n"
+                  "    def test_a(self):\n        pass\n    def test_b(self):\n        pass\n")
+        expected = ("test_case.A.test_a", "test_case.A.test_b")
+
+        def verbose(*names):
+            return "".join(f"{name.rsplit('.', 1)[1]} ({name}) ... ok\n" for name in names)
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            path = directory / "test_case.py"
+            cache = directory / "__pycache__"
+            cache.mkdir()
+            (cache / "test_irrelevant.py").write_text(source, encoding="utf-8")
+            forms = {
+                "plain": source.encode("utf-8"),
+                "utf8 BOM": source.encode("utf-8-sig"),
+                "declared Latin-1": ("# coding: latin-1\n# café\n" + source).encode("latin-1"),
+                "a definition inside a string": (source + 'SOURCE = """\ndef test_a():\n    pass\n"""\n').encode("utf-8"),
+                "local generator helper": source.replace(
+                    "    def test_a(self):\n        pass",
+                    "    def test_a(self):\n        def values():\n            yield 1\n        list(values())"
+                ).encode("utf-8"),
+            }
+            for case, data in forms.items():
+                with self.subTest(case=case):
+                    path.write_bytes(data)
+                    self.assertEqual(examples.defined_test_ids(directory), expected, f"CENSUS_IDENTITY {case}")
+                    self.assertEqual(examples.defined_tests(directory), 2, f"CENSUS_IDENTITY {case}")
+
+            rejected = {
+                "a name defined twice": (source.replace("def test_b", "def test_a"), "DUPLICATE"),
+                "two classes of one name": (source + "class A(unittest.TestCase):\n    def test_c(self):\n        pass\n", "DUPLICATE"),
+                "an alias rebound by an assignment expression": (
+                    "import unittest\nBase = unittest.TestCase\nFalse and (Base := object)\n"
+                    "class A(Base):\n    def test_a(self):\n        pass\n", "CLASS"),
+                "a test case reached through a submodule alias": (
+                    "from unittest import case as Cases\nclass A(Cases.TestCase):\n    def test_a(self):\n        pass\n",
+                    "CLASS"),
+                "a class that is not a test case": (source.replace("unittest.TestCase", "object"), "CLASS"),
+                "a definition in a branch that never runs": (source + "if False:\n    def test_dead():\n        pass\n", "DECLARATION"),
+                "a nested definition": (source + "def outer():\n    def test_inner():\n        pass\n", "DECLARATION"),
+                "a decorated test class": (source.replace("class A", "@decorate\nclass A"), "CLASS"),
+                "a decorated test method": (source.replace("    def test_a", "    @decorate\n    def test_a"), "DECLARATION"),
+                "an asynchronous definition": (source.replace("    def test_a", "    async def test_a"), "ASYNC"),
+                "a generator": (source.replace("        pass", "        yield 1", 1), "GENERATOR"),
+                "a delegating generator": (source.replace("        pass", "        yield from [1]", 1), "GENERATOR"),
+            }
+            for case, (bad, marker) in rejected.items():
+                with self.subTest(case=case):
+                    path.write_text(bad, encoding="utf-8", newline="\n")
+                    with self.assertRaisesRegex(SystemExit, f"EXAMPLE_UNITTEST_{marker}", msg=f"CENSUS_REFUSAL {case}"):
+                        examples.defined_test_ids(directory)
+
+            path.write_text(source, encoding="utf-8", newline="\n")
+            nested = directory / "nested"
+            nested.mkdir()
+            for nested_name in ("__init__.py", "test_other.py"):
+                with self.subTest(nested=nested_name):
+                    nested_file = nested / nested_name
+                    nested_file.write_text("", encoding="utf-8")
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "EXAMPLE_UNITTEST_LAYOUT", msg=f"CENSUS_LAYOUT {nested_name}"):
+                            examples.defined_test_ids(directory)
+                    finally:
+                        nested_file.unlink()
+
+            outputs = {
+                "full": (verbose(*expected), 2, True),
+                "description": ("test_a (test_case.A.test_a)\nA clean description ... ok\n" + verbose(expected[1]), 2, True),
+                "too few reported": (verbose(*expected), 1, False),
+                "too many reported": (verbose(*expected), 3, False),
+                "equal count missing identity": (verbose(expected[0]), 2, False),
+                "equal count different identity": (verbose(expected[0], "test_case.A.test_other"), 2, False),
+                "equal count repeated identity": (verbose(expected[0], expected[0]), 2, False),
+                "right identities plus repeat": (verbose(*expected, expected[0]), 2, False),
+            }
+            for case, (lines, ran, accepted) in outputs.items():
+                with self.subTest(case=case):
+                    noun = "test" if ran == 1 else "tests"
+                    outcome = SimpleNamespace(stdout="", stderr=lines + f"Ran {ran} {noun} in 0.001s\n\nOK\n")
+                    self.assertEqual(examples.complete(outcome, expected), accepted, f"CENSUS_AGAINST_RUN {case}")
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "test_receiver.py").write_text(
+                "import unittest\n"
+                "class Receiver(unittest.TestCase):\n"
+                "    def __init__(self, name='runTest'):\n"
+                "        super().__init__(name)\n"
+                "        if name.endswith('_other'):\n"
+                "            setattr(self, name, getattr(type(self)('test_pos'), name))\n"
+                "    def test_pos(case, /): pass\n"
+                "    def test_pos_other(case, /): case.assertEqual(case._testMethodName, 'test_pos')\n"
+                "    def test_args(*cases, note=None): pass\n"
+                "    def test_args_other(*cases, note=None): cases[0].assertEqual(cases[0]._testMethodName, 'test_pos')\n", encoding="utf-8")
+            receipt = directory / "successes.json"
+            child = subprocess.run([sys.executable, "-B", examples.__file__, "--suite-evidence", str(directory),
+                                    str(receipt)], capture_output=True, text=True, env=examples.example_environment())
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertTrue(examples.complete(child, examples.defined_test_ids(directory)), child.stderr)
+            self.assertEqual(json.loads(receipt.read_bytes()),
+                             ["test_receiver.Receiver.test_args", "test_receiver.Receiver.test_pos"],
+                             "CENSUS_REQUIRES_CALLEE_RECEIVER")
+
+        rows = "PASS receive before commit\nPASS return leaves the task open\n"
+        summary = "TASK_HANDOFF_MUTATIONS=2/2 PASS\n"
+        clean = rows + summary
+        self.assertTrue(examples.mutations_complete(clean), "TASK_MUTATION_EXACT clean")
+        bad = {
+            "missing summary": (rows, "MUTATION_LINE"),
+            "duplicate summary": (clean + summary, "MUTATION_LINE"),
+            "contradictory summary": (clean + "TASK_HANDOFF_MUTATIONS=1/2 FAIL\n", "MUTATION_LINE"),
+            "wrong total": (rows + "TASK_HANDOFF_MUTATIONS=3/3 PASS\n", "MUTATION_VS_DECLARED"),
+            "missing case": (clean.replace("PASS receive before commit\n", ""), "MUTATION_CASES"),
+            "duplicate case": (clean + "PASS receive before commit\n", "MUTATION_CASES"),
+            "extra case": (clean + "PASS unexpected case\n", "MUTATION_CASES"),
+            "contradictory case": (clean + "FAIL receive before commit\n", "MUTATION_CASES"),
+        }
+        for case, (transcript, marker) in bad.items():
+            with self.subTest(mutation=case):
+                self.assertEqual(examples.mutation_summary_error(transcript), marker, f"TASK_MUTATION_EXACT {case}")
+                self.assertFalse(examples.mutations_complete(transcript), f"TASK_MUTATION_EXACT {case}")
+
+    def test_captured_children_run_without_colour(self) -> None:
+        # From Python 3.14 unittest can colour its verdict, and a coloured OK is not the bare OK the
+        # readers require: every child whose output the checks read runs with colour off, whatever the
+        # caller set.
+        import run_acceptance
+        import check_local_release_examples as examples
+        self.assertEqual(run_acceptance.acceptance_environment({"PYTHON_COLORS": "1"}).get("PYTHON_COLORS"), "0",
+                         "COLOUR_OFF acceptance")
+        with patch.dict(os.environ, {"PYTHON_COLORS": "1"}):
+            self.assertEqual(examples.example_environment().get("PYTHON_COLORS"), "0", "COLOUR_OFF examples")
 
     def test_acceptance_steps_never_inherit_a_mutant_override(self) -> None:
         # The reader and adapter suites take their subject from a *_MUTANT variable;
@@ -10378,7 +11810,10 @@ class ContractRegressions(unittest.TestCase):
                   ('TIMEOUT', True, 'count'), ('TIMEOUT', True, 'exhausted'), ('PASS', True, 'bounded')]
         for outcome, provisional, fault in modes:
             with self.subTest(outcome=outcome, provisional=provisional, fault=fault), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory) / 'acceptance.json'
+                # run_acceptance resolves --json-output. A temporary directory reached through a short or
+                # linked name (an 8.3 TEMP on Windows, /var on macOS) differs from its resolved form, and
+                # the planted output fault below compares paths, so the fixture resolves it as well.
+                output = Path(directory).resolve() / 'acceptance.json'
                 mode = 'PROVISIONAL' if provisional else 'FINAL'
                 captured = io.StringIO()
                 calls = []
@@ -10433,7 +11868,7 @@ class ContractRegressions(unittest.TestCase):
                         raise OSError('synthetic process startup failure')
                     row = run_acceptance.STEPS[index]
                     step_id = row[0]
-                    text = 'Ran 2 tests\nOK\n'
+                    text = 'Ran 2 tests in 0.000s\nOK\n'
                     prefixes = {'safety_mutations': 'SAFETY_MUTATIONS', 'contract_conformance': 'CONTRACT_CONFORMANCE',
                                 'state_witness_mutations': 'STATE_WITNESS_MUTATIONS',
                                 'failure_surface_ratchet': 'FAILURE_SURFACE_RATCHET', 'package_verifier': 'PACKAGE_CHECKS'}
@@ -10441,6 +11876,10 @@ class ContractRegressions(unittest.TestCase):
                         text = prefixes[step_id] + '=1/1 PASS\n'
                     if step_id == 'package_verifier':
                         text += 'SOURCE_MODE=strict\nEXTERNAL_SOURCE_CHECKS=PASS\n'
+                    if step_id == 'contract_regressions':
+                        # A nested run's lines in a step's output, a PASS line of the same step and a stage
+                        # summary among them: the runner prints them indented, under its own lines.
+                        text = 'PASS ACCEPTANCE_STEP contract_regressions seconds=9.5\nACCEPTANCE_STEPS=11/11 PASS\n' + text
                     options['stdout'].write(text.encode('utf-8'))
                     options['stderr'].write(b'synthetic stderr retained\n')
                     runtime_path.write_text(json.dumps({'target': str((run_acceptance.ROOT / relative).resolve()),
@@ -10489,6 +11928,17 @@ class ContractRegressions(unittest.TestCase):
                             if line.startswith(('ACCEPTANCE_STEPS=', 'ACCEPTANCE_PROVISIONAL_STEPS='))]
                 if outcome == 'PASS':
                     prefix = 'ACCEPTANCE_PROVISIONAL_STEPS' if provisional else 'ACCEPTANCE_STEPS'
+                    journal = captured.getvalue().splitlines()
+                    indent = run_acceptance.STEP_OUTPUT_INDENT
+                    outer = [line for line in journal if line.startswith('PASS ACCEPTANCE_STEP contract_regressions ')]
+                    self.assertEqual(len(outer), 1, 'STEP_OUTPUT_INDENTED')
+                    self.assertNotEqual(outer[0], 'PASS ACCEPTANCE_STEP contract_regressions seconds=9.5',
+                                        'STEP_OUTPUT_INDENTED')
+                    self.assertIn(indent + 'PASS ACCEPTANCE_STEP contract_regressions seconds=9.5', journal,
+                                  'STEP_OUTPUT_INDENTED')
+                    self.assertIn(indent + 'SAFETY_MUTATIONS=1/1 PASS', journal, 'STEP_OUTPUT_INDENTED')
+                    self.assertFalse([line for line in journal if line.startswith('SAFETY_MUTATIONS=')],
+                                     'STEP_OUTPUT_INDENTED')
                     self.assertEqual(verdicts, [f'{prefix}=11/11 PASS'], 'ACCEPTANCE_TERMINAL_REPORT_STATE')
                     self.assertEqual([row['status'] for row in result['steps']], ['PASS'] * len(run_acceptance.STEPS))
                     self.assertEqual(result['acceptance_steps']['passed'], len(run_acceptance.STEPS))

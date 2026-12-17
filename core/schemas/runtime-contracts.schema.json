@@ -523,7 +523,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 900,
-          "description": "The permit's effective lifetime in whole seconds: the configured TTL capped by the authority-grant and declaration expiries, rounded up and never below one, so that issued_at + ttl_seconds equals expires_at to the second."
+          "description": "The permit's effective lifetime in whole seconds: the configured TTL capped by the authority-grant and declaration expiries, rounded up and never below one, so issued_at + ttl_seconds can exceed expires_at by less than one second; expires_at is the exact cutoff."
         },
         "expires_at": {"type": "string", "format": "date-time"}
       }
