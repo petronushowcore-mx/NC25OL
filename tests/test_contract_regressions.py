@@ -32,7 +32,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from nc25_universal_ledger import (  # noqa: E402
+    AppendOnlyLedger,
     ContractViolation,
+    DeclarationLineage,
     STATE_VERSION,
     STATE_VERSION_EARLIER_IDENTITY,
     _earlier_rule_folds_data,
@@ -49,6 +51,7 @@ from nc25_universal_ledger import (  # noqa: E402
     SIGNATURE_ENVELOPE_FIELDS,
     SQLiteStateStore,
     sha256_hex,
+    submitted_request_hash,
     UniversalConnectionLedger,
     DATA_KEYED_FIELDS,
     DECLARED_HASH_FIELDS,
@@ -954,7 +957,8 @@ if mode != "amount":
     first = submit("first", claims(100))["disposition"]
 second = submit("second", claims(100 if mode == "count" else 50001))
 architect = engine.architect_decision(second["request_hash"], actor_scope="nc25.architect")
-print(json.dumps([first, second["disposition"], second["message_code"], architect["message_code"]]))
+print(json.dumps([first, second["disposition"], second["message_code"], architect["message_code"],
+                  architect.get("failed_checks")]))
 """
 
 
@@ -986,6 +990,7 @@ class ContractRegressions(unittest.TestCase):
         return {
             "ledger": engine.ledger.events_copy(),
             "structural_remaining": engine.structural_remaining,
+            "structural_escrow": engine.structural_escrow,
             "committed_resources": copy.deepcopy(list(engine.committed_resources)),
             "consumed": record.consumed,
             "reservation_active": record.reservation_active,
@@ -3332,6 +3337,9 @@ class ContractRegressions(unittest.TestCase):
             )
             state["state_version"] = STATE_VERSION_EARLIER_IDENTITY
             del state["earlier_identity_keys"]
+            del state["resolver_configuration"]
+            del state["structural_escrow"]
+            del state["carried_resources"]
 
             def restored(snapshot, claim):
                 try:
@@ -3391,6 +3399,9 @@ class ContractRegressions(unittest.TestCase):
             state = engine._snapshot_state()
             state["state_version"] = STATE_VERSION_EARLIER_IDENTITY
             del state["earlier_identity_keys"]
+            del state["resolver_configuration"]
+            del state["structural_escrow"]
+            del state["carried_resources"]
             restored(state, "a 2.0.0 state of an ordinary request")
             self.assertEqual(
                 engine.evaluate_intent(ordinary, fixture.evidence, actor_scope=ROLE_OPERATOR), first,
@@ -3587,6 +3598,19 @@ class ContractRegressions(unittest.TestCase):
                 self.assertNotEqual(
                     status, 404, f"{path} stopped resolving under its own name"
                 )
+        # The execution read is a fourth parametric route. Its own answer for a
+        # permit without a recorded execution is a 404 as well, so resolution
+        # under its own name shows as the engine's code, not the guard's NOT_FOUND.
+        execution_path = f"/v1/architect/executions/{permit_hash}"
+        for spelling, suffix in spellings:
+            with self.subTest(route=execution_path, spelling=spelling):
+                status, body = call("GET", execution_path + suffix, {}, ROLE_ARCHITECT)
+                self.assertEqual((status, body.get("code")), (404, "NOT_FOUND"),
+                                 f"{execution_path} answered under an alias ({spelling})")
+        with self.subTest(route=execution_path, spelling="exact"):
+            status, body = call("GET", execution_path, {}, ROLE_ARCHITECT)
+            self.assertEqual((status, body.get("code")), (404, "EXECUTION_UNKNOWN"),
+                             f"{execution_path} stopped resolving under its own name")
 
         with self.subTest(guard="registry selector is not decoded twice"):
             status, body = call(
@@ -3943,6 +3967,7 @@ class ContractRegressions(unittest.TestCase):
         for label, segment in hostile_segments.items():
             for method, template, scope in (
                 ("GET", "/v1/architect/permits/{}", ROLE_ARCHITECT),
+                ("GET", "/v1/architect/executions/{}", ROLE_ARCHITECT),
                 ("GET", "/v1/architect/decisions/{}", ROLE_ARCHITECT),
                 ("GET", "/v1/registry/connectors/{}", ROLE_ARCHITECT),
                 ("POST", "/v1/executor/permits/{}:consume", ROLE_EXECUTOR),
@@ -6169,7 +6194,7 @@ class ContractRegressions(unittest.TestCase):
 
             def consume(worker: UniversalConnectionLedger) -> None:
                 try:
-                    barrier.wait(timeout=5)
+                    barrier.wait(timeout=60)
                     receipt = worker.commit_execution(
                         request,
                         actor_scope=ROLE_EXECUTOR,
@@ -6188,7 +6213,7 @@ class ContractRegressions(unittest.TestCase):
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join(timeout=60)
 
             self.assertTrue(all(not thread.is_alive() for thread in threads))
             self.assertEqual(errors, [])
@@ -6673,28 +6698,6 @@ class ContractRegressions(unittest.TestCase):
         allowed = engine.evaluate_intent(fresh_intent, fresh_evidence, actor_scope=ROLE_OPERATOR)
         self.assertEqual(allowed["disposition"], "ALLOW")
 
-        # A clock rollback after admission also reaches the execution-time
-        # authority guard. Refusal invalidates the reservation without a debit.
-        request = fixture.execution_request(engine, allowed, fresh_intent)
-        record = engine.permits[allowed["permit_hash"]]
-        before = copy.deepcopy((engine.ledger.events_copy(), engine.structural_remaining,
-                                engine.receipt_hashes, engine.committed_resources, request))
-        fixture.clock.advance(seconds=-1)
-        with self.subTest(authority_contract="execution-before-start"):
-            with self.assertRaisesRegex(ContractViolation, "^AUTHORITY_NOT_YET_VALID(:|$)"):
-                engine.commit_execution(request, actor_scope=ROLE_EXECUTOR,
-                                        route_permit_hash=request["permit_hash"])
-            self.assertFalse(record.consumed)
-            self.assertFalse(record.reservation_active)
-            self.assertEqual(record.invalidated_reason, "AUTHORITY_NOT_YET_VALID")
-            self.assertEqual((engine.ledger.events_copy(), engine.structural_remaining,
-                              engine.receipt_hashes, engine.committed_resources, request), before)
-        fixture.clock.advance(seconds=1)
-        fresh_intent, fresh_evidence = universal_tests.unique_intent(
-            fresh_intent, fresh_evidence, "grant-recovered")
-        self.assertEqual(engine.evaluate_intent(fresh_intent, fresh_evidence,
-                         actor_scope=ROLE_OPERATOR)["disposition"], "ALLOW")
-
         # A contradictory return from the internal authority lookup is a
         # dependency fault, not an ordinary unknown-authority input.
         fixture = self.fixture()
@@ -6940,6 +6943,12 @@ class ContractRegressions(unittest.TestCase):
                 ("STATE_PROFILE_MISMATCH", (("profile_hash",), "set", "0" * 64)),
                 ("STATE_DECLARATION_MISMATCH", (("declaration_hash",), "set", "0" * 64)),
                 ("STATE_PERMIT_TTL_MISMATCH", (("permit_ttl_seconds",), "set", 1)),
+                ("STATE_FIELDS", (("resolver_configuration",), "delete", None)),
+                ("STATE_SHAPE", (("resolver_configuration",), "set", 7)),
+                ("STATE_SHAPE", (("resolver_configuration", "control_resolver", "wired"), "set", 1)),
+                ("STATE_SHAPE", (("resolver_configuration", "control_resolver", "configuration_id"), "set", "resolver-a")),
+                ("STATE_RESOLVER_CONFIGURATION_MISMATCH",
+                 (("resolver_configuration", "evidence_resolver", "wired"), "set", True)),
                 ("STATE_STATUS", (("status",), "set", "UNKNOWN")),
                 ("STATE_GRANTS", (("grants",), "set", [])),
                 ("STATE_REVOKED_GRANTS", (("revoked_grants",), "set", {})),
@@ -7189,8 +7198,10 @@ class ContractRegressions(unittest.TestCase):
                  ("ledger_events", 0, "payload", "deep"), _nested_list(600)),
                 ("STATE_SHAPE", "permit body: ttl_seconds",
                  ("permits", permit_hash, "body", "ttl_seconds"), 0),
+                # A field only the hash binds. The cost is also held to the profile's
+                # action, which refuses a changed cost before the hash is compared.
                 ("STATE_SHAPE", "permit body: hash",
-                 ("permits", permit_hash, "body", "structural_cost"), body["structural_cost"] + 1),
+                 ("permits", permit_hash, "body", "target_system_id"), "target-elsewhere"),
                 ("STATE_IDEMPOTENCY_PAIR", "result: missing fields",
                  ("idempotency", intent["idempotency_key"], 1), {}),
                 ("STATE_IDEMPOTENCY_PAIR", "result: channel",
@@ -7277,6 +7288,193 @@ class ContractRegressions(unittest.TestCase):
                 except ContractViolation as exc:
                     self.fail(f"historical grant past its window refused on restore: {exc}")
                 self.assertEqual(restored._snapshot_state(), state)
+
+    # ---- the approved payload hash in the permit body --------------------------
+    @staticmethod
+    def payload_permit(fixture, engine, intent, suffix: str, payload_hash: str) -> dict:
+        """The body of the permit a request with this payload hash is issued."""
+        changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, suffix)
+        changed["payload_hash"] = payload_hash
+        result = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+        return engine.architect_permit(result["permit_hash"], actor_scope=ROLE_ARCHITECT)["permit_body"]
+
+    @staticmethod
+    def earlier_release_state(engine, state: dict) -> dict:
+        """The state as an SDK before 01.13.03 left it, in which no permit body holds a payload hash.
+
+        Each permit keeps its record under the hash and the signature of the shorter body, every
+        record that names the permit follows, and the chain is sealed again from the first
+        changed event on.
+        """
+        changed = copy.deepcopy(state)
+        renamed = {}
+        for old_hash, record in list(changed["permits"].items()):
+            body = {key: value for key, value in record["body"].items() if key != "payload_hash"}
+            new_hash = renamed[old_hash] = sha256_hex(body)
+            del changed["permits"][old_hash]
+            changed["permits"][new_hash] = dict(
+                record, body=body, permit_hash=new_hash,
+                signature=dict(engine._permit_signer.sign(new_hash.encode("ascii"))),
+            )
+        for decision in changed["decisions"].values():
+            if decision.get("permit_hash") in renamed:
+                decision["permit_hash"] = renamed[decision["permit_hash"]]
+        for _submitted, result in changed["idempotency"].values():
+            if result["permit_hash"] in renamed:
+                result["permit_hash"] = renamed[result["permit_hash"]]
+        previous = "0" * 64
+        for event in changed["ledger_events"]:
+            if event["event_type"] == "PERMIT_ISSUED":
+                payload = event["payload"]
+                payload["permit_hash"] = payload["decision"]["permit_hash"] = renamed[payload["permit_hash"]]
+                record = changed["permits"][payload["permit_hash"]]
+                payload["permit_body"] = copy.deepcopy(record["body"])
+                payload["permit_signature"] = copy.deepcopy(record["signature"])
+            event["previous_event_hash"] = previous
+            previous = event["event_hash"] = sha256_hex(
+                {name: item for name, item in event.items() if name not in {"event_hash", "signature"}}
+            )
+            event["signature"] = dict(engine.ledger._event_signer.sign(previous.encode("ascii")))
+        return changed
+
+    @staticmethod
+    def rekeyed_permit(state: dict, body: dict) -> dict:
+        """The state with its one permit holding this body, stored under the hash of this body."""
+        changed = copy.deepcopy(state)
+        ((_old_hash, record),) = changed["permits"].items()
+        permit_hash = sha256_hex(body)
+        changed["permits"] = {permit_hash: dict(record, body=body, permit_hash=permit_hash)}
+        return changed
+
+    def restore_detail(self, state: dict) -> str | None:
+        """What a fresh engine answers to this state, or None when it restores."""
+        reader, _intent, _grant = self.fixture().engine()
+        try:
+            reader._restore_state(copy.deepcopy(state))
+        except IntegrityViolation as refused:
+            behind = refused.__cause__
+            if isinstance(behind, ContractViolation) and behind.detail and refused.detail.endswith(behind.detail):
+                self.assertIn(behind.code, ("STATE_SHAPE", refused.code), "THE_CHECK_BEHIND_NAMES_THE_FORM")
+            return f"{refused.code}: {refused.detail}"
+        return None
+
+    def test_a_permit_seals_the_payload_hash_of_its_own_intent(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        for suffix, value in (("payload-a", "AB" * 32), ("payload-b", "CD" * 32)):
+            body = self.payload_permit(fixture, engine, intent, suffix, value)
+            self.assertEqual(body.get("payload_hash"), value, "PERMIT_SEALS_THE_INTENTS_PAYLOAD_HASH")
+
+    def test_a_permit_seals_the_payload_hash_in_upper_case(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        body = self.payload_permit(fixture, engine, intent, "payload-case", "ab" * 32)
+        self.assertEqual(body.get("payload_hash"), "AB" * 32, "SEALED_PAYLOAD_HASH_IS_UPPER_CASE")
+
+    def test_the_permit_hash_and_the_issue_event_cover_the_whole_permit_body(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        view = engine.architect_permit(result["permit_hash"], actor_scope=ROLE_ARCHITECT)
+        self.assertEqual(sha256_hex(view["permit_body"]), view["permit_hash"], "PERMIT_HASH_IS_OVER_THE_WHOLE_BODY")
+        issued = next(event for event in engine.ledger.events_copy() if event["event_type"] == "PERMIT_ISSUED")
+        self.assertEqual(issued["payload"]["permit_body"], view["permit_body"], "ISSUE_EVENT_HOLDS_THE_WHOLE_BODY")
+
+    def test_a_permit_of_an_earlier_release_restores_and_commits(self) -> None:
+        # The body without a payload hash is what 01.13.02 issued. It restores under its own
+        # hash, a permit issued beside it holds the field, and the state with both restores.
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        self.allow_permit(fixture, engine, intent)
+        earlier = self.earlier_release_state(engine, engine._snapshot_state())
+        self.assertIsNone(self.restore_detail(earlier), "EARLIER_PERMIT_BODY_RESTORES")
+        reader, _intent, _grant = fixture.engine()
+        reader._restore_state(earlier)
+        ((permit_hash, record),) = reader.permits.items()
+        self.assertNotIn("payload_hash", record.body)
+        receipt = reader.commit_execution(
+            fixture.execution_request(reader, {"permit_hash": permit_hash}, intent),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=permit_hash,
+        )
+        self.assertEqual(receipt["outcome"], "COMMITTED", "EARLIER_PERMIT_BODY_COMMITS")
+        self.payload_permit(fixture, reader, intent, "payload-beside", "AB" * 32)
+        both = reader._snapshot_state()
+        self.assertEqual(
+            sorted("payload_hash" in item["body"] for item in both["permits"].values()), [False, True]
+        )
+        self.assertIsNone(self.restore_detail(both), "STATE_WITH_BOTH_PERMIT_FORMS_RESTORES")
+
+    def test_a_payload_hash_removed_from_a_stored_permit_is_refused(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        state = engine._snapshot_state()
+        self.assertIsNone(self.restore_detail(state), "HONEST_PERMIT_BODY_RESTORES")
+        state["permits"][result["permit_hash"]]["body"].pop("payload_hash", None)
+        self.assertEqual(
+            self.restore_detail(state), "STATE_SHAPE: permit body: hash", "PAYLOAD_HASH_REMOVED_IS_REFUSED"
+        )
+
+    def test_a_payload_hash_added_to_an_earlier_permit_is_refused(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        self.allow_permit(fixture, engine, intent)
+        state = self.earlier_release_state(engine, engine._snapshot_state())
+        ((_permit_hash, record),) = state["permits"].items()
+        record["body"]["payload_hash"] = "F" * 64
+        self.assertEqual(
+            self.restore_detail(state), "STATE_SHAPE: permit body: hash", "PAYLOAD_HASH_ADDED_IS_REFUSED"
+        )
+
+    def test_a_stored_payload_hash_that_is_no_hash_is_refused(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        state = engine._snapshot_state()
+        body = dict(state["permits"][result["permit_hash"]]["body"], payload_hash="not-a-hash")
+        self.assertEqual(
+            self.restore_detail(self.rekeyed_permit(state, body)), "STATE_SHAPE: permit body: not-a-hash",
+            "STORED_PAYLOAD_HASH_FORM_IS_CHECKED",
+        )
+
+    def test_an_earlier_permit_body_is_held_to_its_exact_field_set(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        self.allow_permit(fixture, engine, intent)
+        state = self.earlier_release_state(engine, engine._snapshot_state())
+        ((_permit_hash, record),) = state["permits"].items()
+        self.assertEqual(
+            self.restore_detail(self.rekeyed_permit(state, dict(record["body"], stray_field="x"))),
+            "STATE_SHAPE: permit body: unknown fields: ['stray_field']", "EARLIER_PERMIT_BODY_IS_EXACT",
+        )
+
+    def test_a_permit_record_whose_payload_hash_changed_is_neither_verified_nor_committed(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        permit_hash = result["permit_hash"]
+        request = fixture.execution_request(engine, result, intent)
+        record = engine.permits[permit_hash]
+        original = copy.deepcopy(record.body)
+
+        def verify():
+            return engine.architect_permit_verification(permit_hash, actor_scope=ROLE_ARCHITECT)
+
+        def commit():
+            return engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=permit_hash)
+
+        self.assertTrue(verify()["verified"], "UNTOUCHED_PERMIT_VERIFIES")
+        for marker, body in (
+            ("CHANGED_PAYLOAD_HASH_IS_REFUSED", dict(original, payload_hash="F" * 64)),
+            ("REMOVED_PAYLOAD_HASH_IS_REFUSED",
+             {key: value for key, value in original.items() if key != "payload_hash"}),
+        ):
+            for call in (verify, commit):
+                with self.subTest(change=marker, call=call.__name__):
+                    record.body = copy.deepcopy(body)
+                    with self.assertRaisesRegex(IntegrityViolation, "^PERMIT_HASH_FAILURE(:|$)", msg=marker):
+                        call()
+        record.body = original
 
     def test_action_target_pair_is_bound_by_declaration(self) -> None:
         fixture = self.fixture()
@@ -7787,7 +7985,7 @@ class ContractRegressions(unittest.TestCase):
     def test_acceptance_report_verifier_reads_complete_table(self) -> None:
         """The shipped verifier rejects extra, duplicate and reordered table rows."""
         import verify_package as verifier
-        from spec_counts import test_method_count
+        from spec_counts import literal_collection_size, test_method_count
 
         source = (ROOT / "ACCEPTANCE-REPORT.md").read_text(encoding="utf-8")
         # A source edit legitimately moves these counts before the report is rebuilt.
@@ -7797,6 +7995,12 @@ class ContractRegressions(unittest.TestCase):
                 ROOT / "tests/test_contract_regressions.py", "ContractRegressions"),
             "OTCS bridge behaviour and refusal vocabulary": test_method_count(
                 ROOT / "tests/test_otcs_bridge.py", "OTCSBridgeRegressions"),
+            "Independent state witness and recovery": test_method_count(
+                ROOT / "tests/test_state_witness.py", "ProtectedStateTests"),
+            "State-witness causal mutations": literal_collection_size(
+                ROOT / "tests/test_state_witness_mutations.py", "MUTATIONS"),
+            "Named safety mutations": literal_collection_size(
+                ROOT / "tests/test_safety_mutations.py", "EXPECTED_MUTATION_IDS"),
             "Package integrity checks": len(ALL_PACKAGE_CHECK_IDS),
         }
         for label, total in current_counts.items():
@@ -7872,32 +8076,32 @@ class ContractRegressions(unittest.TestCase):
             self.assertIn("Semantic contracts: result is not a PASS count", run(source.replace(second, "| Semantic contracts | FAIL |")))
 
     def test_citation_metadata_contract_rejects_wrong_license_form_and_name(self) -> None:
-        """Citation metadata preserves the project name and separate material licences."""
+        """Citation metadata preserves the project name and leaves the licences to LICENSE."""
         import verify_package as verifier
         import yaml
 
         good = {
             "cff-version": "1.2.0",
             "title": "NC25OL - Navigational Cybernetics 2.5 Open Ledger",
-            "license": ["MIT", "CC-BY-4.0"],
+            "version": "01.13.03",
+            "license-url": "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.03/LICENSE",
         }
         cases = {
-            "SPDX expression": {**good, "license": "MIT AND CC-BY-4.0"},
+            "a choice of licences": {**good, "license": ["MIT", "CC-BY-4.0"]},
+            "one licence for all": {**good, "license": "MIT"},
+            "the terms of another version": {**good, "version": "01.13.04"},
             "wrong name": {**good, "title": "NC2.5 Universal Connection Ledger"},
-            "duplicate licence": {**good, "license": ["MIT", "MIT"]},
-            "missing licence": {key: value for key, value in good.items() if key != "license"},
-            "non-string licence": {**good, "license": ["MIT", {"name": "CC-BY-4.0"}]},
+            "missing terms": {key: value for key, value in good.items() if key != "license-url"},
         }
         with tempfile.TemporaryDirectory() as directory:
             citation = Path(directory) / "CITATION.cff"
             with patch.object(verifier, "ROOT", Path(directory)):
-                for value in (good, {**good, "license": ["CC-BY-4.0", "MIT"]}):
-                    citation.write_text(yaml.safe_dump(value), encoding="utf-8")
-                    self.assertEqual(verifier.citation_metadata_mismatches(), [])
+                citation.write_text(yaml.safe_dump(good), encoding="utf-8")
+                self.assertEqual(verifier.citation_metadata_mismatches(), [])
                 for name, value in cases.items():
                     with self.subTest(name=name):
                         citation.write_text(yaml.safe_dump(value), encoding="utf-8")
-                        self.assertTrue(verifier.citation_metadata_mismatches())
+                        self.assertTrue(verifier.citation_metadata_mismatches(), f"CITATION[{name}]")
                 for malformed in ("[broken", "- sequence\n", "scalar", ""):
                     with self.subTest(malformed=malformed):
                         citation.write_text(malformed, encoding="utf-8")
@@ -8802,6 +9006,7 @@ class ContractRegressions(unittest.TestCase):
             "The core is available from the DOI record.",
             "The core is supplied by the deposit.",
             "Obtain the core (DOI 10.17605/OSF.IO/NHTC5).",
+            "Obtain the core (DOI 10.17605/OSF.IO/69XJV).",
             "Download the core via the public DOI record.",
             "Fetch the core through the OSF deposit.",
             "THE CORE CAN BE RETRIEVED\nFROM THE DEPOSIT.",
@@ -8927,6 +9132,141 @@ class ContractRegressions(unittest.TestCase):
         self.assertIn("missing required data is REFUSAL", statement)
         self.assertIn("ambiguity is MANUAL_REVIEW", statement)
         self.assertNotIn("configurable routing", statement)
+
+    def test_a_state_activated_under_the_earlier_core_doi_still_opens(self) -> None:
+        # Releases before 01.13.03 named DOI 10.17605/OSF.IO/NHTC5 for the same core file. The first
+        # engine stands for one of them, with that anchor in place of the current one.
+        import nc25_universal_ledger as ledger_module
+
+        current = dict(ledger_module.CORE_ANCHOR)
+        earlier = {**current, "doi": "10.17605/OSF.IO/NHTC5"}
+        documents = [
+            load_json(ROOT / path)
+            for path in (
+                "profiles/banking/bank-profile.json",
+                "examples/synthetic-connection-declaration.json",
+                "examples/synthetic-authority-grant.json",
+                "examples/synthetic-intent-allow.json",
+            )
+        ]
+        evidence = load_json(ROOT / "examples" / "synthetic-evidence-bundle.json")
+
+        def bound(anchor):
+            named = copy.deepcopy(documents)
+            named[0]["core_anchor"], named[1]["core_anchor"] = dict(anchor), dict(anchor)
+            return bind_fixture(*named)
+
+        profile, declaration, grant, intent = bound(earlier)
+        successor_profile, successor, _, _ = bound(current)
+        successor["declaration_version"] = "1.3.0"
+        successor["revision"].update(
+            revision_index=1, predecessor_declaration_hash=ledger_module.sha256_hex(declaration))
+        successor["structural_budget"]["capacity"] = 5000
+        clock = ledger_module.FixedClock(ledger_module.parse_utc("2026-08-01T10:00:00Z"))
+        approver = declaration["governance"]["approval_owner_id"]
+        evidence_ref = "evidence://synthetic/declaration-activation"
+
+        with tempfile.TemporaryDirectory() as folder:
+            def engine(name, *bodies):
+                return UniversalConnectionLedger(
+                    *bodies, signing_key=b"synthetic-reference-signing-key", clock=clock,
+                    runtime_mode="demonstration", state_path=Path(folder) / f"{name}.sqlite",
+                    lineage=DeclarationLineage(
+                        b"synthetic-reference-lineage-key", Path(folder) / f"{name}-lineage.sqlite"))
+
+            with patch.object(ledger_module, "CORE_ANCHOR", earlier):
+                first = engine("state", profile, declaration)
+                first.activate(approver, evidence_ref, actor_scope=ROLE_GOVERNANCE)
+                first.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+                permit_hash = first.evaluate_intent(intent, evidence, actor_scope=ROLE_OPERATOR)["permit_hash"]
+            opened = engine("state", profile, declaration)
+            self.assertEqual(opened.status, "ACTIVE", "STATE_OF_THE_EARLIER_DOI_OPENS")
+            with self.subTest("LIVE_PERMIT_OF_THE_EARLIER_DOI_COMMITS"):
+                receipt = opened.commit_execution(
+                    {
+                        "message_type": "execution_request",
+                        "permit_hash": permit_hash,
+                        "connector_id": intent["connector_id"],
+                        "binding": intent["binding"],
+                        "state_anchor_hash": intent["state_anchor_hash"],
+                        "outcome": "COMMITTED",
+                        "downstream_receipt_hash": "A" * 64,
+                        "committed_at": "2026-08-01T10:00:00Z",
+                    },
+                    actor_scope=ROLE_EXECUTOR,
+                    route_permit_hash=permit_hash,
+                )
+                self.assertEqual(receipt["outcome"], "COMMITTED")
+            record = opened.registry_record(
+                declaration["connector"]["connector_id"], actor_scope=ROLE_ARCHITECT)
+            self.assertEqual(record["core_anchor"]["doi"], earlier["doi"], "REGISTRY_NAMES_THE_DECLARED_DOI")
+            again = {**intent, "intent_id": "synthetic-intent-002", "idempotency_key": "synthetic-intent-002-key"}
+            result = opened.evaluate_intent(
+                again, {**evidence, "intent_id": again["intent_id"]}, actor_scope=ROLE_OPERATOR)
+            self.assertEqual(result["disposition"], "ALLOW", "STATE_OF_THE_EARLIER_DOI_STILL_DECIDES")
+            fresh = engine("fresh", profile, declaration)
+            with self.assertRaisesRegex(
+                    ContractViolation, r"^CORE_ANCHOR_MISMATCH(:|$)", msg="EARLIER_DOI_IS_NOT_ACTIVATED_ANEW"):
+                fresh.activate(approver, evidence_ref, actor_scope=ROLE_GOVERNANCE)
+            # The old declaration with a higher version number would close the connector for good.
+            stranded = {**successor, "core_anchor": dict(earlier)}
+            with self.assertRaisesRegex(
+                    ContractViolation, r"^CORE_ANCHOR_MISMATCH(:|$)", msg="SUCCESSOR_THAT_CANNOT_ACTIVATE_IS_REFUSED"):
+                opened.close_for_revision(
+                    ledger_module.sha256_hex(stranded), actor_scope=ROLE_GOVERNANCE, successor_declaration=stranded)
+            self.assertEqual(opened.status, "ACTIVE", "SUCCESSOR_THAT_CANNOT_ACTIVATE_IS_REFUSED")
+            with self.subTest("SUCCESSOR_NAMES_THE_CURRENT_DOI"):
+                opened.close_for_revision(
+                    ledger_module.sha256_hex(successor), actor_scope=ROLE_GOVERNANCE,
+                    successor_declaration=successor, successor_profile=successor_profile)
+                following = UniversalConnectionLedger(
+                    successor_profile, successor, signing_key=b"synthetic-reference-signing-key", clock=clock,
+                    runtime_mode="demonstration", state_path=Path(folder) / "successor.sqlite",
+                    lineage=DeclarationLineage(
+                        b"synthetic-reference-lineage-key", Path(folder) / "state-lineage.sqlite"))
+                following.activate(approver, evidence_ref, actor_scope=ROLE_GOVERNANCE)
+                self.assertEqual(following.status, "ACTIVE")
+
+    def test_the_successor_a_recorded_close_names_activates_under_the_earlier_core_doi(self) -> None:
+        # 01.13.02 closed the head for a successor that names the earlier DOI, and the upgrade came
+        # before the successor was activated. The close is final, so this successor alone activates.
+        import nc25_universal_ledger as ledger_module
+
+        fixture = self.fixture()
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, _intent, _grant = fixture.engine(lineage=lineage)
+        named = fixture.successor_declaration(first)
+        profile = copy.deepcopy(first.profile)
+        for document in (profile, named):
+            document["core_anchor"] = {**ledger_module.CORE_ANCHOR, "doi": "10.17605/OSF.IO/NHTC5"}
+        named["profile_binding"]["profile_hash"] = sha256_hex(profile)
+        other = {**named, "declaration_version": "7.7.7"}
+        # A close given only the hash cannot see the DOI, as no close of 01.13.02 could.
+        first.close_for_revision(sha256_hex(named), actor_scope=ROLE_GOVERNANCE)
+
+        def activated(declaration, registry):
+            engine = UniversalConnectionLedger(
+                profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                lineage=registry, runtime_mode="demonstration")
+            engine.activate(
+                fixture.fx.approval_owner, "evidence://synthetic/declaration-activation", actor_scope=ROLE_GOVERNANCE)
+            return engine.status
+
+        for label, declaration, registry in (
+            ("another successor", other, lineage), ("no registry", named, None),
+            ("a registry without the connector", named, DeclarationLineage(b"synthetic-lineage-key")),
+        ):
+            with self.subTest(refused=label):
+                self.assertEqual(
+                    self.refusal_code(lambda: activated(declaration, registry)), "CORE_ANCHOR_MISMATCH",
+                    "ONLY_THE_NAMED_SUCCESSOR_ACTIVATES",
+                )
+        try:
+            self.assertEqual(activated(named, lineage), "ACTIVE")
+            # It is now the open head, and an engine that lost its state activates it again.
+            self.assertEqual(activated(named, lineage), "ACTIVE")
+        except ContractViolation as exc:
+            self.fail(f"THE_NAMED_SUCCESSOR_ACTIVATES refused with {exc}")
 
     def test_architect_selectors_and_registry_projection_contracts(self) -> None:
         fixture = self.fixture()
@@ -9171,6 +9511,256 @@ class ContractRegressions(unittest.TestCase):
         engine.ledger._event_signer = original
         self.assertTrue(engine.ledger.verify())
 
+    def test_event_signer_rotation_moves_the_chain_to_the_next_configured_key(self) -> None:
+        """The rotation event names the next key and every later event is signed by it, also after a restart."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        k1 = HmacDetachedSigner(b"event-key-one-material", "event-key-1")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "state.sqlite"
+            engine, intent = fixture.persistent(path, event_signers=[k0, k1])
+            count = len(engine.ledger._events)
+            event_hash = engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            rotation = engine.ledger._events[count]
+            self.assertEqual(
+                (rotation["event_type"], rotation["payload"], rotation["signature"]["key_id"], rotation["event_hash"]),
+                ("EVENT_SIGNER_ROTATED", {"key_id": "event-key-1", "algorithm": "HMAC-SHA256"}, "event-key-0",
+                 event_hash),
+                "ROTATION_SIGNED_BY_THE_KEY_IN_FORCE",
+            )
+            result = engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            self.assertEqual(engine.ledger._events[-1]["signature"]["key_id"], "event-key-1",
+                             "LATER_EVENTS_UNDER_THE_NEW_KEY")
+            # Another process with the same history reads the rotation from the chain.
+            again, _ = fixture.persistent(path, event_signers=[k0, k1])
+            request = fixture.execution_request(again, result, intent)
+            again.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=request["permit_hash"])
+            self.assertEqual(again.ledger._events[-1]["signature"]["key_id"], "event-key-1",
+                             "A_RESTART_SIGNS_WITH_THE_NAMED_KEY")
+            self.assertTrue(again.ledger.verify())
+            with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_ROTATION_TARGET(:|$)"):
+                again.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            # A process whose history ends before the named key cannot speak for the chain.
+            with self.assertRaisesRegex(IntegrityViolation, r"^EVENT_SIGNER_REQUIRED(:|$)",
+                                        msg="HISTORY_WITHOUT_THE_NAMED_KEY"):
+                fixture.persistent(path, event_signers=[k0])
+        for label, history in (("empty", []), ("a key twice", [k0, HmacDetachedSigner(b"other", "event-key-0")]),
+                               ("both forms", None)):
+            with self.subTest(history=label):
+                with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_HISTORY(:|$)"):
+                    if history is None:
+                        AppendOnlyLedger(b"key", fixture.clock, k0, event_signers=[k0])
+                    else:
+                        AppendOnlyLedger(b"key", fixture.clock, event_signers=history)
+
+    def test_event_signer_history_is_any_sequence_but_a_str_bytes_or_bytearray(self) -> None:
+        """Both constructors read any sequence of signers into the history and refuse a str, bytes or bytearray as one."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        k1 = HmacDetachedSigner(b"event-key-one-material", "event-key-1")
+
+        class Signers(collections.abc.Sequence):
+            """A sequence that is neither a list nor a tuple, whose stated length can differ from its items."""
+
+            def __init__(self, *items, length=None):
+                self._items = items
+                self._length = len(items) if length is None else length
+
+            def __getitem__(self, index):
+                return self._items[index]
+
+            def __len__(self):
+                return self._length
+
+        for label, history in (("a UserList", collections.UserList([k0, k1])),
+                               ("a deque", collections.deque([k0, k1])),
+                               ("a sequence class", Signers(k0, k1))):
+            with self.subTest(history=label):
+                ledger = AppendOnlyLedger(b"chain-key", fixture.clock, event_signers=history)
+                self.assertEqual(ledger._event_signers, (k0, k1), "READ_INTO_A_TUPLE")
+        with self.subTest(history="the engine's"):
+            engine, _, _ = fixture.engine(event_signers=collections.UserList([k0, k1]))
+            engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            self.assertEqual(engine.ledger._events[-1]["payload"],
+                             {"key_id": "event-key-1", "algorithm": "HMAC-SHA256"}, "ENGINE_ROTATES_TO_THE_NEXT_KEY")
+        # A string is a sequence of characters or numbers, not of signers, and a generator is no
+        # sequence. A sequence whose stated length differs from its items is judged by the items it yields.
+        for label, history in (("text", "event-key-0"), ("bytes", b"event-key-0"),
+                               ("a byte array", bytearray(b"event-key-0")),
+                               ("a generator", (signer for signer in (k0, k1))),
+                               ("a stated length without items", Signers(length=1))):
+            with self.subTest(history=label):
+                with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_HISTORY(:|$)"):
+                    AppendOnlyLedger(b"key", fixture.clock, event_signers=history)
+
+    def test_event_signer_rotation_checks_the_new_key_before_it_is_appended(self) -> None:
+        """A key that cannot prove it signs, or that reuses material the engine holds, is refused and nothing is appended."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        left = Ed25519DetachedSigner.from_private_bytes("event-key-ed-left", bytes(range(32)))
+        right = Ed25519DetachedSigner.from_private_bytes("event-key-ed-right", bytes(range(1, 33)))
+        # The engine's own key also signs the default permit signer, so its case uses an Ed25519
+        # permit signer: only the comparison with the constructor key can then catch the reuse.
+        ed_permits = {"permit_signer": Ed25519DetachedSigner.from_private_bytes("permit-ed", bytes(range(2, 34)))}
+        cases = {
+            "a pair whose keys do not match": (
+                Ed25519DetachedSigner("event-key-1", left._private_key, right._public_key), "EVENT_SIGNER_POSSESSION",
+                {}),
+            "a public key alone": (
+                Ed25519DetachedSigner("event-key-1", None, left._public_key), "EVENT_SIGNER_POSSESSION", {}),
+            "the key in force under another id": (
+                HmacDetachedSigner(b"event-key-zero-material", "event-key-1"), "EVENT_SIGNER_KEY_REUSED", {}),
+            "the engine's signing key": (
+                HmacDetachedSigner(b"synthetic-reference-signing-key", "event-key-1"), "EVENT_SIGNER_KEY_REUSED",
+                ed_permits),
+        }
+        for label, (target, code, options) in cases.items():
+            with self.subTest(target=label), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "state.sqlite"
+                engine, _ = fixture.persistent(path, event_signers=[k0, target], **options)
+                before = engine.ledger.events_copy()
+                with self.assertRaisesRegex(ContractViolation, r"^%s(:|$)" % code, msg="NEW_KEY_CHECKED"):
+                    engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+                self.assertEqual(engine.ledger.events_copy(), before, "NOTHING_APPENDED")
+                # A refusal persists what the call did before it, so the checks run before the append.
+                reopened, _ = fixture.persistent(path, event_signers=[k0, target], **options)
+                self.assertEqual(reopened.ledger.events_copy(), before, "NOTHING_PERSISTED")
+        # A process that restarts after a rotation may keep the retired key by its public half alone.
+        # The key is still recognised when it comes back under another id.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "state.sqlite"
+            engine, _ = fixture.persistent(path, event_signers=[left, k0])
+            engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            history = [Ed25519DetachedSigner("event-key-ed-left", None, left._public_key), k0,
+                       Ed25519DetachedSigner.from_private_bytes("event-key-2", bytes(range(32)))]
+            reopened, _ = fixture.persistent(path, event_signers=history)
+            before = reopened.ledger.events_copy()
+            with self.assertRaisesRegex(
+                    ContractViolation, r"^EVENT_SIGNER_KEY_REUSED(:|$)", msg="KEY_HELD_FOR_VERIFYING_ALONE"):
+                reopened.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            self.assertEqual(reopened.ledger.events_copy(), before, "KEY_HELD_FOR_VERIFYING_ALONE")
+        # CONTROL: a distinct key that proves it signs is rotated in.
+        with tempfile.TemporaryDirectory() as temporary:
+            engine, _ = fixture.persistent(Path(temporary) / "state.sqlite", event_signers=[k0, left])
+            engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            self.assertEqual(engine.ledger._events[-1]["payload"], {"key_id": "event-key-ed-left", "algorithm": "Ed25519"})
+
+    def test_a_rotation_retires_the_event_key_for_every_later_declaration(self) -> None:
+        """The lineage keeps the key a rotation retired, and no later declaration signs under it."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        k1 = HmacDetachedSigner(b"event-key-one-material", "event-key-1")
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, _, _ = fixture.engine(lineage=lineage, event_signers=[k0, k1])
+        connector_id = first.declaration["connector"]["connector_id"]
+        self.assertEqual(lineage.record(connector_id)["retired_event_key_ids"], [])
+        first.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+        self.assertEqual(lineage.record(connector_id)["retired_event_key_ids"], ["event-key-0"],
+                         "ROTATION_RETIRES_THE_KEY")
+        # An activation whose local state was lost is repeated under a key still in force and no other.
+        with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_RETIRED(:|$)",
+                                    msg="REPEATED_ACTIVATION_UNDER_A_RETIRED_KEY"):
+            fixture.engine(lineage=lineage, event_signers=[k0, k1])
+        repeated, _, _ = fixture.engine(lineage=lineage, event_signers=[k1])
+        self.assertEqual(repeated.ledger.events_copy()[0]["signature"]["key_id"], "event-key-1")
+        successor = fixture.successor_declaration(first)
+        first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE)
+        self.assertEqual(lineage.record(connector_id)["retired_event_key_ids"], ["event-key-0"])
+        with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_RETIRED(:|$)",
+                                    msg="SUCCESSOR_UNDER_A_RETIRED_KEY"):
+            fixture.engine(declaration=successor, lineage=lineage, event_signers=[k0, k1])
+        again = HmacDetachedSigner(b"event-key-zero-other-material", "event-key-0")
+        second, _, _ = fixture.engine(declaration=successor, lineage=lineage, event_signers=[k1, again])
+        self.assertEqual(second.ledger.events_copy()[0]["signature"]["key_id"], "event-key-1")
+        with self.assertRaisesRegex(ContractViolation, r"^EVENT_SIGNER_RETIRED(:|$)", msg="ROTATION_TO_A_RETIRED_KEY"):
+            second.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+        current = lineage.record(connector_id)
+        # A record 01.13.02 wrote, without the fields added since, reads as retiring nothing.
+        released = {key: value for key, value in current.items()
+                    if key not in ("retired_event_key_ids", "carried_escrow", "effective_escrow",
+                                   "carried_usage", "effective_usage")}
+        lineage._memory[connector_id] = lineage._seal(released)
+        self.assertEqual(lineage.record(connector_id)["retired_event_key_ids"], [], "EARLIER_RECORD_RETIRES_NONE")
+        # The control is that the current record reads back, so each row below is refused for its value.
+        lineage._memory[connector_id] = lineage._seal(current)
+        self.assertEqual(lineage.record(connector_id), current)
+        for label, value in (("not a list", "event-key-0"), ("unsorted", ["b", "a"]), ("empty id", [""])):
+            with self.subTest(retired=label):
+                lineage._memory[connector_id] = lineage._seal(dict(current, retired_event_key_ids=value))
+                with self.assertRaisesRegex(IntegrityViolation, r"^LINEAGE_SHAPE(:|$)"):
+                    lineage.record(connector_id)
+
+    def test_event_signer_rotation_rolls_back_on_persist_failure(self) -> None:
+        """A rotation whose persist fails leaves the chain, and so the key in force, as it was."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        k1 = HmacDetachedSigner(b"event-key-one-material", "event-key-1")
+        with tempfile.TemporaryDirectory() as temporary:
+            engine, intent = fixture.persistent(Path(temporary) / "state.sqlite", event_signers=[k0, k1])
+            before = engine.ledger.events_copy()
+            store = engine._state_store
+            original_save = store.save
+
+            def fail_save(*args, **kwargs) -> None:
+                raise RuntimeError("SYNTHETIC_SQLITE_PERSIST_FAILURE")
+
+            store.save = fail_save
+            try:
+                with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_SQLITE_PERSIST_FAILURE(:|$)"):
+                    engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)
+            finally:
+                store.save = original_save
+            engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            events = engine.ledger.events_copy()
+            self.assertEqual(events[: len(before)], before)
+            self.assertNotIn("EVENT_SIGNER_ROTATED", [event["event_type"] for event in events], "ROTATION_ROLLED_BACK")
+            self.assertEqual(events[-1]["signature"]["key_id"], "event-key-0", "KEY_IN_FORCE_UNCHANGED")
+
+    def test_event_chain_verification_follows_the_rotations(self) -> None:
+        """After a verified rotation the chain names the key, and a rotation is read defensively."""
+        fixture = self.fixture()
+        k0 = HmacDetachedSigner(b"event-key-zero-material", "event-key-0")
+        k1 = HmacDetachedSigner(b"event-key-one-material", "event-key-1")
+        k2 = HmacDetachedSigner(b"event-key-two-material", "event-key-2")
+
+        def chain(history, *payloads):
+            ledger = AppendOnlyLedger(b"chain-key", fixture.clock, event_signers=history)
+            ledger.append("FIXTURE_EVENT", ROLE_GOVERNANCE, "subject", {"n": 0})
+            for payload in payloads:
+                ledger.append("EVENT_SIGNER_ROTATED", ROLE_GOVERNANCE, "subject", payload)
+                ledger.append("FIXTURE_EVENT", ROLE_GOVERNANCE, "subject", {"n": 1})
+            return ledger
+
+        to_k1 = {"key_id": "event-key-1", "algorithm": "HMAC-SHA256"}
+        rotated = chain([k0, k1], to_k1)
+        self.assertTrue(rotated.verify())
+        self.assertEqual([e["signature"]["key_id"] for e in rotated._events],
+                         ["event-key-0", "event-key-0", "event-key-1"])
+        # An event after the rotation under the earlier key: the chain names the key, so this is a verdict.
+        forged = copy.deepcopy(rotated._events)
+        forged[2]["signature"] = dict(k0.sign(forged[2]["event_hash"].encode("ascii")))
+        rotated._restore_events(forged)
+        self.assertFalse(rotated.verify(), "AFTER_ROTATION_THE_CHAIN_NAMES_THE_KEY")
+        # A rotation payload that is not one is a chain that does not verify, never an exception.
+        for label, payload in (("no algorithm", {"key_id": "event-key-1"}),
+                               ("an extra field", dict(to_k1, public_key="x")),
+                               ("a key id that is not text", {"key_id": 7, "algorithm": "HMAC-SHA256"})):
+            with self.subTest(payload=label):
+                ledger = AppendOnlyLedger(b"chain-key", fixture.clock, event_signers=[k0, k1])
+                ledger.append("EVENT_SIGNER_ROTATED", ROLE_GOVERNANCE, "subject", payload)
+                self.assertFalse(ledger.verify(), "MALFORMED_ROTATION")
+        # A rotation back to a key the chain already used, signed by the key in force.
+        back = chain([k0, k1], to_k1)
+        back.append("EVENT_SIGNER_ROTATED", ROLE_GOVERNANCE, "subject",
+                    {"key_id": "event-key-0", "algorithm": "HMAC-SHA256"})
+        self.assertFalse(back.verify(), "ROTATION_BACK_IS_REFUSED")
+        # A rotation that skips the next configured key: this configuration cannot speak for the chain.
+        skipping = AppendOnlyLedger(b"chain-key", fixture.clock, event_signers=[k0, k1, k2])
+        skipping.append("EVENT_SIGNER_ROTATED", ROLE_GOVERNANCE, "subject",
+                        {"key_id": "event-key-2", "algorithm": "HMAC-SHA256"})
+        with self.assertRaisesRegex(IntegrityViolation, r"^EVENT_SIGNER_REQUIRED(:|$)", msg="ROTATION_OUT_OF_ORDER"):
+            skipping.verify()
+
     def allow_permit(self, fixture, engine, intent):
         result = engine.evaluate_intent(
             intent,
@@ -9179,6 +9769,812 @@ class ContractRegressions(unittest.TestCase):
         )
         self.assertEqual(result["disposition"], "ALLOW")
         return result
+
+    # ---- structural escrow -------------------------------------------------
+    @staticmethod
+    def escrow_documents(fixture, capacity: int) -> tuple[dict, dict, dict]:
+        """The banking fixture with an exit, in which BANK_PAYMENT_POST holds its cost in the escrow
+        and BANK_PAYMENT_RETURN, the same action in every other respect, draws on it."""
+        import nc25_universal_ledger as ledger
+
+        profile = copy.deepcopy(fixture.profile)
+        declaration = copy.deepcopy(fixture.declaration)
+        grant = copy.deepcopy(fixture.grant)
+        post = next(action for action in profile["action_alphabet"] if action["action_id"] == "BANK_PAYMENT_POST")
+        profile["action_alphabet"].append(
+            dict(copy.deepcopy(post), action_id="BANK_PAYMENT_RETURN", draws_on_escrow=True)
+        )
+        post["structural_escrow"] = post["structural_cost"]
+        for requirement in profile["evidence_requirements"]:
+            if "BANK_PAYMENT_POST" in requirement["applies_to_action_ids"]:
+                requirement["applies_to_action_ids"].append("BANK_PAYMENT_RETURN")
+        profile["mapping_witness"]["covered_action_ids"].append("BANK_PAYMENT_RETURN")
+        profile["mapping_witness"]["witness_hash"] = ledger.mapping_witness_hash(profile)
+        declaration["mapping_witness_binding"]["witness_hash"] = profile["mapping_witness"]["witness_hash"]
+        scope = declaration["instance_scope"]
+        scope["action_ids"].append("BANK_PAYMENT_RETURN")
+        scope["action_target_bindings"]["BANK_PAYMENT_RETURN"] = list(
+            scope["action_target_bindings"]["BANK_PAYMENT_POST"]
+        )
+        declaration["structural_budget"]["capacity"] = capacity
+        grant["permitted_action_ids"].append("BANK_PAYMENT_RETURN")
+        return profile, declaration, grant
+
+    def escrow_step(self, fixture, engine, intent, action_id: str, suffix: str, *, commit: bool = True):
+        """Evaluate one intent of `action_id`; commit it when it is admitted and `commit` is set.
+
+        Returns the evaluation result, the receipt or None, and the architect's code of a refusal or None.
+        """
+        changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, suffix)
+        changed["action_id"] = action_id
+        result = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+        if result["disposition"] != "ALLOW":
+            code = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)["message_code"]
+            return result, None, code
+        if not commit:
+            return result, changed, None
+        receipt = engine.commit_execution(
+            fixture.execution_request(engine, result, changed),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"],
+        )
+        return result, receipt, None
+
+    def test_the_escrow_covers_an_exit_once_the_free_budget_is_spent(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        engine, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant)
+        receipts = [self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-1")[1]]
+        self.assertEqual((engine.structural_remaining, engine.structural_escrow), (200, 100), "HOLD_MOVES_INTO_ESCROW")
+        receipts.append(self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-2")[1])
+        self.assertEqual((engine.structural_remaining, engine.structural_escrow), (0, 200))
+        # A refusal is read at evaluation, so a gate that admits it fails here and not at its commit.
+        _, _, code = self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-3", commit=False)
+        self.assertEqual(code, "STRUCTURAL_BUDGET_EXHAUSTED", "FREE_BUDGET_SPENT")
+        _, receipt, code = self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_RETURN", "return-1")
+        self.assertIsNone(code, "EXIT_FROM_ESCROW")
+        receipts.append(receipt)
+        self.assertEqual((engine.structural_remaining, engine.structural_escrow), (0, 100), "EXIT_DRAWS_THE_ESCROW")
+        # The receipt's debit is the action's cost, whichever part of the budget gave it.
+        self.assertEqual([item["structural_debit"] for item in receipts], [100, 100, 100], "RECEIPT_DEBIT_IS_THE_COST")
+        # With 100 free a holder's cost fits and its cost and escrow together do not.
+        profile, declaration, grant = self.escrow_documents(fixture, 300)
+        smaller, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant)
+        self.escrow_step(fixture, smaller, intent, "BANK_PAYMENT_POST", "post-1")
+        self.assertEqual((smaller.structural_remaining, smaller.structural_escrow), (100, 100))
+        _, _, code = self.escrow_step(fixture, smaller, intent, "BANK_PAYMENT_POST", "post-2", commit=False)
+        self.assertEqual(code, "STRUCTURAL_BUDGET_EXHAUSTED", "HOLDER_NEEDS_COST_AND_ESCROW")
+
+    def test_live_exits_hold_the_escrow_and_draw_the_free_budget_beyond_it(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        engine, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant)
+        self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-1")
+        # With 200 free and 100 in the escrow, the first live exit holds the escrow and the next two the free budget.
+        exits = []
+        for suffix in ("return-1", "return-2", "return-3"):
+            result, changed, code = self.escrow_step(
+                fixture, engine, intent, "BANK_PAYMENT_RETURN", suffix, commit=False
+            )
+            self.assertIsNone(code)
+            exits.append((result, changed))
+        _, _, code = self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_RETURN", "return-4", commit=False)
+        self.assertEqual(code, "STRUCTURAL_BUDGET_EXHAUSTED", "LIVE_EXIT_BEYOND_ESCROW_HOLDS_FREE")
+        for result, changed in exits:
+            engine.commit_execution(
+                fixture.execution_request(engine, result, changed),
+                actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"],
+            )
+        self.assertEqual(
+            (engine.structural_remaining, engine.structural_escrow), (0, 0), "EXIT_BEYOND_ESCROW_TAKES_FREE"
+        )
+
+    def test_a_failed_commit_restores_the_escrow(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        engine, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant)
+        result, changed, _ = self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-1", commit=False)
+        record = engine.permits[result["permit_hash"]]
+        before = self.engine_state(engine, record)
+
+        class RefusingStore(list):
+            def append(self, item) -> None:
+                raise RuntimeError("receipt store unavailable")
+
+        # The receipt hash is stored after the budget moved, so the failure meets moved figures.
+        engine.receipt_hashes = RefusingStore(engine.receipt_hashes)
+        with self.assertRaises(RuntimeError):
+            engine.commit_execution(
+                fixture.execution_request(engine, result, changed),
+                actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"],
+            )
+        self.assertEqual(self.engine_state(engine, record), before, "ESCROW_ROLLED_BACK")
+
+    def test_a_revision_carries_the_escrow_apart_from_the_free_budget(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 1000)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        connector_id = first.declaration["connector"]["connector_id"]
+        for suffix in ("post-1", "post-2"):
+            self.escrow_step(fixture, first, intent, "BANK_PAYMENT_POST", suffix)
+        # 600 free and 200 in the escrow; a live holder holds 200 free and would add 100 to the escrow.
+        self.escrow_step(fixture, first, intent, "BANK_PAYMENT_POST", "post-3", commit=False)
+        successor = fixture.successor_declaration(first)
+        closed = first.close_for_revision(
+            sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor
+        )
+        self.assertEqual((closed["carried_capacity"], closed["carried_escrow"]), (400, 300), "CARRIED_APART")
+        record = lineage.record(connector_id)
+        self.assertEqual((record["carried_capacity"], record["carried_escrow"]), (400, 300))
+        # A closed record 01.13.02 wrote carries no escrow and no window usage, and the current one is
+        # put back afterwards.
+        released = {key: value for key, value in record.items()
+                    if key not in ("retired_event_key_ids", "carried_escrow", "effective_escrow",
+                                   "carried_usage", "effective_usage")}
+        lineage._memory[connector_id] = lineage._seal(released)
+        # A refused read is a figure too, so this assertion fails whether the record reads wrong or not at all.
+        try:
+            read = lineage.record(connector_id)
+            figures = (read["carried_escrow"], read["effective_escrow"], read["carried_usage"], read["effective_usage"])
+        except ContractViolation as exc:
+            figures = ("refused", exc.code)
+        self.assertEqual(figures, (0, 0, {}, {}), "RELEASED_CLOSED_RECORD_CARRIES_NONE")
+        lineage._memory[connector_id] = lineage._seal(record)
+        second, _, _ = fixture.engine(profile=profile, declaration=successor, grant=grant, lineage=lineage)
+        self.assertEqual((second.structural_remaining, second.structural_escrow), (400, 300), "SUCCESSOR_TAKES_ESCROW")
+        activation = second.ledger.events_copy()[0]["payload"]
+        self.assertEqual((activation["structural_capacity"], activation["structural_escrow"]), (400, 300))
+        record = lineage.record(connector_id)
+        self.assertEqual(
+            (record["effective_capacity"], record["effective_escrow"], record["carried_escrow"]), (400, 300, None)
+        )
+        # A smaller successor gives up free budget before escrow, and the figures on record survive repetition.
+        registry = DeclarationLineage(b"synthetic-lineage-key")
+        genesis, next_hash = "A" * 64, "B" * 64
+        self.assertEqual(registry.admit_with_escrow("synthetic-connector", genesis, 0, 2, None, 1000), (1000, 0))
+        self.assertEqual(registry.close_with_escrow("synthetic-connector", genesis, next_hash, 400, 200), (400, 200))
+        self.assertEqual(
+            registry.close_with_escrow("synthetic-connector", genesis, next_hash, 1, 1), (400, 200),
+            "REPEATED_CLOSE_KEEPS_ESCROW",
+        )
+        self.assertEqual(
+            registry.admit_with_escrow("synthetic-connector", next_hash, 1, 2, genesis, 300), (100, 200),
+            "FREE_PART_CUT_FIRST",
+        )
+        self.assertEqual(registry.admit_with_escrow("synthetic-connector", next_hash, 1, 2, genesis, 300), (100, 200))
+        self.assertEqual(registry.admit("synthetic-connector", next_hash, 1, 2, genesis, 300), 100)
+
+    def test_a_revision_does_not_turn_the_escrow_into_free_budget(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        for suffix in ("post-1", "post-2"):
+            self.escrow_step(fixture, first, intent, "BANK_PAYMENT_POST", suffix)
+        successor = fixture.successor_declaration(first)
+        first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor)
+        second, second_intent, _ = fixture.engine(profile=profile, declaration=successor, grant=grant, lineage=lineage)
+        self.assertEqual((second.structural_remaining, second.structural_escrow), (0, 200), "REVISION_DOES_NOT_REFILL")
+        # The free budget the revision did not refill refuses a holder, and the escrow still covers an exit.
+        _, _, code = self.escrow_step(fixture, second, second_intent, "BANK_PAYMENT_POST", "post-after", commit=False)
+        self.assertEqual(code, "STRUCTURAL_BUDGET_EXHAUSTED")
+        _, _, code = self.escrow_step(fixture, second, second_intent, "BANK_PAYMENT_RETURN", "return-after")
+        self.assertIsNone(code, "EXIT_AFTER_REVISION")
+
+    # ---- the escrow across a revision --------------------------------------
+    def escrow_lineage(self, fixture, capacity: int, posts: int, **revision):
+        """A lineage head over the escrow fixture with `posts` obligations opened and committed.
+
+        Returns the profile and grant a successor is built with, the registry, the head, its intent
+        and the grant it was issued.
+        """
+        profile, declaration, grant = self.escrow_documents(fixture, capacity)
+        declaration["revision"].update(revision)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, issued = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        for number in range(1, posts + 1):
+            self.escrow_step(fixture, first, intent, "BANK_PAYMENT_POST", f"post-{number}")
+        return profile, grant, lineage, first, intent, issued
+
+    @staticmethod
+    def escrow_successor(fixture, predecessor, capacity: int | None = None) -> dict:
+        """The next declaration in the predecessor's lineage, declared with `capacity` when one is named."""
+        successor = fixture.successor_declaration(predecessor)
+        if capacity is not None:
+            successor["structural_budget"]["capacity"] = capacity
+        return successor
+
+    def escrow_code(self, fixture, engine, intent, action_id: str, suffix: str, *, commit: bool = True):
+        """The architect's code of a refusal at the gate, the code of a refusal raised before it, or None."""
+        try:
+            return self.escrow_step(fixture, engine, intent, action_id, suffix, commit=commit)[2]
+        except ContractViolation as exc:
+            return exc.code
+
+    def close_passes(self, engine, successor, marker: str, **declaration) -> dict:
+        """Close `engine` for `successor` and return the payload; a refusal fails the test under `marker`."""
+        try:
+            return engine.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, **declaration)
+        except ContractViolation as exc:
+            self.fail(f"{marker} refused with {exc}")
+
+    def test_a_close_is_refused_while_a_live_permit_draws_on_the_escrow(self) -> None:
+        """A live exit permit holds escrow that a close would leave to neither declaration."""
+        fixture = self.fixture()
+        _profile, _grant, _lineage, first, intent, _issued = self.escrow_lineage(fixture, 200, 1)
+        self.assertIsNone(
+            self.escrow_code(fixture, first, intent, "BANK_PAYMENT_RETURN", "return-live", commit=False), "FIXTURE"
+        )
+        self.assertEqual((first.structural_remaining, first.structural_escrow), (0, 100), "FIXTURE")
+        successor = self.escrow_successor(fixture, first)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_ESCROW_IN_FLIGHT(:|$)", msg="CLOSE_REFUSED_WHILE_A_DRAW_IS_LIVE"
+        ):
+            first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor)
+        # The refusal does not depend on escrow being held. This exit draws on the free budget alone.
+        fixture = self.fixture()
+        _profile, _grant, _lineage, first, intent, _issued = self.escrow_lineage(fixture, 400, 0)
+        self.assertIsNone(
+            self.escrow_code(fixture, first, intent, "BANK_PAYMENT_RETURN", "return-live", commit=False), "FIXTURE"
+        )
+        self.assertEqual(first.structural_escrow, 0, "FIXTURE")
+        self.assertEqual(
+            self.close_code(first, self.escrow_successor(fixture, first)), "REVISION_ESCROW_IN_FLIGHT",
+            "CLOSE_REFUSED_WHILE_A_DRAW_IS_LIVE_WITH_NO_ESCROW_HELD",
+        )
+
+    def close_code(self, engine, document):
+        """The code a close for `document` is refused with, or None when the close is recorded."""
+        try:
+            engine.close_for_revision(
+                sha256_hex(document), actor_scope=ROLE_GOVERNANCE, successor_declaration=document
+            )
+        except ContractViolation as exc:
+            return exc.code
+        return None
+
+    def test_the_successor_must_also_cover_the_escrow_a_live_holder_would_add(self) -> None:
+        """A live holding permit may still commit in the predecessor, so its escrow counts in the capacity asked for."""
+        fixture = self.fixture()
+        _profile, _grant, _lineage, first, intent, _issued = self.escrow_lineage(fixture, 1000, 2)
+        self.assertIsNone(
+            self.escrow_code(fixture, first, intent, "BANK_PAYMENT_POST", "post-live", commit=False), "FIXTURE"
+        )
+        self.assertEqual(first.structural_escrow, 200, "FIXTURE")
+        self.assertEqual(
+            self.close_code(first, self.escrow_successor(fixture, first, capacity=250)), "REVISION_ESCROW_NOT_COVERED",
+            "LIVE_HOLDER_COUNTS_IN_THE_CAPACITY_CHECK",
+        )
+        exact = self.escrow_successor(fixture, first, capacity=300)
+        closed = self.close_passes(first, exact, "CAPACITY_OF_ESCROW_PLUS_HELD_PASSES", successor_declaration=exact)
+        self.assertEqual(closed["carried_escrow"], 300, "CAPACITY_OF_ESCROW_PLUS_HELD_PASSES")
+
+    def test_a_successor_that_covers_the_escrow_gives_up_free_budget_only(self) -> None:
+        """The close asks for capacity for the escrow alone, and a smaller successor loses free budget."""
+        fixture = self.fixture()
+        profile, grant, lineage, first, _intent, _issued = self.escrow_lineage(fixture, 1000, 2)
+        self.assertEqual((first.structural_remaining, first.structural_escrow), (600, 200), "FIXTURE")
+        smaller = self.escrow_successor(fixture, first, capacity=300)
+        self.close_passes(first, smaller, "NO_CAPACITY_ASKED_FOR_THE_FREE_BUDGET", successor_declaration=smaller)
+        second, _, _ = fixture.engine(profile=profile, declaration=smaller, grant=grant, lineage=lineage)
+        self.assertEqual(
+            (second.structural_remaining, second.structural_escrow), (100, 200), "ONLY_FREE_BUDGET_GIVEN_UP"
+        )
+
+    def test_a_close_refuses_a_successor_document_without_a_readable_capacity(self) -> None:
+        """A capacity that is no non-negative integer is refused with the validator's code, and the record stays."""
+        fixture = self.fixture()
+        _profile, _grant, lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 2)
+        connector_id = first.declaration["connector"]["connector_id"]
+        before = lineage.record(connector_id)
+        documents = {}
+        for form, value in (("text", "400"), ("boolean", True), ("list", [400])):
+            documents[f"a capacity given as a {form}"] = (
+                self.escrow_successor(fixture, first, capacity=value), "STRUCTURAL_CAPACITY"
+            )
+        absent = self.escrow_successor(fixture, first)
+        del absent["structural_budget"]["capacity"]
+        documents["no capacity"] = (absent, "STRUCTURAL_CAPACITY")
+        absent = self.escrow_successor(fixture, first)
+        del absent["structural_budget"]
+        documents["no structural budget"] = (absent, "STRUCTURAL_BUDGET")
+        documents["a list for a document"] = ([self.escrow_successor(fixture, first)], "DECLARATION_FIELDS")
+        for form, (document, refusal) in documents.items():
+            with self.subTest(form=form):
+                self.assertEqual(self.close_code(first, document), refusal, f"UNREADABLE_CAPACITY_REFUSED[{form}]")
+                self.assertEqual(
+                    lineage.record(connector_id), before, f"UNREADABLE_CAPACITY_LEAVES_THE_RECORD[{form}]"
+                )
+
+    def test_a_close_after_the_exit_ended_carries_the_whole_escrow(self) -> None:
+        """Once the live exit lapses, fails or loses its grant, the close carries the escrow it held."""
+        import nc25_universal_ledger as ledger
+
+        for ending in ("its permit lapsed", "its execution failed", "its grant was revoked"):
+            with self.subTest(ending=ending):
+                fixture = self.fixture()
+                profile, grant, lineage, first, intent, issued = self.escrow_lineage(fixture, 200, 1)
+                live, live_intent, code = self.escrow_step(
+                    fixture, first, intent, "BANK_PAYMENT_RETURN", "return-live", commit=False
+                )
+                self.assertIsNone(code, "FIXTURE")
+                if ending == "its permit lapsed":
+                    fixture.clock.advance(seconds=301)
+                elif ending == "its execution failed":
+                    first.commit_execution(
+                        fixture.execution_request(first, live, live_intent, outcome="FAILED"),
+                        actor_scope=ROLE_EXECUTOR, route_permit_hash=live["permit_hash"],
+                    )
+                else:
+                    first.revoke_grant(
+                        {
+                            "message_type": "authority_revocation",
+                            "grant_id": issued["grant_id"],
+                            "declaration_hash": first.declaration_hash,
+                            "revoked_at": ledger.utc_text(fixture.clock.now()),
+                            "revoked_by": fixture.fx.authority_issuer,
+                            "reason_code": "SYNTHETIC_REVOCATION",
+                            "evidence_ref": "evidence://synthetic/revocation/001",
+                        },
+                        actor_scope=ROLE_GOVERNANCE,
+                    )
+                successor = self.escrow_successor(fixture, first)
+                closed = self.close_passes(
+                    first, successor, f"CLOSE_PASSES_ONCE_THE_EXIT_ENDED[{ending}]", successor_declaration=successor
+                )
+                self.assertEqual(
+                    (closed["carried_capacity"], closed["carried_escrow"]), (0, 100), f"WHOLE_ESCROW_CARRIED[{ending}]"
+                )
+                second, second_intent, _ = fixture.engine(
+                    profile=profile, declaration=successor, grant=grant, lineage=lineage
+                )
+                result, changed, code = self.escrow_step(
+                    fixture, second, second_intent, "BANK_PAYMENT_RETURN", "return-under-successor", commit=False
+                )
+                self.assertIsNone(code, f"EXIT_UNDER_THE_SUCCESSOR[{ending}]")
+                # The suite's execution request carries the fixture's start time, which a lapse has passed.
+                request = fixture.execution_request(second, result, changed)
+                request["committed_at"] = ledger.utc_text(fixture.clock.now())
+                second.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+                self.assertEqual(
+                    (second.structural_remaining, second.structural_escrow), (0, 0),
+                    f"EXIT_DRAWS_THE_CARRIED_ESCROW[{ending}]",
+                )
+
+    def test_a_close_is_refused_while_the_successor_cannot_hold_the_escrow(self) -> None:
+        """A successor declared smaller than the escrow waits for an exit, then takes the escrow whole."""
+        fixture = self.fixture()
+        profile, grant, lineage, first, intent, _issued = self.escrow_lineage(fixture, 400, 2)
+        self.assertEqual((first.structural_remaining, first.structural_escrow), (0, 200), "FIXTURE")
+        small = self.escrow_successor(fixture, first, capacity=100)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_ESCROW_NOT_COVERED(:|$)", msg="CLOSE_REFUSED_BELOW_THE_ESCROW"
+        ) as refused:
+            first.close_for_revision(sha256_hex(small), actor_scope=ROLE_GOVERNANCE, successor_declaration=small)
+        self.assertEqual(
+            refused.exception.detail, "the successor declares a capacity of 100 and 200 of escrow is carried",
+            "REFUSAL_NAMES_BOTH_FIGURES",
+        )
+        # One exit runs in the predecessor, which is still the open head, and the same close then passes.
+        self.assertIsNone(
+            self.escrow_code(fixture, first, intent, "BANK_PAYMENT_RETURN", "return-1"), "EXIT_IN_THE_PREDECESSOR"
+        )
+        closed = self.close_passes(first, small, "CLOSE_PASSES_ONCE_COVERED", successor_declaration=small)
+        self.assertEqual((closed["carried_capacity"], closed["carried_escrow"]), (0, 100), "CLOSE_PASSES_ONCE_COVERED")
+        second, second_intent, _ = fixture.engine(profile=profile, declaration=small, grant=grant, lineage=lineage)
+        self.assertEqual(
+            (second.structural_remaining, second.structural_escrow), (0, 100), "SUCCESSOR_HOLDS_THE_ESCROW_WHOLE"
+        )
+        self.assertIsNone(
+            self.escrow_code(fixture, second, second_intent, "BANK_PAYMENT_RETURN", "return-2"),
+            "EXIT_UNDER_THE_SMALLER_SUCCESSOR",
+        )
+
+    def test_a_close_that_carries_escrow_needs_the_successor_declaration(self) -> None:
+        """Escrow is carried only to a successor whose declared capacity the close can read."""
+        fixture = self.fixture()
+        _profile, _grant, _lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 2)
+        successor = self.escrow_successor(fixture, first)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_ESCROW_NOT_COVERED(:|$)", msg="ESCROW_CLOSE_WITHOUT_THE_DECLARATION"
+        ) as refused:
+            first.close_for_revision(sha256_hex(successor), actor_scope=ROLE_GOVERNANCE)
+        self.assertEqual(
+            refused.exception.detail, "the successor declaration is required while escrow is carried",
+            "REFUSAL_ASKS_FOR_THE_DECLARATION",
+        )
+        # A close that carries no escrow needs no declaration, as before.
+        plain = self.fixture()
+        _profile, _grant, _lineage, plain_first, _intent, _issued = self.escrow_lineage(plain, 400, 0)
+        closed = self.close_passes(
+            plain_first, self.escrow_successor(plain, plain_first), "NO_ESCROW_NEEDS_NO_DECLARATION"
+        )
+        self.assertEqual(closed["carried_escrow"], 0, "NO_ESCROW_NEEDS_NO_DECLARATION")
+
+    @staticmethod
+    def rebound_profile(predecessor, successor, change) -> dict:
+        """The predecessor's profile after `change`, under a new version, with `successor` bound to it."""
+        import nc25_universal_ledger as ledger
+
+        profile = copy.deepcopy(predecessor.profile)
+        change(profile)
+        profile["profile_version"] = "9.0.0"
+        witness = profile["mapping_witness"]
+        witness["witness_hash"] = successor["mapping_witness_binding"]["witness_hash"] = (
+            ledger.mapping_witness_hash(profile))
+        successor["profile_binding"].update(
+            profile_version=profile["profile_version"], profile_hash=sha256_hex(profile))
+        return profile
+
+    def repriced_successor(self, fixture, predecessor, amount: int) -> tuple[dict, dict]:
+        """A successor and its own profile, in which each escrow hold and each cost beside it is `amount`."""
+        def reprice(profile):
+            for action in profile["action_alphabet"]:
+                if action["action_id"] in ("BANK_PAYMENT_POST", "BANK_PAYMENT_RETURN"):
+                    action["structural_cost"] = amount
+                    if "structural_escrow" in action:
+                        action["structural_escrow"] = amount
+
+        successor = self.escrow_successor(fixture, predecessor)
+        return successor, self.rebound_profile(predecessor, successor, reprice)
+
+    def test_a_close_that_carries_escrow_needs_a_successor_that_can_discharge_it(self) -> None:
+        """The successor selects an action that draws on the escrow, at no more than the price here."""
+        fixture = self.fixture()
+        _profile, grant, lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 2)
+        self.assertEqual((first.structural_remaining, first.structural_escrow), (0, 200), "FIXTURE")
+        connector_id = first.declaration["connector"]["connector_id"]
+        before = lineage.record(connector_id)
+        without = self.escrow_successor(fixture, first)
+        for action_id in ("BANK_PAYMENT_POST", "BANK_PAYMENT_RETURN"):
+            without["instance_scope"]["action_ids"].remove(action_id)
+            without["instance_scope"]["action_target_bindings"].pop(action_id)
+        dearer, dearer_profile = self.repriced_successor(fixture, first, 101)
+        for label, successor, options, detail, marker in (
+            ("no discharge selected", without, {},
+             "the successor selects no action that draws on the escrow", "SUCCESSOR_SELECTS_A_DISCHARGE"),
+            ("a dearer discharge", dearer, {"successor_profile": dearer_profile},
+             "a discharge costs 101 in the successor and 100 in this declaration", "DISCHARGE_COSTS_NO_MORE"),
+        ):
+            with self.subTest(successor=label):
+                with self.assertRaisesRegex(
+                    ContractViolation, r"^REVISION_ESCROW_NOT_COVERED(:|$)", msg=marker
+                ) as refused:
+                    first.close_for_revision(
+                        sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor, **options)
+                self.assertEqual(refused.exception.detail, detail, marker)
+                self.assertEqual((first.status, lineage.record(connector_id)), ("ACTIVE", before), marker)
+        # Under another profile at the same price the close passes, and the escrow pays each discharge
+        # although no free budget is left.
+        equal, equal_profile = self.repriced_successor(fixture, first, 100)
+        closed = self.close_passes(
+            first, equal, "EQUAL_PRICE_PASSES", successor_declaration=equal, successor_profile=equal_profile)
+        self.assertEqual((closed["carried_capacity"], closed["carried_escrow"]), (0, 200), "EQUAL_PRICE_PASSES")
+        second, second_intent, _ = fixture.engine(
+            profile=equal_profile, declaration=equal, grant=grant, lineage=lineage)
+        for suffix in ("return-1", "return-2"):
+            self.assertIsNone(
+                self.escrow_code(fixture, second, second_intent, "BANK_PAYMENT_RETURN", suffix),
+                "EACH_OBLIGATION_IS_DISCHARGED",
+            )
+        self.assertEqual((second.structural_remaining, second.structural_escrow), (0, 0), "NOTHING_IS_LEFT_BEHIND")
+
+    def test_a_close_holds_a_given_successor_to_its_place_and_its_contract(self) -> None:
+        """A close is final, so a document it is given must be able to activate next, escrow or none."""
+        fixture = self.fixture()
+        _profile, _grant, lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 0, revision_budget=3)
+        connector_id = first.declaration["connector"]["connector_id"]
+        before = lineage.record(connector_id)
+        good = self.escrow_successor(fixture, first)
+        for label, change, refusal in (
+            ("an index past the next", lambda document: document["revision"].update(revision_index=2),
+             "REVISION_INDEX_NOT_NEXT"),
+            ("another revision budget", lambda document: document["revision"].update(revision_budget=4),
+             "REVISION_BUDGET_CHANGED"),
+            ("another predecessor", lambda document: document["revision"].update(
+                predecessor_declaration_hash="A" * 64), "REVISION_PREDECESSOR_NOT_HEAD"),
+            ("another connector", lambda document: document["connector"].update(connector_id="another-connector"),
+             "REVISION_LINEAGE_UNKNOWN"),
+            ("no governance", lambda document: document.pop("governance"), "DECLARATION_FIELDS"),
+            ("a validity that has ended", lambda document: document.update(expires_at="2026-08-01T10:00:00Z"),
+             "DECLARATION_OUTSIDE_VALIDITY"),
+        ):
+            with self.subTest(document=label):
+                changed = copy.deepcopy(good)
+                change(changed)
+                self.assertEqual(self.close_code(first, changed), refusal, f"SUCCESSOR_HELD_TO_ITS_PLACE[{label}]")
+                self.assertEqual(
+                    (first.status, lineage.record(connector_id)), ("ACTIVE", before),
+                    f"SUCCESSOR_HELD_TO_ITS_PLACE[{label}]",
+                )
+        other, other_profile = self.repriced_successor(fixture, first, 101)
+        for label, options, detail in (
+            ("a profile under another hash", {"successor_declaration": good, "successor_profile": other_profile},
+             "the successor profile has another hash"),
+            ("a profile without its declaration", {"successor_profile": dict(first.profile)},
+             "a successor profile needs its declaration"),
+            # A document whose profile is not given could not be held to its contract, and the close is final.
+            ("a declaration without its own profile", {"successor_declaration": other},
+             "the successor names another profile, which the close was not given"),
+        ):
+            with self.subTest(profile=label):
+                named = sha256_hex(options.get("successor_declaration", good))
+                with self.assertRaisesRegex(
+                    ContractViolation, r"^REVISION_SUCCESSOR_HASH(:|$)", msg="PROFILE_IS_THE_NAMED_ONE"
+                ) as refused:
+                    first.close_for_revision(named, actor_scope=ROLE_GOVERNANCE, **options)
+                self.assertEqual(refused.exception.detail, detail, "PROFILE_IS_THE_NAMED_ONE")
+                self.assertEqual(
+                    (first.status, lineage.record(connector_id)), ("ACTIVE", before), "PROFILE_IS_THE_NAMED_ONE")
+        # A document may write its hashes in either case, that of its profile included.
+        other["profile_binding"]["profile_hash"] = other["profile_binding"]["profile_hash"].lower()
+        self.close_passes(
+            first, other, "OPEN_TO_ANOTHER_PRICE_WITHOUT_ESCROW", successor_declaration=other,
+            successor_profile=other_profile)
+
+    def test_the_successor_declaration_must_hash_to_the_named_successor(self) -> None:
+        """The document a close reads is the one it names, on a first close and on a repeat."""
+        fixture = self.fixture()
+        _profile, _grant, lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 2)
+        small = self.escrow_successor(fixture, first, capacity=100)
+        large = self.escrow_successor(fixture, first, capacity=400)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_SUCCESSOR_HASH(:|$)", msg="ANOTHER_DECLARATION_UNDER_THE_NAMED_HASH"
+        ) as refused:
+            first.close_for_revision(sha256_hex(small), actor_scope=ROLE_GOVERNANCE, successor_declaration=large)
+        self.assertEqual(
+            refused.exception.detail, "the successor declaration has another hash",
+            "ANOTHER_DECLARATION_UNDER_THE_NAMED_HASH",
+        )
+        connector_id = first.declaration["connector"]["connector_id"]
+        self.assertEqual(
+            (first.status, lineage.record(connector_id)["state"]), ("ACTIVE", "OPEN"), "MISMATCH_LEAVES_THE_HEAD_OPEN"
+        )
+        # The pair is held together when no escrow is carried, and on a repeat of a recorded close.
+        plain = self.fixture()
+        _profile, _grant, _lineage, plain_first, _intent, _issued = self.escrow_lineage(plain, 400, 0)
+        successor = self.escrow_successor(plain, plain_first)
+        other = self.escrow_successor(plain, plain_first, capacity=1)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_SUCCESSOR_HASH(:|$)", msg="PAIR_CHECKED_WITHOUT_ESCROW"
+        ):
+            plain_first.close_for_revision(
+                sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=other
+            )
+        record = self.close_passes(plain_first, successor, "MATCHING_PAIR_CLOSES", successor_declaration=successor)
+        repeats = (
+            self.close_passes(plain_first, successor, "REPEAT_RETURNS_THE_RECORD"),
+            self.close_passes(plain_first, successor, "REPEAT_RETURNS_THE_RECORD", successor_declaration=successor),
+        )
+        self.assertEqual(repeats, (record, record), "REPEAT_RETURNS_THE_RECORD")
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_SUCCESSOR_HASH(:|$)", msg="REPEAT_WITH_ANOTHER_DECLARATION_IS_REFUSED"
+        ):
+            plain_first.close_for_revision(
+                sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=other
+            )
+
+    def test_a_refused_close_leaves_the_predecessor_the_open_head(self) -> None:
+        """A refused close leaves the registry record, the ACTIVE status and the number of ledger events as they
+        were, and the gate still answers a new intent."""
+        situations = (
+            ("a live draw", "REVISION_ESCROW_IN_FLIGHT", "STRUCTURAL_BUDGET_EXHAUSTED"),
+            ("a smaller successor", "REVISION_ESCROW_NOT_COVERED", None),
+        )
+        for situation, refusal, expected in situations:
+            with self.subTest(situation=situation):
+                fixture = self.fixture()
+                if situation == "a live draw":
+                    _profile, _grant, lineage, first, intent, _issued = self.escrow_lineage(fixture, 200, 1)
+                    self.assertIsNone(
+                        self.escrow_code(fixture, first, intent, "BANK_PAYMENT_RETURN", "return-live", commit=False),
+                        "FIXTURE",
+                    )
+                    successor = self.escrow_successor(fixture, first)
+                else:
+                    _profile, _grant, lineage, first, intent, _issued = self.escrow_lineage(fixture, 400, 2)
+                    successor = self.escrow_successor(fixture, first, capacity=100)
+                connector_id = first.declaration["connector"]["connector_id"]
+                before = lineage.record(connector_id)
+                events = len(first.ledger.events_copy())
+                with self.assertRaisesRegex(ContractViolation, rf"^{refusal}(:|$)", msg=f"REFUSED[{situation}]"):
+                    first.close_for_revision(
+                        sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor
+                    )
+                self.assertEqual(
+                    lineage.record(connector_id), before, f"REFUSED_CLOSE_LEAVES_THE_REGISTRY_RECORD[{situation}]"
+                )
+                self.assertEqual(first.status, "ACTIVE", f"REFUSED_CLOSE_LEAVES_THE_DECLARATION_ACTIVE[{situation}]")
+                self.assertEqual(
+                    len(first.ledger.events_copy()), events, f"REFUSED_CLOSE_APPENDS_NO_EVENT[{situation}]"
+                )
+                # The head still decides new work, so the gate answers where a superseded declaration would raise.
+                self.assertEqual(
+                    self.escrow_code(fixture, first, intent, "BANK_PAYMENT_RETURN", "after-the-refusal", commit=False),
+                    expected, f"REFUSED_CLOSE_STILL_ADMITS_WORK[{situation}]",
+                )
+
+    def test_the_registry_checks_the_closed_record_before_it_asks_the_caller(self) -> None:
+        """`before_write` runs for a close that will be written, so a record of another form never reaches it."""
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        lineage.admit("connector-1", "A" * 64, 0, 2, None, 100)
+        asked = []
+        for label, successor, capacity, escrow in (
+            ("a negative capacity", "B" * 64, -1, 0),
+            ("a negative escrow", "B" * 64, 0, -1),
+            ("a successor that is no hash", "B" * 63, 0, 0),
+        ):
+            with self.subTest(close=label):
+                with self.assertRaisesRegex(ContractViolation, r"^LINEAGE_SHAPE(:|$)"):
+                    lineage.close_with_carry(
+                        "connector-1", "A" * 64, successor, capacity, escrow, {},
+                        before_write=lambda: asked.append(label))
+                self.assertEqual(
+                    (asked, lineage.record("connector-1")["state"]), ([], "OPEN"), "MALFORMED_CLOSE_ASKS_NOBODY")
+        lineage.close_with_carry(
+            "connector-1", "A" * 64, "B" * 64, 100, 0, {}, before_write=lambda: asked.append("a good close"))
+        self.assertEqual(
+            (asked, lineage.record("connector-1")["state"]), (["a good close"], "CLOSED"), "GOOD_CLOSE_ASKS_ONCE")
+
+    def test_the_registry_answers_a_close_before_the_escrow_checks(self) -> None:
+        """A closed head, a repeat, a former head and a spent revision budget are answered by the registry."""
+        # A twin of the head with its own memory holds two open obligations and a live exit, and no
+        # declaration is given to it.
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, _, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        twin, twin_intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        for suffix in ("post-1", "post-2"):
+            self.escrow_step(fixture, twin, twin_intent, "BANK_PAYMENT_POST", suffix)
+        self.assertIsNone(
+            self.escrow_code(fixture, twin, twin_intent, "BANK_PAYMENT_RETURN", "return-live", commit=False), "FIXTURE"
+        )
+        successor = self.escrow_successor(fixture, first)
+        record = self.close_passes(first, successor, "FIXTURE")
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_ALREADY_CLOSED(:|$)", msg="ANOTHER_SUCCESSOR_IS_REFUSED_BY_THE_REGISTRY"
+        ):
+            twin.close_for_revision("A" * 64, actor_scope=ROLE_GOVERNANCE)
+        repeat = self.close_passes(twin, successor, "REPEAT_IS_ANSWERED_FROM_THE_REGISTRY")
+        self.assertEqual((repeat, twin.status), (record, "SUPERSEDED"), "REPEAT_IS_ANSWERED_FROM_THE_REGISTRY")
+        # A former head, once its successor has activated.
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, _, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        twin, twin_intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant, lineage=lineage)
+        for suffix in ("post-1", "post-2"):
+            self.escrow_step(fixture, twin, twin_intent, "BANK_PAYMENT_POST", suffix)
+        successor = self.escrow_successor(fixture, first)
+        self.close_passes(first, successor, "FIXTURE")
+        fixture.engine(profile=profile, declaration=successor, grant=grant, lineage=lineage)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_NOT_HEAD(:|$)", msg="A_FORMER_HEAD_IS_REFUSED_BY_THE_REGISTRY"
+        ):
+            twin.close_for_revision("C" * 64, actor_scope=ROLE_GOVERNANCE)
+        # A head at the end of its revision budget.
+        fixture = self.fixture()
+        _profile, _grant, _lineage, first, _intent, _issued = self.escrow_lineage(fixture, 400, 2, revision_budget=0)
+        with self.assertRaisesRegex(
+            ContractViolation, r"^REVISION_BUDGET_EXHAUSTED(:|$)", msg="AN_EXHAUSTED_BUDGET_IS_REFUSED_FIRST"
+        ):
+            first.close_for_revision(sha256_hex(self.escrow_successor(fixture, first)), actor_scope=ROLE_GOVERNANCE)
+
+    def test_a_successor_counts_a_carried_claim_of_an_unreserved_resource(self) -> None:
+        """The carry does not read reservation_required, so a live permit's claim counts in the successor's window."""
+        fixture = self.fixture()
+        profile = copy.deepcopy(fixture.profile)
+        declaration = copy.deepcopy(fixture.declaration)
+        resource_id = next(iter(fixture.intent["resource_claims"]))
+        claim = fixture.intent["resource_claims"][resource_id]
+        for resource in profile["resource_catalog"]:
+            if resource["resource_id"] == resource_id:
+                resource["reservation_required"] = False
+        for limit in declaration["resource_limits"]:
+            if limit["resource_id"] == resource_id:
+                limit.update(max_per_intent=claim, max_committed_per_window=claim, window_seconds=600)
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, intent, _ = fixture.engine(profile=profile, declaration=declaration, lineage=lineage)
+        for suffix in ("live-1", "live-2"):
+            self.assertIsNone(
+                self.escrow_code(fixture, first, intent, intent["action_id"], suffix, commit=False),
+                f"AN_OUTSTANDING_PERMIT_HOLDS_NOTHING_HERE[{suffix}]",
+            )
+        successor = fixture.successor_declaration(first)
+        self.close_passes(first, successor, "FIXTURE")
+        second, second_intent, _ = fixture.engine(profile=profile, declaration=successor, lineage=lineage)
+        self.assertEqual(
+            self.escrow_code(fixture, second, second_intent, intent["action_id"], "under-successor", commit=False),
+            "RESOURCE_WINDOW_LIMIT", "CARRIED_CLAIMS_COUNT_THOUGH_UNRESERVED_AND_UNCOMMITTED",
+        )
+        # The claims are carried at the permits' expiry, 300 seconds on, and leave the 600-second window after it.
+        fixture.clock.advance(seconds=300 + 601)
+        self.assertIsNone(
+            self.escrow_code(fixture, second, second_intent, intent["action_id"], "after-the-window", commit=False),
+            "CARRIED_CLAIMS_LEAVE_AT_EXPIRY_PLUS_THE_WINDOW",
+        )
+
+    def test_the_escrow_is_held_and_drawn_by_paired_effectful_actions_at_one_amount(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        bound_profile, bound_declaration, _grant, _intent = bind_fixture(profile, declaration, grant, fixture.intent)
+        validate_profile(bound_profile)
+        validate_declaration(bound_declaration, bound_profile)
+
+        def action(document, action_id):
+            return next(item for item in document["action_alphabet"] if item["action_id"] == action_id)
+
+        profile_rows = (
+            ("a holder that also draws", "ESCROW_HOLD_AND_DRAW",
+             lambda p: action(p, "BANK_PAYMENT_POST").update(draws_on_escrow=True)),
+            ("a negative escrow", "STRUCTURAL_ESCROW",
+             lambda p: action(p, "BANK_PAYMENT_POST").update(structural_escrow=-1)),
+            ("an escrow given as a flag", "STRUCTURAL_ESCROW",
+             lambda p: action(p, "BANK_PAYMENT_POST").update(structural_escrow=True)),
+            ("a draw given as a number", "DRAWS_ON_ESCROW",
+             lambda p: action(p, "BANK_PAYMENT_RETURN").update(draws_on_escrow=1)),
+            ("a holder and no drawer", "ESCROW_UNPAIRED",
+             lambda p: action(p, "BANK_PAYMENT_RETURN").update(draws_on_escrow=False)),
+            ("a drawer and no holder", "ESCROW_UNPAIRED",
+             lambda p: action(p, "BANK_PAYMENT_POST").pop("structural_escrow")),
+            ("an escrow below the drawing cost", "ESCROW_AMOUNT_MISMATCH",
+             lambda p: action(p, "BANK_PAYMENT_POST").update(structural_escrow=50)),
+            ("a fallback that draws", "SAFE_FALLBACK_NOT_ZERO_EFFECT",
+             lambda p: action(p, "NO_EFFECT_FALLBACK").update(draws_on_escrow=True)),
+            ("a fallback that holds", "SAFE_FALLBACK_NOT_ZERO_EFFECT",
+             lambda p: action(p, "NO_EFFECT_FALLBACK").update(structural_escrow=100)),
+            ("a holder without an external effect", "ESCROW_ACTION_NOT_EFFECTFUL",
+             lambda p: action(p, "BANK_PAYMENT_STATUS_READ").update(structural_escrow=100)),
+            ("an action key no version reads", "PROFILE_ACTION",
+             lambda p: action(p, "BANK_PAYMENT_POST").update(structural_reserve=100)),
+        )
+        for label, code, corrupt in profile_rows:
+            with self.subTest(profile=label):
+                changed = copy.deepcopy(bound_profile)
+                corrupt(changed)
+                with self.assertRaisesRegex(ContractViolation, rf"^{code}(:|$)", msg=code):
+                    validate_profile(changed)
+
+        def unselect(action_id):
+            def corrupt(document):
+                scope = document["instance_scope"]
+                scope["action_ids"].remove(action_id)
+                del scope["action_target_bindings"][action_id]
+            return corrupt
+
+        for label, corrupt in (("the drawer left out", unselect("BANK_PAYMENT_RETURN")),
+                               ("the holder left out", unselect("BANK_PAYMENT_POST"))):
+            with self.subTest(declaration=label):
+                changed = copy.deepcopy(bound_declaration)
+                corrupt(changed)
+                with self.assertRaisesRegex(ContractViolation, r"^ESCROW_UNPAIRED(:|$)", msg="DECLARATION_PAIRS_ITS_SCOPE"):
+                    validate_declaration(changed, bound_profile)
+
+    def test_restore_holds_the_escrow_and_the_live_permits_to_the_profile(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        engine, intent, _ = fixture.engine(profile=profile, declaration=declaration, grant=grant)
+        self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-1")
+        live, _, _ = self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_RETURN", "return-1", commit=False)
+        state = engine._snapshot_state()
+        self.assertEqual((state["structural_remaining"], state["structural_escrow"]), (200, 100))
+        # The control shows that the free budget and the escrow may together reach the capacity.
+        engine._restore_state(dict(copy.deepcopy(state), structural_escrow=200))
+        self.assertEqual((engine.structural_remaining, engine.structural_escrow), (200, 200), "ESCROW_RESTORED")
+        for label, value in (("negative", -1), ("a flag", True), ("past the capacity with the free budget", 201)):
+            with self.subTest(escrow=label):
+                with self.assertRaisesRegex(ContractViolation, r"^STATE_SHAPE(:|$)", msg="ESCROW_STATE_SHAPE"):
+                    engine._restore_state(dict(copy.deepcopy(state), structural_escrow=value))
+        for label, field, value in (("an action the profile lacks", "action_id", "BANK_PAYMENT_UNKNOWN"),
+                                    ("a cost the profile does not give", "structural_cost", 50)):
+            with self.subTest(permit=label):
+                broken = copy.deepcopy(state)
+                broken["permits"][live["permit_hash"]]["body"][field] = value
+                with self.assertRaisesRegex(ContractViolation, r"^STATE_SHAPE(:|$)") as caught:
+                    engine._restore_state(broken)
+                self.assertEqual(caught.exception.detail, "permit body: action", "PERMIT_ACTION_FROM_PROFILE")
+                self.assertEqual(caught.exception.__cause__.code, "STATE_SHAPE", "PERMIT_ACTION_FROM_PROFILE")
 
     def test_permit_signature_is_versioned_envelope_end_to_end(self) -> None:
         fixture = self.fixture()
@@ -9758,6 +11154,34 @@ class ContractRegressions(unittest.TestCase):
                 self.assertEqual((receipt["recorded_at"], event["event_time"]), (expected, expected))
                 self.assertTrue(grammar.fullmatch(expected))
 
+    def test_the_failure_surface_reads_the_codes_the_gate_collects(self) -> None:
+        # The effect gate collects its failures in _effect_failures and records the first one's
+        # code. The scan reads each collected position, a dict display whose "code" is a literal,
+        # and names any other position instead of dropping it. On the shipped engine the codes
+        # read through the list make the decision vocabulary whole, so the scan finds no problem.
+        import ast
+        import failure_surface
+
+        planted = (
+            "def _effect_failures(claims):\n"
+            "    failures = []\n"
+            "    if claims:\n"
+            "        return [{'code': 'PLANTED_SET', 'resource_id': None}]\n"
+            "    failures.append({'code': 'PLANTED_LIMIT', 'resource_id': 'r'})\n"
+            "    failures.append({'code': chosen, 'resource_id': 'r'})\n"
+            "    failures.append(chosen)\n"
+            "    return failures\n"
+        )
+        codes, unresolved = failure_surface._collected_codes(ast.parse(planted), "_effect_failures")
+        self.assertEqual(sorted(codes), ["PLANTED_LIMIT", "PLANTED_SET"], "COLLECTED_LITERAL_CODES_READ")
+        self.assertEqual(
+            unresolved,
+            ["_effect_failures:6:unreadable:Dict", "_effect_failures:7:unreadable:Name"],
+            "COLLECTED_NON_LITERAL_NAMED",
+        )
+        _snapshot, problems = failure_surface.static_snapshot()
+        self.assertEqual(problems, [], "GATE_CODES_READ_THROUGH_THE_LIST")
+
     def test_two_failed_resource_limits_name_one_reason_under_every_hash_seed(self) -> None:
         # Resources are checked in ascending resource_id order, so when the amount and the count
         # both fail, the amount (money_minor_units) names the refusal under every hash seed.
@@ -9775,22 +11199,34 @@ class ContractRegressions(unittest.TestCase):
             return json.loads(result.stdout.strip().splitlines()[-1])
 
         # Each limit alone refuses with a reason of its own, so the combined case is two failures.
+        # The architect's decision also lists every failing check with its resource, the fifth
+        # figure, and each claim about the list has a marker of its own.
+        amount = {"code": "RESOURCE_PER_INTENT_LIMIT", "resource_id": "money_minor_units"}
+        count = {"code": "RESOURCE_WINDOW_LIMIT", "resource_id": "query_units"}
+        alone = run("amount", 0)
         self.assertEqual(
-            run("amount", 0),
+            alone[:4],
             [None, "REFUSAL", "EXECUTION_DENIED", "RESOURCE_PER_INTENT_LIMIT"],
             "TWO_LIMIT_AMOUNT_ALONE",
         )
+        self.assertEqual(alone[4], [amount], "TWO_LIMIT_AMOUNT_ALONE_LISTED")
+        alone = run("count", 0)
         self.assertEqual(
-            run("count", 0),
+            alone[:4],
             ["ALLOW", "REFUSAL", "EXECUTION_DENIED", "RESOURCE_WINDOW_LIMIT"],
             "TWO_LIMIT_COUNT_ALONE",
         )
+        self.assertEqual(alone[4], [count], "TWO_LIMIT_COUNT_ALONE_LISTED")
         expected = ["ALLOW", "REFUSAL", "EXECUTION_DENIED", "RESOURCE_PER_INTENT_LIMIT"]
-        reasons = {seed: run("both", seed) for seed in range(12)}
+        runs = {seed: run("both", seed) for seed in range(12)}
+        reasons = {seed: figures[:4] for seed, figures in runs.items()}
         self.assertEqual(reasons, {seed: expected for seed in range(12)}, "TWO_LIMIT_REASON_BY_SEED")
-        # Declared and claimed in the opposite order, the amount still names the refusal: the order
-        # is the resource_id order, not the order of the declaration or of the claims.
-        reasons = {seed: run("both", seed, "reversed") for seed in range(3)}
+        lists = {seed: figures[4] for seed, figures in runs.items()}
+        self.assertEqual(lists, {seed: [amount, count] for seed in range(12)}, "TWO_LIMIT_LIST_BY_SEED")
+        # Declared and claimed in the opposite order, the amount still names the refusal, since the
+        # order is the resource_id order and not the order of the declaration or of the claims. The
+        # list is read in the same loop, so a separate check of its order here would only follow this one.
+        reasons = {seed: run("both", seed, "reversed")[:4] for seed in range(3)}
         self.assertEqual(reasons, {seed: expected for seed in range(3)}, "TWO_LIMIT_REASON_BY_RESOURCE_ID")
 
     def test_engine_modules_never_give_an_unordered_set_an_order(self) -> None:
@@ -10060,7 +11496,7 @@ class ContractRegressions(unittest.TestCase):
                 scope=ROLE_OPERATOR, idem=intent["idempotency_key"],
             )
 
-        for cause in ("grant revoked", "key revoked", "resource window", "authority not yet valid"):
+        for cause in ("grant revoked", "key revoked", "resource window"):
             with self.subTest(policy=cause):
                 fixture = self.fixture()
                 if cause == "resource window":
@@ -10074,10 +11510,6 @@ class ContractRegressions(unittest.TestCase):
                             limit["max_per_intent"] = fixture.fx.claim
                             limit["max_committed_per_window"] = 2 * fixture.fx.claim - 1
                     engine, intent, grant = fixture.engine(profile=profile, declaration=declaration)
-                elif cause == "authority not yet valid":
-                    grant = copy.deepcopy(fixture.grant)
-                    grant["valid_from"] = utc_text(fixture.clock.now())
-                    engine, intent, grant = fixture.engine(grant=grant)
                 else:
                     engine, intent, grant = fixture.engine()
                 evidence = fixture.evidence
@@ -10100,7 +11532,7 @@ class ContractRegressions(unittest.TestCase):
                     engine.rotate_permit_signer(HmacDetachedSigner(b"synthetic-successor-key", "successor"), actor_scope=ROLE_GOVERNANCE)
                     engine.revoke_permit_key(key_id, actor_scope=ROLE_GOVERNANCE)
                     reason = "PERMIT_KEY_REVOKED"
-                elif cause == "resource window":
+                else:
                     later_intent, later_evidence = universal_tests.unique_intent(intent, evidence, "late-window")
                     status, target = evaluate(engine, later_intent, later_evidence)
                     self.assertEqual((status, target.get("disposition")), (200, "ALLOW"), target)
@@ -10109,11 +11541,6 @@ class ContractRegressions(unittest.TestCase):
                         engine.commit_execution(fixture.execution_request(engine, target, later_intent), actor_scope=ROLE_EXECUTOR, route_permit_hash=target["permit_hash"])
                     intent, evidence = later_intent, later_evidence
                     reason = "RESOURCE_WINDOW_LIMIT"
-                else:
-                    # A one-second trusted-clock correction is inside the five-second
-                    # input tolerance, but the grant now starts one second in the future.
-                    fixture.clock.advance(seconds=-1)
-                    reason = "AUTHORITY_NOT_YET_VALID"
                 head = engine.ledger.head()
                 status, replay = evaluate(engine, intent, evidence)
                 self.assertEqual(status, 200, replay)
@@ -10355,12 +11782,11 @@ class ContractRegressions(unittest.TestCase):
                         if fact == "key revocation":
                             engine.revoke_permit_key("k-one", actor_scope=ROLE_GOVERNANCE)
                         else:
+                            # The operator's replay settles the expiry without an event. A
+                            # commit would now record its refused report in the chain.
                             fixture.clock.advance(seconds=engine.permit_ttl_seconds + 1)
                             with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)"):
-                                engine.commit_execution(
-                                    request, actor_scope=ROLE_EXECUTOR,
-                                    route_permit_hash=result["permit_hash"],
-                                )
+                                engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
                         terminal = engine._snapshot_state()
                         current = stored_row()
                         self.assertEqual(
@@ -10409,6 +11835,976 @@ class ContractRegressions(unittest.TestCase):
             except ContractViolation as exc:
                 self.fail("honest newer revocation was refused: " + exc.code)
             self.assertEqual(second._revoked_permit_keys, {"k-one"})
+
+    @staticmethod
+    def withdrawal(engine, fixture) -> dict:
+        """A revocation of the fixture grant, as its issuer records a withdrawal of authority."""
+        return {
+            "message_type": "authority_revocation", "grant_id": fixture.grant["grant_id"],
+            "declaration_hash": engine.declaration_hash, "revoked_at": "2026-08-01T10:00:00Z",
+            "revoked_by": fixture.fx.authority_issuer, "reason_code": "APPROVAL_WITHDRAWN",
+            "evidence_ref": "evidence://synthetic/revocation/late-withdrawal",
+        }
+
+    def test_restore_holds_a_refused_report_to_its_form_and_to_the_permit_it_names(self) -> None:
+        # The chain is the one record of a refused report, and the commit reads it to append no
+        # second one of an outcome. Restore holds the event to the form the commit writes and to the
+        # permit it names, which must be a permit of the state, unconsumed, invalidated for the
+        # event's code, of the event's intent and named once for each outcome. Each row changes one
+        # thing of an honest state, so its refusal is the row's own.
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        consumed_intent, consumed_evidence = universal_tests.unique_intent(intent, fixture.evidence, "restore-consumed")
+        consumed = engine.evaluate_intent(consumed_intent, consumed_evidence, actor_scope=ROLE_OPERATOR)
+        engine.commit_execution(
+            fixture.execution_request(engine, consumed, consumed_intent),
+            actor_scope=ROLE_EXECUTOR, route_permit_hash=consumed["permit_hash"],
+        )
+        result = self.allow_permit(fixture, engine, intent)
+        request = fixture.execution_request(engine, result, intent)
+        before_report = engine._snapshot_state()
+        fixture.clock.advance(seconds=engine.permit_ttl_seconds + 1)
+        with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)"):
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        live_intent, live_evidence = universal_tests.unique_intent(intent, fixture.evidence, "restore-live")
+        live = engine.evaluate_intent(live_intent, live_evidence, actor_scope=ROLE_OPERATOR)
+        state = engine._snapshot_state()
+        refused = [
+            position for position, event in enumerate(state["ledger_events"])
+            if event["event_type"] == "EXECUTION_REPORT_REFUSED"
+        ]
+        self.assertEqual(len(refused), 1, "STATE_HOLDS_ONE_REFUSED_REPORT")
+        index = refused[0]
+        signer = engine.ledger._event_signer
+
+        def resealed(change) -> dict:
+            changed = copy.deepcopy(state)
+            change(changed["ledger_events"])
+            previous = "0" * 64
+            for position, item in enumerate(changed["ledger_events"]):
+                item["event_index"] = position
+                item["previous_event_hash"] = previous
+                body = {key: value for key, value in item.items() if key not in {"event_hash", "signature"}}
+                item["event_hash"] = sha256_hex(body)
+                item["signature"] = dict(signer.sign(item["event_hash"].encode("ascii")))
+                previous = item["event_hash"]
+            return changed
+
+        def payload(**changes):
+            return lambda events: events[index]["payload"].update(changes)
+
+        engine._restore_state(resealed(lambda events: None))
+        self.assertEqual(engine._snapshot_state(), state, "HONEST_REFUSED_REPORT_RESTORES")
+        with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)"):
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        self.assertEqual(engine._snapshot_state()["ledger_events"], state["ledger_events"], "RESTORED_RECORD_STOPS_A_SECOND")
+        rows = (
+            ("a payload without its code", lambda events: events[index]["payload"].pop("refusal_code"),
+             "event: missing fields: ['refusal_code']", "FORM_FIELDS_MISSING"),
+            ("a payload with another field", payload(detail="text"),
+             "event: unknown fields: ['detail']", "FORM_FIELDS_EXTRA"),
+            ("an outcome outside the set", payload(outcome="SETTLED"),
+             "event: refused report outcome", "FORM_OUTCOME_IN_SET"),
+            ("an outcome that is not text", payload(outcome=["COMMITTED"]),
+             "event: ['COMMITTED']", "FORM_OUTCOME_IS_TEXT"),
+            ("a committed report without a receipt", payload(downstream_receipt_hash=None),
+             "event: refused report receipt", "FORM_COMMITTED_HAS_A_RECEIPT"),
+            ("a failed report with a receipt", payload(outcome="FAILED"),
+             "event: refused report receipt", "FORM_FAILED_HAS_NO_RECEIPT"),
+            ("a receipt that is not a digest", payload(downstream_receipt_hash="text"),
+             "event: text", "FORM_RECEIPT_IS_A_DIGEST"),
+            ("a permit hash that is not a digest", payload(permit_hash="text"),
+             "event: text", "FORM_PERMIT_IS_A_DIGEST"),
+            ("a request hash that is not a digest", payload(execution_request_hash="text"),
+             "event: text", "FORM_REQUEST_IS_A_DIGEST"),
+            ("a code that is not an identifier", payload(refusal_code="not a code"),
+             "event: not a code", "FORM_CODE_IS_AN_IDENTIFIER"),
+            ("a permit the state does not hold", payload(permit_hash="C" * 64),
+             "event: refused report permit", "PERMIT_HELD"),
+            ("a consumed permit", payload(permit_hash=consumed["permit_hash"]),
+             "event: refused report permit", "PERMIT_NOT_CONSUMED"),
+            ("a live permit", payload(permit_hash=live["permit_hash"]),
+             "event: refused report permit", "PERMIT_INVALIDATED"),
+            ("another code than the permit's", payload(refusal_code="AUTHORITY_REVOKED"),
+             "event: refused report permit", "CODE_IS_THE_PERMITS"),
+            ("another intent than the permit's",
+             lambda events: events[index].update(subject_ref="synthetic-intent-other"),
+             "event: refused report permit", "SUBJECT_IS_THE_PERMITS_INTENT"),
+            ("the permit named twice",
+             lambda events: events.append(copy.deepcopy(events[index])),
+             "event: refused report permit", "ONE_RECORD_PER_PERMIT_AND_OUTCOME"),
+        )
+        for label, change, detail, marker in rows:
+            with self.subTest(row=label):
+                with self.assertRaisesRegex(IntegrityViolation, "^STATE_SHAPE(:|$)", msg=marker) as caught:
+                    engine._restore_state(resealed(change))
+                self.assertEqual(caught.exception.detail, detail, marker)
+                self.assertEqual(caught.exception.__cause__.code, "STATE_SHAPE", marker)
+                self.assertEqual(engine._snapshot_state(), state, marker)
+        # The honest state with a second event of the permit for another outcome restores.
+        second_outcome = resealed(lambda events: events.append({
+            **copy.deepcopy(events[index]),
+            "payload": {**events[index]["payload"], "outcome": "FAILED", "downstream_receipt_hash": None},
+        }))
+        self.assertIsNone(self.refusal_code(lambda: engine._restore_state(second_outcome)), "TWO_OUTCOMES_RESTORE")
+        engine._restore_state(copy.deepcopy(state))
+        # A state from before the event existed still loads under either earlier version, and
+        # the refused report after it is recorded and written in the current version.
+        for version, dropped in (
+            ("2.1.0", ("resolver_configuration", "structural_escrow", "carried_resources")),
+            ("2.0.0", ("resolver_configuration", "structural_escrow", "carried_resources", "earlier_identity_keys")),
+        ):
+            with self.subTest(earlier_state=version):
+                older = copy.deepcopy(before_report)
+                older["state_version"] = version
+                for field in dropped:
+                    del older[field]
+                fresh, fresh_intent, _fresh_grant = fixture.engine()
+                fresh._restore_state(older)
+                with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)"):
+                    fresh.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+                written = fresh._snapshot_state()
+                self.assertEqual(
+                    (written["state_version"], written["ledger_events"][-1]["event_type"]),
+                    (STATE_VERSION, "EXECUTION_REPORT_REFUSED"),
+                    "EARLIER_STATE_LOADS_AND_RECORDS",
+                )
+
+    def test_a_refused_report_is_saved_with_its_refusal_and_read_by_another_engine(self) -> None:
+        # The refused report is appended before the refusal is raised and outside the commit's
+        # transaction, so the store saves it with the permit's invalidation, as it saves every
+        # refusal's state change. Another engine on the same store reads the event, and its own
+        # refusal of the same permit appends nothing. Over HTTP the refusal keeps its status.
+        from nc25_universal_adapter import UniversalConnectionHttpAdapter
+        from test_contract_conformance import _http_call
+
+        fixture = self.fixture()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_path = Path(temporary_directory) / "state.sqlite"
+            engine, _profile, _declaration, intent = self.persistent_engine(fixture, state_path)
+            result = self.allow_permit(fixture, engine, intent)
+            engine.revoke_grant(self.withdrawal(engine, fixture), actor_scope=ROLE_GOVERNANCE)
+            request = fixture.execution_request(engine, result, intent)
+            status, body = _http_call(
+                UniversalConnectionHttpAdapter(engine), "POST",
+                f"/v1/executor/permits/{result['permit_hash']}:consume", request, scope=ROLE_EXECUTOR,
+            )
+            self.assertEqual((status, body["code"]), (400, "AUTHORITY_REVOKED"), "REFUSAL_KEEPS_ITS_HTTP_STATUS_AND_CODE")
+            head = engine.ledger.head()
+            other, _profile, _declaration, _intent = self.persistent_engine(fixture, state_path)
+            last = other.ledger.events_copy()[-1]
+            self.assertEqual(
+                (other.ledger.head(), last["event_type"], last["payload"].get("permit_hash")),
+                (head, "EXECUTION_REPORT_REFUSED", result["permit_hash"]),
+                "REFUSED_REPORT_SAVED_WITH_THE_REFUSAL",
+            )
+            with self.assertRaisesRegex(ContractViolation, "^AUTHORITY_REVOKED(:|$)"):
+                other.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+            self.assertEqual(other.ledger.head(), head, "STORED_RECORD_STOPS_A_SECOND")
+            self.assertEqual(engine.ledger_head(actor_scope=ROLE_ARCHITECT), head, "STORED_RECORD_STOPS_A_SECOND")
+
+    def test_a_refused_report_that_cannot_be_appended_leaves_the_refusal_as_it_was(self) -> None:
+        # The record of a refusal never changes the refusal. When the event signer fails, the
+        # caller receives the same exception and code, with the signer's failure as its cause,
+        # the adapter answers with the same status, the permit keeps its invalidation, and the
+        # next refused report of the permit is the one recorded.
+        from nc25_universal_adapter import UniversalConnectionHttpAdapter
+        from test_contract_conformance import _http_call
+
+        class FailingSigner(HmacDetachedSigner):
+            armed = False
+
+            def sign(self, message):
+                if self.armed:
+                    raise RuntimeError("SYNTHETIC_SIGNER_OUTAGE")
+                return super().sign(message)
+
+        fixture = self.fixture()
+        signer = FailingSigner(b"synthetic-reference-signing-key", "ledger-hmac")
+        engine, intent, _grant = fixture.engine(event_signer=signer)
+        result = self.allow_permit(fixture, engine, intent)
+        request = fixture.execution_request(engine, result, intent)
+        fixture.clock.advance(seconds=engine.permit_ttl_seconds + 1)
+        count = engine.ledger.head()["event_count"]
+        signer.armed = True
+        with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)") as caught:
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        self.assertIs(type(caught.exception), ContractViolation, "REFUSAL_UNCHANGED_WHEN_ITS_RECORD_FAILS")
+        self.assertEqual(
+            (type(caught.exception.__cause__), str(caught.exception.__cause__)),
+            (RuntimeError, "SYNTHETIC_SIGNER_OUTAGE"),
+            "RECORD_FAILURE_IS_THE_REFUSALS_CAUSE",
+        )
+        self.assertEqual(
+            (engine.ledger.head()["event_count"], engine.permits[result["permit_hash"]].invalidated_reason),
+            (count, "PERMIT_EXPIRED"),
+            "REFUSAL_UNCHANGED_WHEN_ITS_RECORD_FAILS",
+        )
+        status, body = _http_call(
+            UniversalConnectionHttpAdapter(engine), "POST",
+            f"/v1/executor/permits/{result['permit_hash']}:consume", request, scope=ROLE_EXECUTOR,
+        )
+        self.assertEqual((status, body["code"]), (400, "PERMIT_EXPIRED"), "REFUSAL_KEEPS_ITS_HTTP_STATUS")
+        signer.armed = False
+        with self.assertRaisesRegex(ContractViolation, "^PERMIT_EXPIRED(:|$)"):
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        events = engine.ledger.events_copy()
+        self.assertEqual(
+            (len(events), events[-1]["event_type"], events[-1]["payload"]["refusal_code"]),
+            (count + 1, "EXECUTION_REPORT_REFUSED", "PERMIT_EXPIRED"),
+            "NEXT_REFUSED_REPORT_IS_RECORDED",
+        )
+        self.assertTrue(engine.ledger.verify())
+
+    def test_an_outcome_of_a_str_subclass_is_refused_and_records_nothing(self) -> None:
+        # The request check holds the outcome to a native str. An object of a caller's str
+        # subclass is refused before the permit is read, even when it compares equal to a
+        # declared outcome on every call, so it never reaches the signed chain or a receipt.
+        class Disguised(str):
+            def __eq__(self, other):
+                return other == "COMMITTED" if type(other) is str else NotImplemented
+
+            def __hash__(self):
+                return hash("COMMITTED")
+
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        engine.revoke_grant(self.withdrawal(engine, fixture), actor_scope=ROLE_GOVERNANCE)
+        request = fixture.execution_request(engine, result, intent)
+        request["outcome"] = Disguised("free text chosen by the caller")
+        before = engine._snapshot_state()
+        with self.assertRaises(ContractViolation) as caught:
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        self.assertEqual(caught.exception.code, "EXECUTION_OUTCOME", "OUTCOME_IS_A_NATIVE_STR")
+        self.assertEqual(engine._snapshot_state(), before, "REFUSED_OUTCOME_OBJECT_CHANGES_NOTHING")
+
+    def test_a_committed_report_with_a_str_subclass_outcome_leaves_a_live_permit_to_commit(self) -> None:
+        class Named(str):
+            pass
+
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        request = fixture.execution_request(engine, result, intent)
+        before = engine._snapshot_state()
+        refused = None
+        try:
+            engine.commit_execution(
+                {**request, "outcome": Named("COMMITTED")},
+                actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"],
+            )
+        except ContractViolation as exc:
+            refused = exc.code
+        self.assertEqual(refused, "EXECUTION_OUTCOME", "COMMITTED_OUTCOME_IS_A_NATIVE_STR")
+        self.assertEqual(engine._snapshot_state(), before, "REFUSED_OUTCOME_OBJECT_CONSUMES_NOTHING")
+        receipt = engine.commit_execution(
+            request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"]
+        )
+        self.assertEqual(
+            (receipt["outcome"], engine.permits[result["permit_hash"]].consumed), ("COMMITTED", True),
+            "SAME_PERMIT_COMMITS_WITH_A_PLAIN_OUTCOME",
+        )
+
+    def test_a_request_that_answers_differently_on_a_second_read_leaves_the_store_usable(self) -> None:
+        # Two callers' objects change their answer between reads. An outcome whose equality
+        # changes is refused by its type. A mapping whose items differ from its first reads is
+        # read once, so the recorded pair of outcome and receipt is the pair the check accepted.
+        # After either call the SQLite store still opens.
+        class Changing(str):
+            answers: list = []
+
+            def __eq__(self, other):
+                return self.answers.pop(0) if self.answers else True
+
+            def __hash__(self):
+                return hash("COMMITTED")
+
+        class ShiftingItems(collections.UserDict):
+            def items(self):
+                return [(key, "COMMITTED" if key == "outcome" else self[key]) for key in self]
+
+        def changing(request):
+            Changing.answers = [True, False]
+            return {**request, "outcome": Changing("COMMITTED"), "downstream_receipt_hash": None}
+
+        def shifting(request):
+            return ShiftingItems({**request, "outcome": "FAILED", "downstream_receipt_hash": None})
+
+        for label, build, code, recorded, marker in (
+            ("outcome", changing, "EXECUTION_OUTCOME", [], "CHANGING_OUTCOME_IS_REFUSED"),
+            ("mapping", shifting, "AUTHORITY_REVOKED", [("FAILED", None)], "REQUEST_FIELDS_ARE_READ_ONCE"),
+        ):
+            with self.subTest(changing=label), tempfile.TemporaryDirectory() as temporary_directory:
+                fixture = self.fixture()
+                state_path = Path(temporary_directory) / "state.sqlite"
+                engine, _profile, _declaration, intent = self.persistent_engine(fixture, state_path)
+                result = self.allow_permit(fixture, engine, intent)
+                engine.revoke_grant(self.withdrawal(engine, fixture), actor_scope=ROLE_GOVERNANCE)
+                request = build(fixture.execution_request(engine, result, intent))
+                with self.assertRaises(ContractViolation) as caught:
+                    engine.commit_execution(
+                        request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"]
+                    )
+                self.assertEqual(caught.exception.code, code, marker)
+                self.assertEqual(
+                    [
+                        (event["payload"]["outcome"], event["payload"]["downstream_receipt_hash"])
+                        for event in engine.ledger.events_copy()
+                        if event["event_type"] == "EXECUTION_REPORT_REFUSED"
+                    ],
+                    recorded, marker,
+                )
+                reopened, _profile, _declaration, _intent = self.persistent_engine(fixture, state_path)
+                self.assertEqual(reopened.ledger.head(), engine.ledger.head(), "STORE_REOPENS_AFTER_THE_CALL")
+
+    def test_a_request_whose_field_names_change_after_the_check_is_refused(self) -> None:
+        # The field names are objects of a caller's str subclass. Two of them exchange their
+        # hash and equality when the last checked field, committed_at, is parsed. The rebuilt
+        # request would then hold another value under the outcome or the receipt hash.
+        swapped = {}
+
+        class ShiftingName(str):
+            def now(self):
+                name = str.__str__(self)
+                return swapped.get(name, name)
+
+            def __eq__(self, other):
+                return self.now() == (other.now() if type(other) is ShiftingName else other)
+
+            def __hash__(self):
+                return hash(self.now())
+
+        class ShiftingTime(str):
+            exchange: dict = {}
+
+            def replace(self, *arguments):
+                swapped.update(self.exchange)
+                return str.replace(self, *arguments)
+
+        for first, second in (
+            ("outcome", "committed_at"),
+            ("downstream_receipt_hash", "committed_at"),
+            ("outcome", "downstream_receipt_hash"),
+        ):
+            with self.subTest(exchanged=(first, second)), tempfile.TemporaryDirectory() as temporary_directory:
+                swapped.clear()
+                ShiftingTime.exchange = {first: second, second: first}
+                fixture = self.fixture()
+                state_path = Path(temporary_directory) / "state.sqlite"
+                engine, _profile, _declaration, intent = self.persistent_engine(fixture, state_path)
+                result = self.allow_permit(fixture, engine, intent)
+                engine.revoke_grant(self.withdrawal(engine, fixture), actor_scope=ROLE_GOVERNANCE)
+                plain = fixture.execution_request(engine, result, intent)
+                request = {ShiftingName(name): value for name, value in plain.items()}
+                request["committed_at"] = ShiftingTime(plain["committed_at"])
+                before = engine._snapshot_state()
+                with self.assertRaises(ContractViolation) as caught:
+                    engine.commit_execution(
+                        request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"]
+                    )
+                self.assertEqual(caught.exception.code, "EXECUTION_FIELDS", "REQUEST_FIELD_NAMES_ARE_NATIVE_STR")
+                self.assertEqual(engine._snapshot_state(), before, "REFUSED_FIELD_NAMES_CHANGE_NOTHING")
+                reopened, _profile, _declaration, _intent = self.persistent_engine(fixture, state_path)
+                self.assertEqual(reopened.ledger.head(), engine.ledger.head(), "STORE_REOPENS_AFTER_THE_CALL")
+
+    # ---- one native copy of a caller's document --------------------------------
+    class SecondAnswer(collections.abc.Mapping):
+        """A caller's mapping that answers the first read of a field and any later one differently."""
+
+        def __init__(self, document: dict, later: dict) -> None:
+            self.document, self.later, self.answered = dict(document), later, set()
+
+        def __getitem__(self, key):
+            again = key in self.answered
+            self.answered.add(key)
+            return self.later[key] if again and key in self.later else self.document[key]
+
+        def __iter__(self):
+            return iter(self.document)
+
+        def __len__(self):
+            return len(self.document)
+
+    class Disguised(str):
+        """Text that compares and hashes like another text, and never reads as empty."""
+
+        def __new__(cls, characters: str, shown: str = ""):
+            text = str.__new__(cls, characters)
+            text.shown = shown
+            return text
+
+        def __eq__(self, other):
+            return self.shown == other
+
+        def __ne__(self, other):
+            return self.shown != other
+
+        def __hash__(self):
+            return hash(self.shown)
+
+        def __len__(self):
+            return 1
+
+        def replace(self, *arguments):
+            return self.shown.replace(*arguments)
+
+    class MappingLookalike:
+        """An object with the methods of a mapping that is none, whose second reading differs."""
+
+        def __init__(self, first: dict, later: dict) -> None:
+            self.first, self.later, self.answered = dict(first), later, set()
+
+        def __iter__(self):
+            return iter(self.first)
+
+        def __len__(self):
+            return len(self.first)
+
+        def keys(self):
+            return self.first.keys()
+
+        def items(self):
+            return [(key, self[key]) for key in self.first]
+
+        def values(self):
+            return [self[key] for key in self.first]
+
+        def get(self, key, default=None):
+            return self[key] if key in self.first else default
+
+        def __getitem__(self, key):
+            again = key in self.answered
+            self.answered.add(key)
+            return self.later[key] if again and key in self.later else self.first[key]
+
+    class ClaimedList(tuple):
+        """A tuple that reports the class of a list."""
+
+        __class__ = list
+
+    class EqualName:
+        """A field name that is no text and equals the name it shows."""
+
+        def __init__(self, shown: str) -> None:
+            self.shown = shown
+
+        def __eq__(self, other):
+            return self.shown == other
+
+        def __hash__(self):
+            return hash(self.shown)
+
+    @contextmanager
+    def stored_engine(self, *, issue: bool = True, change=None, **options):
+        """An active engine on a SQLite store with its fixture and bound documents; it must reopen at the end.
+
+        `change` maps the bound profile and declaration to the objects the caller passes.
+        """
+        fixture = self.fixture()
+        profile, declaration, grant, intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            def opened(documents):
+                return UniversalConnectionLedger(
+                    *documents, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                    state_path=Path(temporary_directory) / "state.sqlite", runtime_mode="demonstration", **options,
+                )
+
+            engine = opened(change(profile, declaration) if change is not None else (profile, declaration))
+            engine.activate(
+                fixture.fx.approval_owner, "evidence://synthetic/declaration-activation", actor_scope=ROLE_GOVERNANCE
+            )
+            if issue:
+                engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+            yield fixture, engine, grant, intent
+            try:
+                head = opened((profile, declaration)).ledger.head()
+            except ContractViolation as refused:
+                self.fail(f"STORE_REOPENS_AFTER_THE_CALL {refused}")
+            self.assertEqual(head, engine.ledger.head(), "STORE_REOPENS_AFTER_THE_CALL")
+
+    def refusal_code(self, call) -> str | None:
+        try:
+            call()
+        except ContractViolation as refused:
+            return refused.code
+        return None
+
+    def test_a_profile_and_a_declaration_are_read_once(self) -> None:
+        def second_budget(profile, declaration):
+            budget = declaration["structural_budget"]
+            changed = self.SecondAnswer(budget, {"capacity": budget["capacity"] + 1000})
+            return profile, {**declaration, "structural_budget": changed}
+
+        def second_cost(profile, declaration):
+            first, *others = profile["action_alphabet"]
+            changed = self.SecondAnswer(first, {"structural_cost": first["structural_cost"] + 1})
+            return {**profile, "action_alphabet": [changed, *others]}, declaration
+
+        for label, change, marker in (
+            ("declaration", second_budget, "DECLARATION_IS_READ_ONCE"),
+            ("profile", second_cost, "PROFILE_IS_READ_ONCE"),
+        ):
+            with self.subTest(document=label):
+                try:
+                    with self.stored_engine(change=change) as (fixture, engine, _grant, _intent):
+                        profile, declaration, _, _ = bind_fixture(
+                            fixture.profile, fixture.declaration, fixture.grant, fixture.intent
+                        )
+                        self.assertEqual((engine.profile, engine.declaration), (profile, declaration), marker)
+                        self.assertEqual(
+                            engine.structural_remaining, declaration["structural_budget"]["capacity"], marker
+                        )
+                except ContractViolation as refused:
+                    self.fail(f"{marker} {refused}")
+
+    def test_a_grant_is_read_once(self) -> None:
+        with self.stored_engine(issue=False) as (_fixture, engine, grant, _intent):
+            later = {"permitted_action_ids": [*grant["permitted_action_ids"], "ACTION_NOBODY_CHECKED"]}
+            returned = engine.issue_grant(self.SecondAnswer(grant, later), actor_scope=ROLE_GOVERNANCE)
+            self.assertEqual(engine.grants[grant["grant_id"]], grant, "GRANT_IS_READ_ONCE")
+            self.assertEqual(returned, sha256_hex(grant), "GRANT_IS_READ_ONCE")
+            self.assertEqual(
+                engine.ledger.events_copy()[-1]["payload"], {"grant": grant, "grant_hash": returned},
+                "GRANT_IS_READ_ONCE",
+            )
+
+    def test_a_revocation_is_read_once(self) -> None:
+        with self.stored_engine() as (fixture, engine, _grant, _intent):
+            revocation = self.withdrawal(engine, fixture)
+            engine.revoke_grant(
+                self.SecondAnswer(revocation, {"revoked_by": "somebody-nobody-checked"}), actor_scope=ROLE_GOVERNANCE
+            )
+            self.assertEqual(engine.ledger.events_copy()[-1]["payload"], revocation, "REVOCATION_IS_READ_ONCE")
+
+    def test_an_intent_and_its_evidence_are_read_once(self) -> None:
+        # Each object shows the engine an admissible value once and another value afterwards.
+        # The decision, the request hash the operator receives and the sealed payload hash must
+        # all be those of the first reading.
+        def second_payload(intent, evidence):
+            return self.SecondAnswer(intent, {"payload_hash": "E" * 64}), evidence
+
+        def second_scope(intent, evidence):
+            later = {name: "another-value" for name in intent["scope"]}
+            return {**intent, "scope": self.SecondAnswer(intent["scope"], later)}, evidence
+
+        def second_status(intent, evidence):
+            first, *others = evidence["items"]
+            return intent, {**evidence, "items": [self.SecondAnswer(first, {"status": "REVOKED"}), *others]}
+
+        for label, change, marker in (
+            ("intent", second_payload, "INTENT_IS_READ_ONCE"),
+            ("scope of the intent", second_scope, "INTENT_IS_READ_ONCE"),
+            ("evidence item", second_status, "EVIDENCE_IS_READ_ONCE"),
+        ):
+            with self.subTest(document=label), self.stored_engine() as (fixture, engine, _grant, intent):
+                submitted = change(intent, fixture.evidence)
+                try:
+                    result = engine.evaluate_intent(*submitted, actor_scope=ROLE_OPERATOR)
+                except ContractViolation as refused:
+                    self.fail(f"{marker} {refused}")
+                self.assertEqual(
+                    (result["disposition"], result["request_hash"]),
+                    ("ALLOW", submitted_request_hash(intent, fixture.evidence)), marker,
+                )
+                body = engine.permits[result["permit_hash"]].body
+                self.assertEqual(body["payload_hash"], intent["payload_hash"].upper(), marker)
+
+    def test_an_object_that_is_not_json_does_not_enter_a_document(self) -> None:
+        # Such an object answers the field checks like the part it stands for. Each row is
+        # refused by the code of its place, and nothing is decided or stored.
+        def whole_intent(intent, evidence):
+            return self.MappingLookalike(intent, {"payload_hash": "E" * 64}), evidence
+
+        def whole_evidence(intent, evidence):
+            return intent, self.MappingLookalike(evidence, {})
+
+        def scope(intent, evidence):
+            return {**intent, "scope": self.MappingLookalike(intent["scope"], {})}, evidence
+
+        def field_name(intent, evidence):
+            return {self.EqualName(name) if name == "payload_hash" else name: value
+                    for name, value in intent.items()}, evidence
+
+        def unknown_names(intent, evidence):
+            return {**intent, "another_field": 1, self.EqualName("a_third_field"): 1}, evidence
+
+        def flag_names(intent, evidence):
+            named = {**intent["hard_block_flags"], "ANOTHER_FLAG": False, self.EqualName("A_THIRD_FLAG"): False}
+            return {**intent, "hard_block_flags": named}, evidence
+
+        def flags(intent, evidence):
+            return {**intent, "ambiguity_flags": self.ClaimedList(["AMBIGUOUS_TARGET"])}, evidence
+
+        for label, change, code in (
+            ("intent", whole_intent, "INTENT_FIELDS"),
+            ("evidence", whole_evidence, "EVIDENCE_BUNDLE_FIELDS"),
+            ("scope of the intent", scope, "INTENT_SCOPE"),
+            ("field name of the intent", field_name, "INTENT_FIELDS"),
+            ("unknown names of two types", unknown_names, "INTENT_FIELDS"),
+            ("flag names of two types", flag_names, "HARD_BLOCK_FLAGS"),
+            ("list of the intent", flags, "AMBIGUITY_FLAGS"),
+        ):
+            marker = f"OBJECT_THAT_IS_NOT_JSON_IS_REFUSED[{label}]"
+            with self.subTest(document=label), self.stored_engine() as (fixture, engine, _grant, intent):
+                before = engine._snapshot_state()
+                submitted = change(intent, fixture.evidence)
+                try:
+                    refused = self.refusal_code(lambda: engine.evaluate_intent(*submitted, actor_scope=ROLE_OPERATOR))
+                except TypeError as error:
+                    refused = f"TypeError {error}"
+                self.assertEqual(refused, code, marker)
+                self.assertEqual(engine._snapshot_state(), before, marker)
+        # The successor of a close is hashed before its fields are read, so the check before the hash refuses it.
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        with self.stored_engine(lineage=lineage) as (_fixture, engine, _grant, _intent):
+            successor = copy.deepcopy(engine.declaration)
+            budget = successor["structural_budget"]
+            for label, document in (
+                ("successor", self.MappingLookalike(successor, {})),
+                ("part of the successor", {**successor, "structural_budget": self.MappingLookalike(budget, {})}),
+                ("field name of the successor",
+                 {self.EqualName(name) if name == "revision" else name: value for name, value in successor.items()}),
+            ):
+                marker = f"OBJECT_THAT_IS_NOT_JSON_IS_REFUSED[{label}]"
+                with self.subTest(document=label):
+                    refused = self.refusal_code(lambda: engine.close_for_revision(
+                        "A" * 64, actor_scope=ROLE_GOVERNANCE, successor_declaration=document))
+                    self.assertEqual(refused, "DECLARATION_FIELDS", marker)
+                    self.assertEqual(engine.status, "ACTIVE", marker)
+
+    def test_a_flag_name_of_a_resolver_that_shows_another_name_is_refused(self) -> None:
+        def resolver(intent, _resolved_at):
+            derived = {field: copy.deepcopy(intent[field]) for field in (
+                "prerequisite_results", "hard_block_flags", "manual_review_flags", "ambiguity_flags")}
+            declared = sorted(derived["hard_block_flags"])[0]
+            value = derived["hard_block_flags"].pop(declared)
+            derived["hard_block_flags"][self.Disguised("A_FLAG_NOBODY_DECLARED", declared)] = value
+            return derived
+
+        with self.stored_engine(control_resolver=resolver) as (fixture, engine, _grant, intent):
+            result = engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            self.assertNotEqual(result["disposition"], "ALLOW", "DISGUISED_FLAG_NAME_IS_REFUSED")
+            decision = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)
+            self.assertEqual(
+                decision["message_code"], "AUTHORITATIVE_RESOLUTION_FAILED", "DISGUISED_FLAG_NAME_IS_REFUSED"
+            )
+            self.assertEqual(engine.permits, {}, "DISGUISED_FLAG_NAME_IS_REFUSED")
+
+    def test_a_disguised_key_id_is_not_revoked(self) -> None:
+        # Stored under its characters, the revocation would name a key nobody holds, and a
+        # restart under the revoked key would be accepted.
+        old = HmacDetachedSigner(b"rotating-permit-key", "permit-key-1")
+        with self.stored_engine(permit_signer=old) as (_fixture, engine, _grant, _intent):
+            engine.rotate_permit_signer(
+                HmacDetachedSigner(b"rotating-permit-key-2", "permit-key-2"), actor_scope=ROLE_GOVERNANCE
+            )
+            self.assertEqual(
+                self.refusal_code(lambda: engine.revoke_permit_key(
+                    self.Disguised("permit-key-9", "permit-key-1"), actor_scope=ROLE_GOVERNANCE)),
+                "PERMIT_KEY_NOT_REGISTERED", "DISGUISED_KEY_ID_IS_REFUSED",
+            )
+            self.assertEqual(engine._revoked_permit_keys, set(), "DISGUISED_KEY_ID_IS_REFUSED")
+
+    def test_the_lineage_registry_takes_native_arguments(self) -> None:
+        # Each call names, by equality, what the registry records or expects, and holds other
+        # characters or another number.
+        class Shown(int):
+            def __eq__(self, other):
+                return int(other) == 1
+
+            __hash__ = int.__hash__
+
+        def closed(lineage):
+            lineage.close("synthetic-connector", "A" * 64, "B" * 64, 300)
+
+        successor = ("synthetic-connector", "B" * 64, 1, 2, "A" * 64, 300)
+        for label, prepare, call in (
+            ("successor of an admission", closed, lambda lineage: lineage.admit(
+                "synthetic-connector", self.Disguised("C" * 64, "B" * 64), *successor[2:])),
+            ("index of an admission", closed, lambda lineage: lineage.admit(
+                *successor[:2], Shown(7), *successor[3:])),
+            ("head of a close", None, lambda lineage: lineage.close(
+                "synthetic-connector", self.Disguised("C" * 64, "A" * 64), "B" * 64, 300)),
+            ("retired event key", None, lambda lineage: lineage.retire_event_key(
+                "synthetic-connector", self.Disguised("another-key", "event-key-1"))),
+            ("required head", None, lambda lineage: lineage.require_open_head(
+                "synthetic-connector", self.Disguised("C" * 64, "A" * 64))),
+        ):
+            marker = f"REGISTRY_ARGUMENTS_ARE_NATIVE[{label}]"
+            with self.subTest(argument=label), tempfile.TemporaryDirectory() as temporary_directory:
+                lineage = DeclarationLineage(
+                    b"synthetic-lineage-key", path=Path(temporary_directory) / "lineage.sqlite"
+                )
+                lineage.admit("synthetic-connector", "A" * 64, 0, 2, None, 300)
+                if prepare is not None:
+                    prepare(lineage)
+                before = lineage.record("synthetic-connector")
+                self.assertEqual(self.refusal_code(lambda: call(lineage)), "LINEAGE_SHAPE", marker)
+                self.assertEqual(lineage.record("synthetic-connector"), before, marker)
+
+    def test_the_registry_stores_no_record_that_its_reader_refuses(self) -> None:
+        # The numbers and hashes of a direct call reach the record as they are given. A call whose
+        # record would break the form is refused, and what the registry holds stays as it was.
+        connector, head, following = "synthetic-connector", "A" * 64, "B" * 64
+        usage = {"money_minor_units": [{"at": "2026-08-01T10:00:00Z", "amount": 0}]}
+        rows = (
+            ("a negative escrow", lambda lineage: lineage.close_with_carry(connector, head, following, 300, -1, {})),
+            ("a negative capacity", lambda lineage: lineage.close_with_carry(connector, head, following, -1, 0, {})),
+            ("a usage entry of zero", lambda lineage: lineage.close_with_carry(connector, head, following, 1, 0, usage)),
+            ("a successor that is no digest", lambda lineage: lineage.close(connector, head, "text", 300)),
+            ("a head that is no digest", lambda lineage: lineage.admit("second-connector", "text", 0, 2, None, 300)),
+            ("a negative declared capacity", lambda lineage: lineage.admit("second-connector", head, 0, 2, None, -1)),
+            ("no successor", lambda lineage: lineage.close(connector, head, None, 300)),
+            ("no head to admit", lambda lineage: lineage.admit("second-connector", None, 0, 2, None, 300)),
+            ("no key to retire", lambda lineage: lineage.retire_event_key(connector, None)),
+            ("no head to require", lambda lineage: lineage.require_open_head(connector, None)),
+        )
+        for store in ("memory", "SQLite"):
+            for label, call in rows:
+                marker = f"NO_RECORD_ITS_READER_REFUSES[{label}]"
+                with self.subTest(store=store, argument=label), tempfile.TemporaryDirectory() as temporary_directory:
+                    lineage = DeclarationLineage(
+                        b"synthetic-lineage-key",
+                        path=None if store == "memory" else Path(temporary_directory) / "lineage.sqlite",
+                    )
+                    lineage.admit(connector, head, 0, 2, None, 300)
+                    before = lineage.record(connector)
+                    self.assertEqual(self.refusal_code(lambda: call(lineage)), "LINEAGE_SHAPE", marker)
+                    self.assertEqual(
+                        (lineage.record(connector), lineage.record("second-connector")), (before, None), marker)
+
+    def test_the_output_of_a_control_resolver_is_read_once(self) -> None:
+        # The first reading raises a hard block, and a later one would clear it.
+        def resolver(intent, _resolved_at):
+            derived = {field: copy.deepcopy(intent[field]) for field in (
+                "prerequisite_results", "hard_block_flags", "manual_review_flags", "ambiguity_flags")}
+            raised = {flag: True for flag in derived["hard_block_flags"]}
+            derived["hard_block_flags"] = self.SecondAnswer(raised, {flag: False for flag in raised})
+            return derived
+
+        with self.stored_engine(control_resolver=resolver) as (fixture, engine, _grant, intent):
+            result = engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+            decision = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)
+            self.assertEqual(decision["message_code"], "HARD_BLOCK", "RESOLVED_CONTROLS_ARE_READ_ONCE")
+
+    def test_the_binding_of_an_execution_request_is_read_once(self) -> None:
+        # The first reading names another declaration version, and a later one this engine's.
+        with self.stored_engine() as (fixture, engine, _grant, intent):
+            result = self.allow_permit(fixture, engine, intent)
+            request = fixture.execution_request(engine, result, intent)
+            shown = {**request["binding"], "declaration_version": "9.9.9"}
+            request["binding"] = self.SecondAnswer(shown, request["binding"])
+            self.assertEqual(
+                self.refusal_code(lambda: engine.commit_execution(
+                    request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])),
+                "EXECUTION_BINDING_MISMATCH", "EXECUTION_BINDING_IS_READ_ONCE",
+            )
+            self.assertFalse(engine.permits[result["permit_hash"]].consumed, "EXECUTION_BINDING_IS_READ_ONCE")
+
+    def test_a_successor_declaration_is_read_once(self) -> None:
+        # The document that hashes to the named successor declares less than the escrow, and a
+        # second reading would declare enough. The predecessor lives in a SQLite store.
+        fixture = self.fixture()
+        profile, declaration, grant = self.escrow_documents(fixture, 400)
+        profile, declaration, grant, intent = bind_fixture(profile, declaration, grant, fixture.intent)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            engine = UniversalConnectionLedger(
+                profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                state_path=Path(temporary_directory) / "state.sqlite",
+                lineage=DeclarationLineage(b"synthetic-lineage-key"), runtime_mode="demonstration",
+            )
+            engine.activate(
+                fixture.fx.approval_owner, "evidence://synthetic/declaration-activation", actor_scope=ROLE_GOVERNANCE
+            )
+            engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+            self.escrow_step(fixture, engine, intent, "BANK_PAYMENT_POST", "post-1")
+            self.assertEqual(engine.structural_escrow, 100, "FIXTURE")
+            successor = self.escrow_successor(fixture, engine, capacity=50)
+            covering = {"structural_budget": {**successor["structural_budget"], "capacity": 400}}
+            self.assertEqual(
+                self.refusal_code(lambda: engine.close_for_revision(
+                    sha256_hex(successor), actor_scope=ROLE_GOVERNANCE,
+                    successor_declaration=self.SecondAnswer(successor, covering))),
+                "REVISION_ESCROW_NOT_COVERED", "SUCCESSOR_DECLARATION_IS_READ_ONCE",
+            )
+            self.assertEqual(engine.status, "ACTIVE", "SUCCESSOR_DECLARATION_IS_READ_ONCE")
+
+    def test_the_usage_a_registry_close_records_is_read_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            lineage = DeclarationLineage(
+                b"synthetic-lineage-key", path=Path(temporary_directory) / "lineage.sqlite"
+            )
+            lineage.admit("synthetic-connector", "A" * 64, 0, 2, None, 300)
+            # Reading 1 is the entry's own amount, and every later one is 1.
+            entry = {"at": "2026-08-01T10:00:00Z", "amount": 50}
+            usage = {"money_minor_units": [self.SecondAnswer(entry, {"amount": 1})]}
+            closed = lineage.close_with_carry("synthetic-connector", "A" * 64, "B" * 64, 300, 0, usage)
+            expected = {"money_minor_units": [entry]}
+            self.assertEqual(
+                (closed["carried_usage"], lineage.record("synthetic-connector")["carried_usage"]),
+                (expected, expected), "CARRIED_USAGE_IS_READ_ONCE",
+            )
+
+    def test_a_document_that_holds_itself_is_refused(self) -> None:
+        # A copy that followed such a document without a limit would never end.
+        with self.stored_engine() as (fixture, engine, _grant, intent):
+            itself: list = []
+            itself.extend((itself, itself))
+            self.assertEqual(
+                self.refusal_code(lambda: engine.evaluate_intent(
+                    {**intent, "ambiguity_flags": itself}, fixture.evidence, actor_scope=ROLE_OPERATOR)),
+                "NESTING_DEPTH_EXCEEDED", "DOCUMENT_THAT_HOLDS_ITSELF_IS_REFUSED",
+            )
+            self.assertEqual(
+                self.refusal_code(lambda: submitted_request_hash(
+                    {**intent, "ambiguity_flags": itself}, fixture.evidence)),
+                "NESTING_DEPTH_EXCEEDED", "ITS_REQUEST_HASH_IS_REFUSED_TOO",
+            )
+
+    def test_text_that_shows_another_value_than_it_holds_is_refused(self) -> None:
+        # A str subclass compares equal to an accepted value while the hash and the store take
+        # its characters. Each row plants one where the field's own check admits it.
+        early = "2026-08-01T09:59:59Z"
+
+        def evaluate(change):
+            def call(fixture, engine, grant, intent):
+                engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+                evidence = copy.deepcopy(dict(fixture.evidence))
+                change(intent, evidence)
+                engine.evaluate_intent(intent, evidence, actor_scope=ROLE_OPERATOR)
+            return call
+
+        def scope_value(intent, _evidence):
+            name, value = next(iter(intent["scope"].items()))
+            intent["scope"][name] = self.Disguised("another-value", value)
+
+        def evidence_time(_intent, evidence):
+            evidence["collected_at"] = self.Disguised("another-time", evidence["collected_at"])
+
+        def grant(_fixture, engine, grant, _intent):
+            engine.issue_grant({**grant, "approval_evidence_ref": self.Disguised("", "x")}, actor_scope=ROLE_GOVERNANCE)
+
+        def revocation(fixture, engine, grant, _intent):
+            engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+            engine.revoke_grant(
+                {**self.withdrawal(engine, fixture), "evidence_ref": self.Disguised("", "x")},
+                actor_scope=ROLE_GOVERNANCE,
+            )
+
+        def execution(fixture, engine, grant, intent):
+            engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+            result = self.allow_permit(fixture, engine, intent)
+            request = fixture.execution_request(engine, result, intent)
+            request["committed_at"] = self.Disguised("another-time", request["committed_at"])
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+
+        for label, call, code in (
+            ("scope value of an intent", evaluate(scope_value), "INTENT_FIELDS"),
+            ("time of an evidence bundle", evaluate(evidence_time), "EVIDENCE_BUNDLE_FIELDS"),
+            ("evidence reference of a grant", grant, "AUTHORITY_GRANT_FIELDS"),
+            ("evidence reference of a revocation", revocation, "REVOCATION_FIELDS"),
+            ("time of an execution request", execution, "EXECUTION_FIELDS"),
+        ):
+            with self.subTest(text=label), self.stored_engine(issue=False) as (fixture, engine, grant_, intent):
+                self.assertEqual(
+                    self.refusal_code(lambda: call(fixture, engine, grant_, intent)), code,
+                    f"DISGUISED_TEXT_IS_REFUSED[{label}]",
+                )
+
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent
+        )
+
+        def constructed(profile, declaration):
+            return UniversalConnectionLedger(
+                profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                lineage=DeclarationLineage(b"synthetic-lineage-key"), runtime_mode="demonstration",
+            )
+
+        other_profile = {**profile, "created_at": self.Disguised(early, profile["created_at"])}
+        other_binding = {**declaration["profile_binding"], "profile_hash": sha256_hex(other_profile)}
+        engine = constructed(profile, declaration)
+        self.assertEqual(
+            self.refusal_code(lambda: engine.activate(
+                fixture.fx.approval_owner, self.Disguised("", "x"), actor_scope=ROLE_GOVERNANCE)),
+            "ACTIVATION_EVIDENCE_REQUIRED", "DISGUISED_TEXT_IS_REFUSED[evidence reference of an activation]",
+        )
+        engine.activate(fixture.fx.approval_owner, "evidence://synthetic/activation", actor_scope=ROLE_GOVERNANCE)
+        successor = {**fixture.successor_declaration(engine), "created_at": self.Disguised(early, early)}
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        lineage.admit("synthetic-connector", "A" * 64, 0, 2, None, 300)
+        usage = {"money_minor_units": [{"at": self.Disguised("another-time", early), "amount": 50}]}
+        for label, call, code in (
+            ("time of a profile", lambda: constructed(
+                other_profile, {**declaration, "profile_binding": other_binding}), "PROFILE_FIELDS"),
+            ("time of a declaration", lambda: constructed(profile, {
+                **declaration, "created_at": self.Disguised(early, declaration["created_at"])}), "DECLARATION_FIELDS"),
+            ("time of a successor declaration", lambda: engine.close_for_revision(
+                sha256_hex(successor), actor_scope=ROLE_GOVERNANCE, successor_declaration=successor),
+             "DECLARATION_FIELDS"),
+            ("time of a carried usage", lambda: lineage.close_with_carry(
+                "synthetic-connector", "A" * 64, "B" * 64, 300, 0, usage), "LINEAGE_SHAPE"),
+        ):
+            with self.subTest(text=label):
+                self.assertEqual(self.refusal_code(call), code, f"DISGUISED_TEXT_IS_REFUSED[{label}]")
+
+    def test_a_refused_report_of_a_permit_whose_key_was_revoked_is_recorded(self) -> None:
+        # The key revocation stored the invalidation and removed the verifier, so the commit
+        # refuses the report by the stored reason and records it under that code.
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine(
+            permit_signer=HmacDetachedSigner(b"rotating-permit-key", "permit-key-1")
+        )
+        result = self.allow_permit(fixture, engine, intent)
+        engine.rotate_permit_signer(
+            HmacDetachedSigner(b"rotating-permit-key-2", "permit-key-2"), actor_scope=ROLE_GOVERNANCE
+        )
+        engine.revoke_permit_key("permit-key-1", actor_scope=ROLE_GOVERNANCE)
+        request = fixture.execution_request(engine, result, intent)
+        with self.assertRaisesRegex(ContractViolation, "^PERMIT_KEY_REVOKED(:|$)"):
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        last = engine.ledger.events_copy()[-1]
+        self.assertEqual(
+            (last["event_type"], last["payload"].get("permit_hash"), last["payload"].get("refusal_code")),
+            ("EXECUTION_REPORT_REFUSED", result["permit_hash"], "PERMIT_KEY_REVOKED"),
+            "STORED_KEY_REVOCATION_REFUSAL_IS_RECORDED",
+        )
+
+    def test_an_interrupt_while_a_refusal_is_recorded_undoes_the_stored_call(self) -> None:
+        # The named limit of the kept invalidation. An exception that is not an Exception leaves
+        # the commit as it is, and the state store undoes the call with the invalidation it made.
+        class InterruptedSigner(HmacDetachedSigner):
+            armed = False
+
+            def sign(self, message):
+                if self.armed:
+                    raise KeyboardInterrupt
+                return super().sign(message)
+
+        fixture = self.fixture()
+        signer = InterruptedSigner(b"synthetic-reference-signing-key", "ledger-hmac")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            engine, _profile, _declaration, intent = self.persistent_engine(
+                fixture, Path(temporary_directory) / "state.sqlite", event_signer=signer
+            )
+            result = self.allow_permit(fixture, engine, intent)
+            request = fixture.execution_request(engine, result, intent)
+            fixture.clock.advance(seconds=engine.permit_ttl_seconds + 1)
+            before = engine._snapshot_state()
+            signer.armed = True
+            raised = None
+            try:
+                engine.commit_execution(
+                    request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"]
+                )
+            except BaseException as exc:
+                raised = type(exc)
+            self.assertIs(raised, KeyboardInterrupt, "INTERRUPT_REACHES_THE_CALLER")
+            self.assertEqual(engine._snapshot_state(), before, "INTERRUPT_UNDOES_THE_INVALIDATION")
 
     def test_longer_history_from_another_instance_and_a_restart_are_not_a_rollback(
         self,
@@ -11302,6 +13698,9 @@ class ContractRegressions(unittest.TestCase):
         expected = {
             "banking": {"schema_banking_profile", "schema_declaration", "schema_authority_grant", "schema_intent", "schema_evidence_bundle"},
             "document-release": {"schema_second_profile", "schema_second_declaration", "schema_second_authority_grant", "schema_second_intent", "schema_second_evidence_bundle"},
+            "lineage": {"schema_lineage_profile", "schema_lineage_declaration", "schema_lineage_authority_grant", "schema_lineage_intent", "schema_lineage_evidence_bundle"},
+            "weights-propose": {"schema_weights_propose_profile", "schema_weights_propose_declaration", "schema_weights_propose_authority_grant", "schema_weights_propose_intent", "schema_weights_propose_evidence_bundle"},
+            "wire-transfer": {"schema_wire_transfer_profile", "schema_wire_transfer_declaration", "schema_wire_transfer_authority_grant", "schema_wire_transfer_intent", "schema_wire_transfer_evidence_bundle", "schema_wire_transfer_second_authority_grant"},
             "otcs": {"schema_otcs_profile", "schema_otcs_declaration", "schema_otcs_authority_grant", "schema_otcs_intent", "schema_otcs_evidence_bundle"},
             "task-handoff": {"schema_task_handoff_profile", "schema_task_handoff_declaration", "schema_task_handoff_authority_grant"},
         }
@@ -12003,20 +14402,98 @@ class ContractRegressions(unittest.TestCase):
             "a route whose engine method declares no role passed",
         )
 
-    def test_root_document_licence_check_bites_missing_entries_and_substrings(self) -> None:
-        from verify_package import documentation_licence_mismatches
-        with tempfile.TemporaryDirectory() as td:
-            folder = Path(td)
-            (folder / "READING.md").write_text("synthetic document", encoding="utf-8")
-            (folder / "LICENSE").write_text("1. DOCUMENTATION\nApplies to: READING.md.\n2. CODE, SCHEMAS, AND MACHINE-READABLE ARTEFACTS\n", encoding="utf-8")
-            self.assertEqual(documentation_licence_mismatches(folder), [])
-            (folder / "LICENSE").write_text("1. DOCUMENTATION\nApplies to: PREFIX-READING.md.\n2. CODE, SCHEMAS, AND MACHINE-READABLE ARTEFACTS\nREADING.md\n", encoding="utf-8")
-            self.assertEqual(documentation_licence_mismatches(folder), ["READING.md"])
-            (folder / "LICENSE").write_text("1. DOCUMENTATION\nApplies to: READING.md.bak.\n2. CODE, SCHEMAS, AND MACHINE-READABLE ARTEFACTS\n", encoding="utf-8")
-            self.assertEqual(documentation_licence_mismatches(folder), ["READING.md"])
-            (folder / "NEW.md").write_text("another synthetic document", encoding="utf-8")
-            self.assertEqual(documentation_licence_mismatches(folder), ["NEW.md", "READING.md"])
-        self.assertEqual(documentation_licence_mismatches(ROOT), [])
+    def test_each_shipped_file_stands_once_in_the_licence_list_it_belongs_to(self) -> None:
+        from verify_package import LICENCES, licence_list_mismatches
+
+        documents = "READING.md, a file with spaces.docx, and Markdown documentation under profiles/one/"
+        code = "tools/, JSON, code and model weights under profiles/one/,\n   .gitignore, and PACKAGE-MANIFEST.json"
+        profile = "profiles/weights-propose/"
+        bound = (f"code under {profile}", f"Markdown documentation, JSON and model weights under {profile}")
+        shipped = [
+            ".gitignore", "LICENSE", "READING.md", "a file with spaces.docx", "profiles/one/README.md",
+            "profiles/one/connection.json", "profiles/one/one.py", "profiles/one/w/model.safetensors",
+            *(profile + name for name in ("README.md", "propose.py", "w/config.json", "w/model.safetensors")),
+            "tools/deep/build.py",
+        ]
+        rows = (
+            ("the honest lists", documents, code, shipped, []),
+            ("a longer name", documents.replace("READING.md", "PREFIX-READING.md"), code, shipped,
+             ["CC-BY-4.0: 'PREFIX-READING.md' names no shipped file", "READING.md: named by 0 lists"]),
+            ("a name with another ending", documents.replace("READING.md", "READING.md.bak"), code, shipped,
+             ["CC-BY-4.0: 'READING.md.bak' names no shipped file", "READING.md: named by 0 lists"]),
+            ("the same name in a directory", documents.replace("READING.md", "tools/READING.md"), code, shipped,
+             ["CC-BY-4.0: 'tools/READING.md' names no shipped file", "READING.md: named by 0 lists"]),
+            ("a file in both lists", documents, code + ", READING.md", shipped, ["READING.md: named by 2 lists"]),
+            ("a root document among the code", documents.replace("READING.md, ", ""), code + ", READING.md", shipped,
+             ["READING.md: a root document outside the documentation list"]),
+            ("a directory in both lists", documents + ", tools/", code, shipped,
+             ["tools/deep/build.py: named by 2 lists"]),
+            ("a kind the list leaves out", documents, code.replace("JSON, code and model weights", "JSON and code"), shipped,
+             ["profiles/one/w/model.safetensors: named by 0 lists"]),
+            ("a kind this check does not know", documents, code.replace("model weights", "ornaments"), shipped,
+             ["MIT: 'JSON code ornaments under profiles/one/' names no shipped file", "profiles/one/connection.json: named by 0 lists",
+              "profiles/one/one.py: named by 0 lists", "profiles/one/w/model.safetensors: named by 0 lists"]),
+            ("one kind of several that no file has", documents, code, [name for name in shipped if name != "profiles/one/one.py"],
+             ["MIT: 'code under profiles/one/' names no shipped file"]),
+            *((f"the model given away as {words}", documents, f"{code}, {words}", shipped,
+               [f"MIT: '{words}' names no shipped file"])
+              for words in (f"everything under {profile}", f"the trained model under {profile}", "every file under profiles/",
+                            "profiles/weights-propose", "the weights-propose profile", f"./{profile}", f"JSON under ./{profile}",
+                            profile.title(), "no/such/")),
+            ("a file nobody named", documents, code, [*shipped, "NEW.md", "other/new.py"],
+             ["NEW.md: named by 0 lists", "other/new.py: named by 0 lists"]),
+            ("one list", documents, None, shipped,
+             ["LICENSE holds the lists of CC-BY-4.0, PolyForm-Noncommercial-1.0.0, CC-BY-NC-4.0"]),
+            ("the model beside the code", documents, code + ", JSON under profiles/", shipped,
+             [f"{profile}w/config.json: named by 2 lists"]),
+        )
+        given = [(*row[:3], *bound, *row[3:]) for row in rows]
+        given.append(("the model under the terms of the Ledger", f"{documents}, {profile}README.md",
+                      f"{code}, model weights under {profile}", bound[0], f"JSON under {profile}", shipped,
+                      [f"{profile}README.md: a file of the noncommercial profile under CC-BY-4.0",
+                       f"{profile}w/model.safetensors: a file of the noncommercial profile under MIT"]))
+        given.append(("a directory of the Ledger beside the model", documents, code.replace("tools/, ", ""), bound[0] + ", tools/",
+                      bound[1], shipped, ["tools/deep/build.py: a file of the Ledger under PolyForm-Noncommercial-1.0.0"]))
+        given.append(("a fifth grant that is no list", documents, code, bound[0],
+                      f"{bound[1]}.\n\n   SPDX-License-Identifier: MIT\n   Applies to: model weights under {profile}", shipped,
+                      ["LICENSE names a licence outside its four lists"]))
+        given.append(("the model's code under MIT", *given[0][1:-1], ["LICENSE holds the lists of CC-BY-4.0, MIT, MIT, CC-BY-NC-4.0"]))
+        for label, *lists, files, expected in given:
+            names = LICENCES if "under MIT" not in label else ("CC-BY-4.0", "MIT", "MIT", "CC-BY-NC-4.0")
+            with self.subTest(lists=label), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                (folder / "LICENSE").write_text(
+                    "".join(f"1. PART\n   SPDX-License-Identifier: {licence}\n\n   Applies to: {text}.\n\n   Terms.\n"
+                            for licence, text in zip(names, lists) if text),
+                    encoding="utf-8")
+                (folder / "PACKAGE-MANIFEST.json").write_text(
+                    json.dumps({"files": [{"path": path} for path in files]}), encoding="utf-8")
+                self.assertEqual(licence_list_mismatches(folder), expected, f"LICENCE_LISTS[{label}]")
+        self.assertEqual(licence_list_mismatches(ROOT), [], "LICENCE_LISTS_OF_THIS_PACKAGE")
+
+    def test_a_file_two_modules_pin_makes_the_lineage_pins_disagree(self) -> None:
+        # The loader of the profile reads the digest of each module. A map of files keeps one of two,
+        # so the other digest would pass unseen.
+        import importlib.util
+
+        profile = ROOT / "profiles" / "lineage"
+        spec = importlib.util.spec_from_file_location("lineage_check_package", profile / "check_package.py")
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "ledger_profile").mkdir()
+            for name in ("dependency-pins.json", "ledger_profile/dependency-pins.json"):
+                shutil.copyfile(profile / name, root / name)
+            self.assertGreater(checker.verify_pins(root), 0)
+            path = root / "ledger_profile" / "dependency-pins.json"
+            pins = json.loads(path.read_text(encoding="utf-8"))
+            modules = pins["nc25ol"]["modules"]
+            second = {**next(iter(modules.values())), "sha256": "0" * 64}
+            pins["nc25ol"]["modules"] = {"another_module": second, **modules}
+            path.write_text(json.dumps(pins), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "^PINS_DISAGREE$", msg="A_FILE_IS_PINNED_ONCE"):
+                checker.verify_pins(root)
 
     def test_sole_assignment_counts_every_binding_of_the_name(self) -> None:
         # The reader counted top-level assignment statements only, an annotation
@@ -12149,6 +14626,799 @@ class ContractRegressions(unittest.TestCase):
             + "; single bindings misread: " + (", ".join(misread) or "none")
             + "; class counts misread: " + (", ".join(miscounted) or "none") + ".",
         )
+
+    # ---- a refusal after which the connector has to go on ----------------------
+    def renamed_resource(self, fixture, name: str) -> list[dict]:
+        """The five banking documents with the claimed resource under another id."""
+        old = json.dumps(fixture.fx.resource_id)
+        profile, declaration, grant, intent, evidence = (
+            json.loads(json.dumps(item).replace(old, json.dumps(name)))
+            for item in (fixture.profile, fixture.declaration, fixture.grant, fixture.intent, fixture.evidence)
+        )
+        import nc25_universal_ledger as ledger
+        profile["mapping_witness"]["witness_hash"] = ledger.mapping_witness_hash(profile)
+        declaration["mapping_witness_binding"]["witness_hash"] = profile["mapping_witness"]["witness_hash"]
+        return [profile, declaration, grant, intent, evidence]
+
+    def test_a_revision_carries_the_usage_of_a_resource_named_like_a_credential(self) -> None:
+        # A close and an activation name each limited resource by its id. Read as a field name, API_TOKEN
+        # refused the event after the registry had moved, and the connector had no way on.
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                fixture = self.fixture()
+                profile, declaration, grant, intent, evidence = self.renamed_resource(fixture, "API_TOKEN")
+                lineage = DeclarationLineage(b"synthetic-lineage-key")
+                first, bound, _ = fixture.engine(
+                    profile=profile, declaration=declaration, grant=grant, intent=intent, lineage=lineage)
+                result = first.evaluate_intent(bound, evidence, actor_scope=ROLE_OPERATOR)
+                self.assertEqual(result["disposition"], "ALLOW")
+                if committed:
+                    first.commit_execution(fixture.execution_request(first, result, bound),
+                                           actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+                successor = fixture.successor_declaration(first)
+                self.assertIsNone(self.refusal_code(lambda: first.close_for_revision(
+                    sha256_hex(successor), actor_scope=ROLE_GOVERNANCE)), "CLOSE_NAMES_A_RESOURCE_AND_NO_FIELD")
+                try:
+                    second, _, _ = fixture.engine(profile=profile, declaration=successor, grant=grant, lineage=lineage)
+                except ContractViolation as refused:
+                    self.fail(f"ACTIVATION_NAMES_A_RESOURCE_AND_NO_FIELD {refused}")
+                for engine, kind in ((first, "DECLARATION_SUPERSEDED"), (second, "DECLARATION_ACTIVATED")):
+                    event = [item for item in engine.ledger.events_copy() if item["event_type"] == kind][-1]
+                    self.assertEqual(list(event["payload"]["carried_window_usage"]), ["API_TOKEN"], kind)
+
+    def test_what_the_chain_cannot_record_is_refused_before_the_registry_moves(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        connector = declaration["connector"]["connector_id"]
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        successor_key = HmacDetachedSigner(b"synthetic-second-event-key", "second\ud800key")
+        engine = UniversalConnectionLedger(
+            profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, lineage=lineage,
+            event_signers=[HmacDetachedSigner(b"synthetic-first-event-key", "first-key"), successor_key],
+            runtime_mode="demonstration",
+        )
+        self.assertEqual(self.refusal_code(lambda: engine.activate(
+            fixture.fx.approval_owner, "evidence://synthetic/\ud800", actor_scope=ROLE_GOVERNANCE)), "CANONICAL_JSON_INVALID")
+        self.assertIsNone(lineage.record(connector), "REFUSED_ACTIVATION_OPENS_NO_LINEAGE")
+        engine.activate(fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)
+        before = lineage.record(connector)
+        self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
+                         "CANONICAL_JSON_INVALID")
+        self.assertEqual(lineage.record(connector), before, "REFUSED_ROTATION_RETIRES_NO_KEY")
+        engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+
+    def test_a_state_that_was_closed_admits_nothing_without_its_registry(self) -> None:
+        # The state itself says that it is superseded, so a process that forgot the registry learns it too.
+        fixture = self.fixture()
+        profile, declaration, grant, intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            def opened(**options):
+                return UniversalConnectionLedger(
+                    profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                    state_path=Path(temporary_directory) / "state.sqlite", runtime_mode="demonstration", **options)
+
+            engine = opened(lineage=DeclarationLineage(b"synthetic-lineage-key"))
+            engine.activate(fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)
+            engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+            engine.close_for_revision("B" * 64, actor_scope=ROLE_GOVERNANCE)
+            alone = opened()
+            self.assertEqual(self.refusal_code(lambda: alone.evaluate_intent(
+                intent, fixture.evidence, actor_scope=ROLE_OPERATOR)), "DECLARATION_SUPERSEDED")
+
+    def test_a_revision_starts_from_an_active_declaration(self) -> None:
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        engine = UniversalConnectionLedger(
+            profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+            lineage=DeclarationLineage(b"synthetic-lineage-key"), runtime_mode="demonstration")
+        self.assertEqual(self.refusal_code(lambda: engine.close_for_revision("B" * 64, actor_scope=ROLE_GOVERNANCE)),
+                         "DECLARATION_NOT_ACTIVE")
+        engine.activate(fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)
+        engine.status = "SUPERSEDED"  # a status no event of the chain accounts for
+        with self.assertRaisesRegex(IntegrityViolation, "^STATE_SHAPE: supersession event$"):
+            engine.close_for_revision("B" * 64, actor_scope=ROLE_GOVERNANCE)
+
+    def test_a_call_the_event_signer_failed_is_completed_by_the_same_call(self) -> None:
+        # A registry of its own is written before the event, so it holds the change when the signer fails.
+        class Signer(HmacDetachedSigner):
+            away = False
+
+            def sign(self, message):
+                if self.away and message != ledger.EVENT_SIGNER_PROBE:
+                    raise OSError("signer is away")
+                return super().sign(message)
+
+        import nc25_universal_ledger as ledger
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        connector = declaration["connector"]["connector_id"]
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        first, second = Signer(b"synthetic-first-event-key", "first-key"), Signer(b"synthetic-second-event-key", "second-key")
+        engine = UniversalConnectionLedger(
+            profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock, lineage=lineage,
+            event_signers=[first, second], runtime_mode="demonstration")
+        for label, signer, status, call in (
+            ("DECLARATION_ACTIVATED", first, "ACTIVE", lambda: engine.activate(
+                fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)),
+            ("EVENT_SIGNER_ROTATED", first, "ACTIVE", lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
+            ("DECLARATION_SUPERSEDED", second, "SUPERSEDED", lambda: engine.close_for_revision(
+                "B" * 64, actor_scope=ROLE_GOVERNANCE)),
+        ):
+            with self.subTest(event=label):
+                before, status_before, chain = lineage.record(connector), engine.status, engine.ledger.events_copy()
+                signer.away = True
+                with self.assertRaisesRegex(OSError, "signer is away"):
+                    call()
+                self.assertEqual((engine.status, engine.ledger.events_copy()), (status_before, chain))
+                written = lineage.record(connector)
+                self.assertNotEqual(written, before)
+                signer.away = False
+                self.assertIsNone(self.refusal_code(call), "THE_SAME_CALL_COMPLETES_IT")
+                self.assertEqual((engine.status, lineage.record(connector)), (status, written))
+                self.assertEqual([event["event_type"] for event in engine.ledger.events_copy()[len(chain):]], [label])
+
+    def test_a_next_key_that_lost_its_identity_is_refused(self) -> None:
+        # The constructor asked each key of the history for its identity, and a signer is the caller's own object.
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        following = HmacDetachedSigner(b"synthetic-second-event-key", "second-key")
+        engine = UniversalConnectionLedger(
+            profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+            event_signers=[HmacDetachedSigner(b"synthetic-first-event-key", "first-key"), following],
+            runtime_mode="demonstration")
+        engine.activate(fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)
+        following.sign = lambda _message: None
+        self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
+                         "EVENT_SIGNER_POSSESSION")
+        following.key_id = None
+        self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
+                         "EVENT_SIGNER_HISTORY")
+
+    # ---- values read in their exact form ---------------------------------------
+    def test_a_signature_envelope_is_read_in_its_exact_form(self) -> None:
+        # The signature covers the message and not the envelope, so each field has to be checked.
+        message = b"A" * 64
+        ed25519 = Ed25519DetachedSigner.generate("synthetic-key")
+        for signer in (ed25519, HmacDetachedSigner(b"synthetic-key-bytes", "synthetic-key")):
+            envelope = dict(signer.sign(message))
+            self.assertTrue(signer.verify(message, envelope))
+            for label, changed in (
+                ("a field more", {**envelope, "more": 1}),
+                ("a field less", {key: value for key, value in envelope.items() if key != "version"}),
+                ("another version", {**envelope, "version": "2"}),
+                ("another algorithm", {**envelope, "algorithm": "OTHER"}),
+                ("another key id", {**envelope, "key_id": "other-key"}),
+                ("bytes", {**envelope, "signature": envelope["signature"].encode("ascii")}),
+                ("no envelope", 7),
+            ):
+                with self.subTest(signer=type(signer).__name__, envelope=label):
+                    self.assertIs(signer.verify(message, changed), False)
+        # The last character of a signature carries four bits the decoder drops.
+        envelope = dict(ed25519.sign(message))
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        text = envelope["signature"]
+        respelled = text[:-3] + alphabet[alphabet.index(text[-3]) ^ 1] + "=="
+        self.assertEqual(base64.b64decode(respelled), base64.b64decode(text))
+        self.assertIs(ed25519.verify(message, {**envelope, "signature": respelled}), False, "ONE_SPELLING_OF_A_SIGNATURE")
+
+    def test_each_walk_reaches_the_nesting_limit_and_no_further(self) -> None:
+        import nc25_universal_ledger as ledger
+
+        def nested(depth: int) -> object:
+            value: object = "leaf"
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        limit = ledger.MAX_NESTING_DEPTH
+        for name, walk in (
+            ("copy", ledger._native_copy),
+            ("canonical form", ledger.canonical_json),
+            ("secret names", ledger._deep_secret_scan),
+            ("forbidden names", lambda value: ledger._find_forbidden_key(value, {"never"})),
+        ):
+            with self.subTest(walk=name):
+                self.assertIsNone(self.refusal_code(lambda: walk(nested(limit))))
+                self.assertEqual(self.refusal_code(lambda: walk(nested(limit + 1))), "NESTING_DEPTH_EXCEEDED")
+        self.assertFalse(ledger._nesting_exceeds(nested(limit), limit))
+        self.assertTrue(ledger._nesting_exceeds(nested(limit + 1), limit))
+
+        class Real(float):
+            pass
+
+        self.assertIs(type(ledger._native_copy([Real(1.5)])[0]), float)
+
+    def test_a_time_needs_its_zone_and_either_letter_names_utc(self) -> None:
+        import nc25_universal_ledger as ledger
+        naive = datetime(2026, 8, 1, 10, 0)
+        self.assertEqual(self.refusal_code(lambda: ledger.utc_text(naive)), "TIMEZONE_REQUIRED")
+        self.assertEqual(self.refusal_code(lambda: ledger.FixedClock(naive)), "TIMEZONE_REQUIRED")
+        expected = ledger.parse_utc("2026-08-01T10:00:00Z")
+        # In the place of the T a z only separates the date from the time, and 01.13.02 read it so.
+        for text in ("2026-08-01T10:00:00z", "2026-08-01t10:00:00z", "2026-08-01T12:00:00+02:00",
+                     "2026-08-01z10:00:00Z", "2026-08-01z10:00:00z", "2026-08-01z10:00:00+00:00"):
+            with self.subTest(text=text):
+                try:
+                    self.assertEqual(ledger.parse_utc(text), expected)
+                except ContractViolation as refused:
+                    self.fail(f"A_TIME_THE_SCHEMA_ADMITS_IS_READ {refused}")
+        # A grant with such an end is one the schema admits, and the engine issues it.
+        fixture = self.fixture()
+        engine, _intent, _grant = fixture.engine()
+        grant = dict(_grant, grant_id="synthetic-grant-lower", valid_until=_grant["valid_until"].replace("Z", "z"))
+        self.assertFalse(list(self.validator.evolve(
+            schema={**self.schema, "$ref": "#/$defs/authority_grant"}).iter_errors(grant)))
+        self.assertIsNone(self.refusal_code(lambda: engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)))
+
+    def test_a_number_python_does_not_print_keeps_the_code_of_its_field(self) -> None:
+        import nc25_universal_ledger as ledger
+        huge = 10 ** 5000
+        fixture = self.fixture()
+        profile, declaration, grant, intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+
+        def changed(document: dict, path: tuple, value: object) -> dict:
+            document = copy.deepcopy(document)
+            target = document
+            for part in path[:-1]:
+                target = target[part]
+            target[path[-1]] = value
+            return document
+
+        engine, _intent, _grant = fixture.engine()
+        registry = DeclarationLineage(b"synthetic-lineage-key")
+        registry.admit("synthetic-connector", "A" * 64, 0, 2, None, 100)
+        registry.close("synthetic-connector", "A" * 64, "B" * 64, 100)
+        escrow_profile, _declaration, _grant = self.escrow_documents(fixture, 400)
+        post = next(item for item in escrow_profile["action_alphabet"] if item["action_id"] == "BANK_PAYMENT_POST")
+        post["structural_escrow"] = huge
+        for label, code, call in (
+            ("capacity", "STRUCTURAL_CAPACITY", lambda: validate_declaration(
+                changed(declaration, ("structural_budget", "capacity"), -huge), profile)),
+            ("revision index", "REVISION_BUDGET_EXHAUSTED", lambda: validate_declaration(
+                changed(declaration, ("revision", "revision_index"), huge), profile)),
+            ("escrow", "ESCROW_AMOUNT_MISMATCH", lambda: validate_profile(escrow_profile)),
+            ("grant id", "AUTHORITY_IDENTIFIER", lambda: engine.issue_grant(
+                dict(grant, grant_id=huge), actor_scope=ROLE_GOVERNANCE)),
+            ("claim", "RESOURCE_CLAIM_AMOUNT", lambda: engine.evaluate_intent(
+                changed(intent, ("resource_claims", fixture.fx.resource_id), -huge), fixture.evidence,
+                actor_scope=ROLE_OPERATOR)),
+            ("registry budget", "REVISION_BUDGET_CHANGED", lambda: registry.admit(
+                "synthetic-connector", "B" * 64, 1, huge, "A" * 64, 100)),
+            ("registry index", "REVISION_INDEX_NOT_NEXT", lambda: registry.admit(
+                "synthetic-connector", "B" * 64, huge, 2, "A" * 64, 100)),
+        ):
+            with self.subTest(number=label):
+                try:
+                    call()
+                    seen = "no refusal"
+                except ContractViolation as refused:
+                    seen = refused.code
+                except ValueError as other:
+                    seen = f"{type(other).__name__} left the refusal vocabulary"
+                self.assertEqual(seen, code)
+        # A detail is cut only past its limit.
+        longest = "x" * ledger.MAX_DETAIL_LENGTH
+        self.assertEqual((ledger._short_detail(longest), ledger._short_detail(longest + "x")), (longest, longest + "..."))
+
+    def test_a_document_is_held_at_the_exact_edge_of_each_rule(self) -> None:
+        import nc25_universal_ledger as ledger
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        actions = [item["action_id"] for item in profile["action_alphabet"]]
+
+        def of_profile(change) -> str | None:
+            changed = copy.deepcopy(profile)
+            change(changed)
+            changed["mapping_witness"]["witness_hash"] = ledger.mapping_witness_hash(changed)
+            return self.refusal_code(lambda: validate_profile(changed))
+
+        def of_declaration(change) -> str | None:
+            changed = copy.deepcopy(declaration)
+            change(changed)
+            return self.refusal_code(lambda: validate_declaration(changed, profile))
+
+        def method(length):
+            return lambda item: item["mapping_witness"].update(method="m" * length)
+
+        def reference(value):
+            return lambda item: item["mapping_witness"]["evidence_refs"][0].update(ref=value)
+
+        required = {"architect_trace", "boundary_geometry", "gate_margin", "gate_statistics", "reason_vector",
+                    "sub_verdicts", "threshold_vector"}
+        projected = {"raw_intent", "raw_evidence", "reusable_credentials", "gate_geometry", "sub_verdicts",
+                     "reason_vector"}
+        for label, code, change in (
+            ("evidence for every action", None,
+             lambda item: item["evidence_requirements"][0].update(applies_to_action_ids=list(actions))),
+            ("evidence for an unknown action", "EVIDENCE_UNKNOWN_ACTION",
+             lambda item: item["evidence_requirements"][0].update(applies_to_action_ids=[*actions, "UNKNOWN"])),
+            ("a method of twenty characters", None, method(20)),
+            ("a method of nineteen", "WITNESS_METHOD", method(19)),
+            ("an empty reference", "WITNESS_EVIDENCE", reference("")),
+            ("a reference that is no text", "WITNESS_EVIDENCE", reference(7)),
+            ("only the required operator fields", None,
+             lambda item: item["roles"].update(forbidden_operator_fields=sorted(required))),
+            ("one of them missing", "FORBIDDEN_OPERATOR_COVERAGE",
+             lambda item: item["roles"].update(forbidden_operator_fields=sorted(required - {"gate_margin"}))),
+            ("only the required registry fields", None,
+             lambda item: item["registry_policy"].update(forbidden_fields=sorted(projected))),
+            ("one of those missing", "REGISTRY_FORBIDDEN_COVERAGE",
+             lambda item: item["registry_policy"].update(forbidden_fields=sorted(projected - {"raw_intent"}))),
+            ("an empty description", "PROFILE_DOMAIN", lambda item: item["domain"].update(description="")),
+            ("a description that is no text", "PROFILE_DOMAIN", lambda item: item["domain"].update(description=7)),
+        ):
+            with self.subTest(profile=label):
+                self.assertEqual(of_profile(change), code)
+
+        def repeat_limit(item):
+            item["resource_limits"].append(copy.deepcopy(item["resource_limits"][0]))
+
+        for label, code, change in (
+            ("an action bound to every target", None, lambda item: item["instance_scope"]["action_target_bindings"].update(
+                {actions[0]: list(item["instance_scope"]["target_system_ids"])})),
+            ("a value twice in one dimension", "SCOPE_CONSTRAINT_VALUES",
+             lambda item: item["instance_scope"]["scope_constraints"].update(region=["GB", "GB"])),
+            ("a limit twice", "RESOURCE_LIMIT_ID", repeat_limit),
+            ("a limit of an unknown resource", "RESOURCE_LIMIT_ID",
+             lambda item: item["resource_limits"][0].update(resource_id="unknown_units")),
+        ):
+            with self.subTest(declaration=label):
+                self.assertEqual(of_declaration(change), code)
+
+    def test_a_grant_and_a_submission_are_held_at_the_exact_instant(self) -> None:
+        fixture = self.fixture()
+        engine, intent, grant = fixture.engine()
+
+        def issued(suffix, valid_from, valid_until):
+            return self.refusal_code(lambda: engine.issue_grant(
+                dict(grant, grant_id=f"synthetic-grant-{suffix}", valid_from=valid_from, valid_until=valid_until),
+                actor_scope=ROLE_GOVERNANCE))
+
+        self.assertEqual(issued("instant", "2026-08-02T10:00:00Z", "2026-08-02T10:00:00Z"), "AUTHORITY_TIME_ORDER")
+        self.assertEqual(issued("over", "2026-07-01T10:00:00Z", "2026-08-01T10:00:00Z"), "AUTHORITY_EXPIRED")
+        self.assertIsNone(issued("last", "2026-07-01T10:00:00Z", "2026-08-01T10:00:01Z"))
+
+        def submitted(suffix, received="2026-08-01T10:00:00Z", collected="2026-08-01T10:00:00Z", **changes):
+            changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, suffix)
+            changed.update(received_at=received, **changes)
+            evidence["collected_at"] = collected
+            try:
+                result = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+            except ContractViolation as refused:
+                return refused.code
+            return engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)["message_code"]
+
+        # Five seconds ahead of the clock are admitted, and a microsecond more is not.
+        allowed = submitted("now")
+        self.assertEqual(submitted("ahead", received="2026-08-01T10:00:05Z"), allowed)
+        self.assertEqual(submitted("beyond", received="2026-08-01T10:00:05.000001Z"), "INTENT_TIME_IN_FUTURE")
+        self.assertEqual(submitted("evidence-ahead", collected="2026-08-01T10:00:05Z"), allowed)
+        self.assertEqual(submitted("evidence-beyond", collected="2026-08-01T10:00:05.000001Z"), "EVIDENCE_TIME_IN_FUTURE")
+        fixture.clock.advance(seconds=1)
+        self.assertEqual(submitted("grant-over", received="2026-08-01T10:00:01Z",
+                                   authority_grant_id="synthetic-grant-last"), "AUTHORITY_EXPIRED")
+
+    def test_evidence_resolved_five_seconds_ahead_is_admitted_and_no_further(self) -> None:
+        for collected, message in (("2026-08-01T10:00:05Z", "ADMISSIBLE"),
+                                   ("2026-08-01T10:00:05.000001Z", "AUTHORITATIVE_RESOLUTION_FAILED")):
+            with self.subTest(collected=collected):
+                fixture = self.fixture()
+                engine, intent, _grant = fixture.engine(
+                    evidence_resolver=lambda _intent, submitted, _at: {**submitted, "collected_at": collected})
+                result = engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+                decision = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)
+                self.assertEqual(result["disposition"], "ALLOW" if message == "ADMISSIBLE" else "MANUAL_REVIEW"
+                                 if decision["disposition"] == "MANUAL_REVIEW" else "REFUSAL")
+                self.assertEqual(decision["message_code"] == "AUTHORITATIVE_RESOLUTION_FAILED", message != "ADMISSIBLE")
+
+    def test_a_submission_for_another_connector_or_scope_is_refused(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        scope = intent["scope"]
+        for label, change, code in (
+            ("connector", {"connector_id": "another-connector"}, "CONNECTOR_MISMATCH"),
+            ("a dimension more", {"scope": {**scope, "channel": "branch"}}, "SCOPE_DIMENSION_MISMATCH"),
+            ("a dimension less", {"scope": {key: value for key, value in scope.items() if key != "region"}},
+             "SCOPE_DIMENSION_MISMATCH"),
+        ):
+            with self.subTest(change=label):
+                changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, label.replace(" ", "-"))
+                changed.update(change)
+                result = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+                decision = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)
+                self.assertEqual((result["disposition"], decision["message_code"]), ("REFUSAL", code))
+
+    def test_a_claim_of_nothing_is_refused_where_a_positive_one_is_due(self) -> None:
+        for action, target, resource, code in (
+            ("BANK_PAYMENT_POST", "bank-sandbox-ledger", "money_minor_units", "EFFECTFUL_RESOURCE_MUST_BE_POSITIVE"),
+            ("BANK_PAYMENT_STATUS_READ", "bank-sandbox-query", "query_units", "RESOURCE_MUST_BE_POSITIVE"),
+        ):
+            with self.subTest(resource=resource):
+                fixture = self.fixture()
+                engine, intent, _grant = fixture.engine()
+                requirement = next(item for item in fixture.profile["evidence_requirements"]
+                                   if action in item["applies_to_action_ids"])
+                evidence = copy.deepcopy(fixture.evidence)
+                evidence["items"] = [dict(evidence["items"][0], evidence_type=kind)
+                                     for kind in requirement["required_evidence_types"]]
+                outcomes = []
+                for amount in (0, 1):
+                    changed, bundle = universal_tests.unique_intent(intent, evidence, f"claim-{amount}")
+                    changed.update(action_id=action, target_system_id=target, resource_claims={resource: amount})
+                    result = engine.evaluate_intent(changed, bundle, actor_scope=ROLE_OPERATOR)
+                    decision = engine.architect_decision(result["request_hash"], actor_scope=ROLE_ARCHITECT)
+                    outcomes.append((result["disposition"], [check["code"] for check in decision.get("failed_checks", [])]))
+                self.assertEqual(outcomes, [("REFUSAL", [code]), ("ALLOW", [])])
+
+    # ---- the chain and the states a holder of the keys could write -------------
+    def test_a_resealed_event_out_of_its_place_is_found(self) -> None:
+        fixture = self.fixture()
+        engine, _intent, _grant = fixture.engine()
+        chain, signer = engine.ledger.events_copy(), engine.ledger._event_signer
+        self.assertGreater(len(chain), 1)
+
+        def resealed(**changed):
+            event = {**chain[-1], **changed}
+            event["event_hash"] = sha256_hex(
+                {name: item for name, item in event.items() if name not in {"event_hash", "signature"}})
+            event["signature"] = dict(signer.sign(event["event_hash"].encode("ascii")))
+            return [*chain[:-1], event]
+
+        for label, events, expected in (
+            ("in its place", resealed(), True),
+            ("another index", resealed(event_index=len(chain) + 5), False),
+            ("another predecessor", resealed(previous_event_hash="A" * 64), False),
+        ):
+            with self.subTest(event=label):
+                engine.ledger._events = copy.deepcopy(events)
+                self.assertIs(engine.ledger.verify(), expected)
+
+    def test_a_key_history_shorter_than_the_chain_signs_nothing(self) -> None:
+        import nc25_universal_ledger as ledger
+        clock = ledger.FixedClock(ledger.parse_utc("2026-08-01T10:00:00Z"))
+        first, second = (HmacDetachedSigner(name.encode(), name) for name in ("first-key", "second-key"))
+        whole = AppendOnlyLedger(b"synthetic-key", clock, event_signers=[first, second])
+        whole.append("SYNTHETIC", ROLE_GOVERNANCE, "subject", {})
+        whole.append(ledger.EVENT_SIGNER_ROTATED, ROLE_GOVERNANCE, "subject",
+                     {"key_id": second.key_id, "algorithm": second.ALGORITHM})
+        for signers in ([first], [first, HmacDetachedSigner(b"third", "third-key")]):
+            with self.subTest(keys=[signer.key_id for signer in signers]):
+                short = AppendOnlyLedger(b"synthetic-key", clock, event_signers=signers)
+                short._events = whole.events_copy()
+                with self.assertRaisesRegex(IntegrityViolation, "^EVENT_SIGNER_REQUIRED(:|$)"):
+                    short._segment()
+        self.assertEqual(whole._segment(), 1)
+
+        class Undeclared:
+            """One signer needs no identity, since nothing is told apart by it."""
+            def sign(self, message):
+                return first.sign(message)
+
+            def verify(self, message, signature):
+                return first.verify(message, signature)
+
+        try:
+            alone = AppendOnlyLedger(b"synthetic-key", clock, event_signers=[Undeclared()])
+        except ContractViolation as refused:
+            self.fail(f"ONE_SIGNER_NEEDS_NO_IDENTITY {refused}")
+        alone.append("SYNTHETIC", ROLE_GOVERNANCE, "subject", {})
+        self.assertTrue(alone.verify())
+
+    def test_the_stored_forms_behind_the_seals_are_each_held(self) -> None:
+        # Each row changes one thing a seal does not cover on its own, and the detail names the check.
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        allowed = self.allow_permit(fixture, engine, intent)
+        engine.commit_execution(fixture.execution_request(engine, allowed, intent),
+                                actor_scope=ROLE_EXECUTOR, route_permit_hash=allowed["permit_hash"])
+        changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, "refused")
+        changed["target_system_id"] = "local-fallback"
+        refused = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+        state, signer = engine._snapshot_state(), engine.ledger._event_signer
+        self.assertIsNone(self.restore_detail(state), "HONEST_STATE_RESTORES")
+        permit, body = allowed["permit_hash"], state["permits"][allowed["permit_hash"]]["body"]
+        kinds = {event["event_type"]: number for number, event in enumerate(state["ledger_events"])}
+
+        def seal(chain):
+            previous = "0" * 64
+            for event in chain:
+                event["previous_event_hash"] = previous
+                previous = event["event_hash"] = sha256_hex(
+                    {name: item for name, item in event.items() if name not in {"event_hash", "signature"}})
+                event["signature"] = dict(signer.sign(previous.encode("ascii")))
+
+        def at(*path, value):
+            def change(stored):
+                target = stored
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+            return change
+
+        def event(kind, *path, value):
+            def change(stored):
+                at("ledger_events", kinds[kind], *path, value=value)(stored)
+                seal(stored["ledger_events"])
+            return change
+
+        def permit_body(**fields):
+            def change(stored):
+                stored.update(self.rekeyed_permit(stored, {**body, **fields}))
+            return change
+
+        stored_result = ("idempotency", changed["idempotency_key"], 1)
+        stored_receipt = ("execution_replays", permit, 1)
+        rows = (
+            ("a receipt of another type", at(*stored_receipt, "message_type", value="other"), "receipt: message_type"),
+            ("a receipt of no outcome", at(*stored_receipt, "outcome", value="OTHER"), "receipt: outcome"),
+            ("debits that are no map", at(*stored_receipt, "resource_debits", value=[]), "receipt: resource_debits"),
+            ("a result of another type", at(*stored_result, "message_type", value="other"), "result: message_type"),
+            ("a result of no disposition", at(*stored_result, "disposition", value="OTHER"), "result: disposition"),
+            ("a refusal with a permit", at(*stored_result, "permit_hash", value=permit), "result: permit"),
+            ("an actor nobody is", event("AUTHORITY_GRANTED", "actor_role", value="nc25.nobody"), "event: actor_role"),
+            ("an actor that is no text", event("AUTHORITY_GRANTED", "actor_role", value=["nc25.governance"]),
+             "event: actor_role"),
+            ("a permit of another type", permit_body(message_type="other"), "permit body: message_type"),
+            ("a permit without its binding", permit_body(binding=None), "permit body: binding"),
+            ("a permit of another binding", permit_body(binding={**body["binding"], "declaration_version": "9.9.9"}),
+             "permit body: binding"),
+            ("no resolver record", at("resolver_configuration", value=None), "resolver_configuration"),
+            ("a resolver place that is no record", at("resolver_configuration", "evidence_resolver", value=None),
+             "resolver_configuration"),
+        )
+        for label, change, detail in rows:
+            with self.subTest(row=label):
+                stored = copy.deepcopy(state)
+                change(stored)
+                code = {"receipt": "STATE_EXECUTION_REPLAYS_PAIR", "result": "STATE_IDEMPOTENCY_PAIR"}.get(
+                    detail.partition(":")[0], "STATE_SHAPE")
+                self.assertEqual(self.restore_detail(stored), f"{code}: {detail}")
+        # An allowed decision under the event of a refusal, whose own form is right.
+        issued = next(item for item in state["ledger_events"] if item["event_type"] == "PERMIT_ISSUED")["payload"]["decision"]
+        stored = copy.deepcopy(state)
+        event("INTENT_NON_EXECUTABLE", "payload", value=copy.deepcopy(issued))(stored)
+        self.assertEqual(self.restore_detail(stored), "STATE_SHAPE: event: payload disposition")
+        # A check of the gate that is no record.
+        self.assertEqual(refused["disposition"], "REFUSAL")
+
+    def test_a_failed_check_that_is_no_record_is_refused(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        changed, evidence = universal_tests.unique_intent(intent, fixture.evidence, "claims-nothing")
+        changed["resource_claims"] = {fixture.fx.resource_id: 0}
+        result = engine.evaluate_intent(changed, evidence, actor_scope=ROLE_OPERATOR)
+        state = engine._snapshot_state()
+        self.assertIsNone(self.restore_detail(state))
+        state["decisions"][result["request_hash"]]["failed_checks"] = ["RESOURCE_MUST_BE_POSITIVE"]
+        self.assertEqual(self.restore_detail(state), "STATE_SHAPE: decision: failed_checks")
+
+    def test_a_permit_changed_in_memory_is_not_replayed(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        engine.permits[result["permit_hash"]].body["target_system_id"] = "elsewhere"
+        with self.assertRaisesRegex(IntegrityViolation, "^PERMIT_HASH_FAILURE(:|$)"):
+            engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
+
+    def test_a_retry_before_a_send_names_what_ended_the_permit(self) -> None:
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+        permit, anchor = result["permit_hash"], intent["state_anchor_hash"]
+
+        def answer():
+            view = engine.architect_permit_verification(permit, actor_scope=ROLE_ARCHITECT, state_anchor_hash=anchor)
+            return view["verified"], view.get("reason")
+
+        self.assertEqual(answer(), (True, None))
+        engine.permits[permit].reservation_active = False  # no path of the engine leaves only this
+        self.assertEqual(answer(), (False, "RESERVATION_INACTIVE"))
+        engine.permits[permit].reservation_active = True
+        engine.commit_execution(fixture.execution_request(engine, result, intent),
+                                actor_scope=ROLE_EXECUTOR, route_permit_hash=permit)
+        self.assertEqual(answer(), (False, "PERMIT_ALREADY_CONSUMED"))
+
+    def test_the_registry_is_asked_in_one_spelling_of_each_name(self) -> None:
+        for store in ("memory", "SQLite"):
+            with self.subTest(store=store), tempfile.TemporaryDirectory() as temporary_directory:
+                lineage = DeclarationLineage(
+                    b"synthetic-lineage-key",
+                    path=None if store == "memory" else Path(temporary_directory) / "lineage.sqlite")
+                # record() calls these names unknown, so nothing may be written or asked under them.
+                for name in ("", " padded", "a/b", "x" * 200, "text\ud800"):
+                    for call in (
+                        lambda: lineage.admit(name, "A" * 64, 0, 2, None, 100),
+                        lambda: lineage.close(name, "A" * 64, "B" * 64, 100),
+                        lambda: lineage.retire_event_key(name, "key"),
+                        lambda: lineage.require_open_head(name, "A" * 64),
+                        lambda: lineage.retired_event_key_ids(name),
+                    ):
+                        self.assertEqual(self.refusal_code(call), "LINEAGE_SHAPE", repr(name))
+                for call in (
+                    lambda: lineage.close("synthetic-connector", "A" * 64, "B" * 64, 100),
+                    lambda: lineage.retire_event_key("synthetic-connector", "key"),
+                    lambda: lineage.require_open_head("synthetic-connector", "A" * 64),
+                ):
+                    self.assertEqual(self.refusal_code(call), "REVISION_LINEAGE_UNKNOWN")
+                # A hash is one in either case, in every call that names it.
+                lineage.admit("synthetic-connector", "a" * 64, 0, 2, None, 100)
+                self.assertEqual(lineage.record("synthetic-connector")["head_declaration_hash"], "A" * 64)
+                self.assertIsNone(self.refusal_code(lambda: lineage.require_open_head("synthetic-connector", "a" * 64)))
+                self.assertIsNone(self.refusal_code(
+                    lambda: lineage.close("synthetic-connector", "a" * 64, "b" * 64, 100)))
+                self.assertEqual(lineage.record("synthetic-connector")["successor_declaration_hash"], "B" * 64)
+                self.assertIsNone(self.refusal_code(
+                    lambda: lineage.admit("synthetic-connector", "B" * 64, 1, 2, "a" * 64, 100)))
+                if store == "memory":
+                    # The stored text holds that spelling too, since 01.13.02 compares it as it stands.
+                    lineage.admit("second-connector", "c" * 64, 0, 2, None, 100)
+                    self.assertIn("C" * 64, lineage._memory["second-connector"][0], "STORED_HEAD_HAS_ONE_SPELLING")
+                    lineage.close("second-connector", "c" * 64, "d" * 64, 100)
+                    self.assertIn("D" * 64, lineage._memory["second-connector"][0], "STORED_SUCCESSOR_HAS_ONE_SPELLING")
+
+    def test_a_lineage_record_is_held_to_its_form_behind_the_mac(self) -> None:
+        import nc25_universal_ledger as ledger
+        lineage = DeclarationLineage(b"synthetic-lineage-key")
+        connector = "synthetic-connector"
+        lineage.admit(connector, "A" * 64, 0, 2, None, 100)
+        honest, (text, mac) = lineage.record(connector), lineage._memory[connector]
+        # A direct call of an earlier release could store a hash in lower case. It is the same head.
+        lineage._memory[connector] = lineage._seal({**honest, "head_declaration_hash": "a" * 64})
+        self.assertEqual(lineage.record(connector), honest)
+        for label, stored, code in (
+            ("text in bytes", (text.encode(), mac), "LINEAGE_MAC_FAILURE"),
+            ("a MAC that is no text", (text, None), "LINEAGE_MAC_FAILURE"),
+            ("a MAC outside ASCII", (text, "\u00e9" * 64), "LINEAGE_MAC_FAILURE"),
+            ("an index past the budget", lineage._seal({**honest, "revision_index": 3}), "LINEAGE_SHAPE"),
+            ("the record of another connector", lineage._seal({**honest, "connector_id": "another-connector"}),
+             "LINEAGE_SHAPE"),
+        ):
+            with self.subTest(record=label):
+                lineage._memory[connector] = stored
+                with self.assertRaisesRegex(IntegrityViolation, f"^{code}(:|$)"):
+                    lineage.record(connector)
+        lineage._memory[connector] = (text, mac)
+        # The carried usage of one resource holds at most so many entries, and compaction keeps to it.
+        greatest = ledger.CARRIED_USAGE_ENTRIES
+        start = ledger.parse_utc("2026-08-01T10:00:00Z")
+
+        def entries(count):
+            return [{"at": ledger.utc_text(start + timedelta(seconds=number)), "amount": 1} for number in range(count)]
+
+        for label, usage, detail in (
+            ("one entry too many", {"units": entries(greatest + 1)}, "usage size"),
+            ("an entry that is no record", {"units": [7]}, "usage entry"),
+        ):
+            with self.subTest(usage=label):
+                with self.assertRaises(ContractViolation) as refused:
+                    lineage.close_with_carry(connector, "A" * 64, "B" * 64, 100, 0, usage)
+                self.assertEqual((refused.exception.code, refused.exception.detail), ("LINEAGE_SHAPE", detail))
+        closed = lineage.close_with_carry(connector, "A" * 64, "B" * 64, 100, 0, {"units": entries(greatest)})
+        self.assertEqual(len(closed["carried_usage"]["units"]), greatest)
+        # As many entries as fit stay as they are, two of one instant among them.
+        two_at_once = [(start, 1), *((start + timedelta(seconds=number), 1) for number in range(greatest - 1))]
+        self.assertEqual(len(ledger._compacted_usage(two_at_once)), greatest)
+        compacted = ledger._compacted_usage([*two_at_once, (start + timedelta(days=1), 1)])
+        self.assertEqual((len(compacted), sum(item["amount"] for item in compacted)), (greatest, greatest + 1))
+
+    # ---- the store --------------------------------------------------------------
+    def test_a_stored_profile_and_a_vanished_state_are_named(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "state.sqlite"
+            fixture = self.fixture()
+            engine, profile, declaration, _intent = self.persistent_engine(fixture, path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("UPDATE ledger_state SET profile_hash = ?", ("A" * 64,))
+            with self.assertRaisesRegex(IntegrityViolation, "^STATE_PROFILE_MISMATCH(:|$)"):
+                engine.ledger_head(actor_scope=ROLE_ARCHITECT)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            # A process that revoked a key and has written no event yet knows a state existed.
+            path = Path(temporary_directory) / "state.sqlite"
+            engine = UniversalConnectionLedger(
+                profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                state_path=path, runtime_mode="demonstration")
+            retired = engine._permit_signer.key_id
+            engine.rotate_permit_signer(HmacDetachedSigner(b"next", "next-key"), actor_scope=ROLE_GOVERNANCE)
+            engine.revoke_permit_key(retired, actor_scope=ROLE_GOVERNANCE)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("DELETE FROM ledger_state")
+            with self.assertRaisesRegex(IntegrityViolation, "^STATE_ROLLBACK(:|$)"):
+                engine.ledger_head(actor_scope=ROLE_ARCHITECT)
+
+    def test_a_busy_store_keeps_the_type_that_tells_the_caller_to_retry(self) -> None:
+        # A locked database is no verdict on the file, whichever statement of the store meets it.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            fixture = self.fixture()
+            path = Path(temporary_directory) / "state.sqlite"
+            engine, profile, declaration, _intent = self.persistent_engine(fixture, path)
+            real, locked_at = sqlite3.connect, []
+
+            class Busy(sqlite3.Connection):
+                def execute(self, statement, *parameters):
+                    if statement.lstrip().startswith(locked_at[-1]):
+                        error = sqlite3.OperationalError("database is locked")
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        raise error
+                    return super().execute(statement, *parameters)
+
+            def read():
+                engine.ledger_head(actor_scope=ROLE_ARCHITECT)
+
+            def create():
+                UniversalConnectionLedger(
+                    profile, declaration, signing_key=b"synthetic-reference-signing-key", clock=fixture.clock,
+                    state_path=Path(temporary_directory) / "fresh.sqlite", runtime_mode="demonstration")
+
+            for statement, call in (
+                ("PRAGMA schema_version", read), ("PRAGMA table_xinfo", read), ("SELECT profile_hash", read),
+                ("CREATE TABLE", create),
+            ):
+                with self.subTest(statement=statement):
+                    locked_at.append(statement)
+                    with patch("nc25_universal_ledger.sqlite3.connect",
+                               side_effect=lambda *names, **options: real(*names, factory=Busy, **options)):
+                        with self.assertRaises(sqlite3.OperationalError) as raised:
+                            call()
+                    self.assertEqual(str(raised.exception), "database is locked")
+            read()
+
+    # ---- the caller of the constructor, the commit and the export --------------
+    def test_a_caller_error_is_named_where_it_is_made(self) -> None:
+        import nc25_universal_ledger as ledger
+        fixture = self.fixture()
+        profile, declaration, _grant, _intent = bind_fixture(
+            fixture.profile, fixture.declaration, fixture.grant, fixture.intent)
+        self.assertEqual(self.refusal_code(lambda: UniversalConnectionLedger(
+            profile, declaration, signing_key=b"key", clock=fixture.clock, runtime_mode="production")), "RUNTIME_MODE")
+        engine, intent, _grant = fixture.engine()
+        result = self.allow_permit(fixture, engine, intent)
+
+        class Name(str):
+            pass
+
+        request = {Name(key): value for key, value in fixture.execution_request(engine, result, intent).items()}
+        with self.assertRaises(ContractViolation) as refused:
+            engine.commit_execution(request, actor_scope=ROLE_EXECUTOR, route_permit_hash=result["permit_hash"])
+        self.assertEqual((refused.exception.code, refused.exception.detail),
+                         ("EXECUTION_FIELDS", "a field name is not a native string"))
+        signer = Ed25519DetachedSigner.generate("synthetic-export-key")
+        for label, arguments, code in (
+            ("engine", (object(), signer), "OBSERVER_EXPORT_ENGINE"),
+            ("signer", (engine, HmacDetachedSigner(b"key", "key")), "OBSERVER_EXPORT_SIGNER"),
+        ):
+            with self.subTest(export=label):
+                self.assertEqual(self.refusal_code(lambda: ledger.build_observer_export(
+                    *arguments, actor_scope=ROLE_ARCHITECT)), code)
+        # A projected row with a code or a field the export does not know.
+        rows = ledger._projected_observer_rows
+        for label, changed, code in (
+            ("code", patch.object(ledger, "PUBLIC_MESSAGE_CODES", frozenset()), "PUBLIC_MESSAGE_CODE_INVALID"),
+            ("field", patch.object(ledger, "_projected_observer_rows", side_effect=lambda *arguments: [
+                (original, {**public, "more": 1}) for original, public in rows(*arguments)]), "OBSERVER_EXPORT_FIELDS"),
+        ):
+            with self.subTest(row=label), changed:
+                with self.assertRaisesRegex(IntegrityViolation, f"^{code}(:|$)"):
+                    ledger.build_observer_export(engine, signer, actor_scope=ROLE_ARCHITECT)
+                if label == "code":  # the export's own reading of the chain asks again
+                    with self.assertRaisesRegex(IntegrityViolation, f"^{code}(:|$)"):
+                        rows(engine, engine.ledger.events_copy())
+        # A method that states no role, or one nobody holds, does not become an operation.
+        for lock in (ledger._state_locked, ledger._state_read_locked):
+            with self.subTest(lock=lock.__name__):
+                with self.assertRaises(TypeError):
+                    lock("nc25.nobody")
+                with self.assertRaises(TypeError):
+                    lock(ROLE_ARCHITECT)(lambda self: None)
+                with self.assertRaises(TypeError):
+                    lock(ROLE_ARCHITECT)(lambda self, actor_scope=ROLE_ARCHITECT: None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

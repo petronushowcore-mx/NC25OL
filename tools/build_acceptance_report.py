@@ -713,7 +713,7 @@ def update_report(
             "## Core source binding",
             "",
             f"The immutable NC2.5 core {chr(96)}{core_file}{chr(96)} was bound and verified",
-            f"during this acceptance run: SHA-256 {chr(96)}{core_sha}{chr(96)}, {core_bytes} {plural(core_bytes, 'byte')},",
+            f"during this acceptance run, with SHA-256 {chr(96)}{core_sha}{chr(96)}, {core_bytes} {plural(core_bytes, 'byte')},",
             f"{core_lines} {plural(core_lines, 'line')}, byte- and line-exact (source mode {chr(96)}{source_mode}{chr(96)}). A",
             "release-grade acceptance report is refused unless this external-core",
             "verification passed.",
@@ -723,7 +723,7 @@ def update_report(
             f"overall verdict stays {chr(96)}ACCEPTANCE_STEPS={len(GATE_ROWS)}/{len(GATE_ROWS)} PASS{chr(96)}. The package-integrity figure",
             "recorded in the table above is the release configuration, with the bound",
             f"local core file supplied through {chr(96)}NC25_SOURCES_ROOT{chr(96)}. This revision",
-            "is not part of the public deposit; the DOI identifies the core line,",
+            "is not part of the public deposit; the DOI identifies the core 3.0 deposit,",
             "not the availability of this exact file.",
         ]
     )
@@ -783,7 +783,7 @@ def update_report(
             "## Failure-surface figures",
             "",
             "The failure-surface step measured, for the exact bytes this report",
-            f"certifies: {figures['engine']} engine refusal {plural(figures['engine'], 'code')}"
+            f"certifies, {figures['engine']} engine refusal {plural(figures['engine'], 'code')}"
             f" and {figures['wire']} wire error {plural(figures['wire'], 'code')} in the",
             f"closed world; raise and helper-emission points all={figures['all']}, static={figures['static']}, dynamic={figures['dynamic']};",
             f"{figures['constructed']} engine refusal {plural(figures['constructed'], 'code')} constructed"

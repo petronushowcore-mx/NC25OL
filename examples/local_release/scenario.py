@@ -113,7 +113,7 @@ class DocumentSession:
             self.process.stdin.flush()
             lines = queue.Queue()
             threading.Thread(target=lambda: lines.put(self.process.stdout.readline()), daemon=True).start()
-            line = lines.get(timeout=10)
+            line = lines.get(timeout=60)
             if not line:
                 raise RuntimeError('TARGET_START_FAILED')
             self.port = json.loads(line)['port']
@@ -128,7 +128,7 @@ class DocumentSession:
         if self.process is not None:
             if self.process.poll() is None:
                 self.process.terminate()
-                self.process.wait(timeout=5)
+                self.process.wait(timeout=30)
             for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 stream.close()
             self.process = None

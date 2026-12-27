@@ -75,6 +75,8 @@ def render_projection(docx_path: Path) -> bytes:
         "",
         "This deterministic projection exposes the shipped DOCX text, package inventory,",
         "relationships, content types and core metadata. The package manifest identifies the binary.",
+        "Item numbers count the paragraphs with visible text in each part, in document order, so",
+        "inserting or removing an earlier paragraph renumbers the items after it; cite an item by its text.",
         "",
         "## Source binding",
         "",

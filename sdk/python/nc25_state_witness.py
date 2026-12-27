@@ -8,12 +8,15 @@ commitments, not ledger snapshots, and does not decide admissibility.
 from __future__ import annotations
 
 import copy
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
+import http.client
 import json
+import re
 import secrets
 import socketserver
 import sqlite3
+import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +25,7 @@ from urllib.parse import urlsplit
 
 from nc25_universal_ledger import (
     ContractViolation, IntegrityViolation, Ed25519DetachedSigner,
-    canonical_json, sha256_hex,
+    _decode_stored_text, canonical_json, refuse_unreadable_database, sha256_hex,
 )
 
 
@@ -84,8 +87,8 @@ class WitnessStore:
             raise ContractViolation("WITNESS_SHAPE", "request")
         connector = _identifier(body['connector'])
         nonce = _identifier(body['nonce'])
-        db = sqlite3.connect(self.path, isolation_level=None)
-        try:
+        # Closing the connection rolls back whatever a refusal left open.
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT sequence,digest,client_key_id,client_public FROM heads WHERE connector=?', (connector,)).fetchone()
             if row is None:
@@ -124,45 +127,81 @@ class WitnessStore:
             response = {"connector": connector, "nonce": nonce,
                         "request_digest": sha256_hex(body), "head": result}
             return {"body": response, "signature": self.signer.sign(canonical_json(response))}
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.close()
 
 
 class WitnessClient:
     """Pinned identities and a fresh signed response for every call.
 
     HTTPS is required except for explicit loopback development transports. No key
-    or endpoint is learned from the response. Redirects are not followed.
+    or endpoint is learned from the response. Redirects are not followed. An answer has
+    arrived within `timeout` seconds of the call, its headers included, or it is refused.
     """
     def __init__(self, url, connector_id, signer, verifier, *, loopback_development=False, timeout=10):
-        parsed = urlsplit(url)
-        loopback = parsed.scheme == 'http' and parsed.hostname in {'127.0.0.1', '::1', 'localhost'}
+        # The text itself is asked first, since the parser drops line ends and tabs and would ask another host. User
+        # information and an escape have no place in this address.
+        if type(url) is not str or re.search(r'[\x00-\x20\x7f%@\\]', url):
+            raise ContractViolation("WITNESS_ENDPOINT")
+        try:
+            parsed = urlsplit(url)
+            host, port = parsed.hostname, parsed.port
+        except ValueError as exc:
+            raise ContractViolation("WITNESS_ENDPOINT") from exc
+        loopback = parsed.scheme == 'http' and host in {'127.0.0.1', '::1', 'localhost'}
         if parsed.scheme != 'https' and not (loopback and loopback_development is True):
             raise ContractViolation("WITNESS_TLS_REQUIRED")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {'', '/state'}:
+        if not host or port == 0 or parsed.query or parsed.fragment or parsed.path not in {'', '/state'}:
             raise ContractViolation("WITNESS_ENDPOINT")
         if type(signer) is not Ed25519DetachedSigner or type(verifier) is not Ed25519DetachedSigner:
             raise ContractViolation("WITNESS_SIGNER")
         if type(timeout) not in (int, float) or not 0 < timeout <= 60:
             raise ContractViolation("WITNESS_TIMEOUT")
-        self.url = url.rstrip('/') if parsed.path == '/state' else url.rstrip('/') + '/state'
+        self.url = f'{parsed.scheme}://{parsed.netloc}/state'
         self.connector_id, self.signer, self.verifier = _identifier(connector_id), signer, verifier
         self.timeout = timeout
 
     def _exchange(self, envelope):
+        ends = time.monotonic() + self.timeout
+
+        class Answer(http.client.HTTPResponse):
+            # A socket's own timeout holds for one read, so an answer that comes a piece at a time would
+            # have no limit, and the caller holds the local store meanwhile. Every read here, those of the
+            # headers included, runs under what is left of the time.
+            def __init__(self, sock, *args, **kwargs):
+                super().__init__(sock, *args, **kwargs)
+                raw = self.fp.raw
+                read = raw.readinto
+
+                def readinto(buffer):
+                    left = ends - time.monotonic()
+                    if left <= 0:  # zero included, since a socket with that timeout does not wait and gives nothing
+                        raise TimeoutError('the answer took too long')
+                    sock.settimeout(left)
+                    return read(buffer)
+                raw.readinto = readinto
+
+        class Timed:
+            def do_open(self, http_class, req, **settings):
+                return super().do_open(type('Timed', (http_class,), {'response_class': Answer}), req, **settings)
+
+        class Http(Timed, urllib.request.HTTPHandler):
+            pass
+
+        class Https(Timed, urllib.request.HTTPSHandler):
+            pass
+
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
         request = urllib.request.Request(self.url, canonical_json(envelope), {'Content-Type': 'application/json'}, method='POST')
         try:
-            with urllib.request.build_opener(NoRedirect).open(request, timeout=self.timeout) as response:
+            with urllib.request.build_opener(NoRedirect, Http, Https).open(request, timeout=self.timeout) as response:
                 raw = response.read(65537)
             if len(raw) > 65536:
                 raise ValueError('response size')
             return json.loads(raw)
-        except (OSError, ValueError) as exc:
+        # http.client names a broken answer by classes of its own, which are no OSError, and
+        # an answer nested past the interpreter's limit ends in a RecursionError.
+        except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 exc.close()
             raise IntegrityViolation("WITNESS_UNAVAILABLE") from exc
@@ -175,13 +214,19 @@ class WitnessClient:
         answer = response['body']
         if type(answer) is not dict or set(answer) != {'connector', 'nonce', 'request_digest', 'head'}:
             raise IntegrityViolation("WITNESS_RESPONSE")
-        if not self.verifier.verify(canonical_json(answer), response['signature']):
+        if type(answer['head']) is not dict or set(answer['head']) != {'sequence', 'digest'}:
+            raise IntegrityViolation("WITNESS_RESPONSE")
+        try:
+            signed, head = canonical_json(answer), _head(**answer['head'])
+        except ContractViolation as exc:
+            # The witness failed, and nothing was refused by policy. A caller that already acted
+            # downstream, such as the OTCS bridge, ends its operation on a refusal by policy.
+            raise IntegrityViolation("WITNESS_RESPONSE") from exc
+        if not self.verifier.verify(signed, response['signature']):
             raise IntegrityViolation("WITNESS_SIGNATURE")
         if answer['connector'] != self.connector_id or answer['nonce'] != body['nonce'] or answer['request_digest'] != sha256_hex(body):
             raise IntegrityViolation("WITNESS_RESPONSE_BINDING")
-        if type(answer['head']) is not dict or set(answer['head']) != {'sequence', 'digest'}:
-            raise IntegrityViolation("WITNESS_RESPONSE")
-        return _head(**answer['head'])
+        return head
 
     def read(self):
         return self._request('read', None)
@@ -193,26 +238,35 @@ class WitnessClient:
 def witness_server(address, store):
     """Reference HTTP handler; deploy behind TLS and a separate service identity."""
     class Handler(BaseHTTPRequestHandler):
+        # For every read of the connection, the request line included, so a peer that sends nothing
+        # does not keep its thread.
+        timeout = 10
+
         def do_POST(self):
             try:
-                if self.path != '/state' or self.headers.get('Transfer-Encoding'):
-                    raise ValueError('route')
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 0 < length <= 65536:
-                    raise ValueError('size')
-                self.connection.settimeout(10)
-                raw = self.rfile.read(length)
-                if len(raw) != length:
-                    raise ValueError('truncated request')
-                output = canonical_json(store.respond(json.loads(raw)))
-            except (ValueError, OSError, sqlite3.Error, ContractViolation):
-                self.send_error(409)
-                return
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(output)))
-            self.end_headers()
-            self.wfile.write(output)
+                try:
+                    if self.path != '/state' or self.headers.get('Transfer-Encoding'):
+                        raise ValueError('route')
+                    declared = self.headers.get('Content-Length', '')
+                    # Digits alone. int() also reads a sign, an underscore and digits of other scripts.
+                    if re.fullmatch('[0-9]{1,5}', declared) is None or not 0 < int(declared) <= 65536:
+                        raise ValueError('size')
+                    length = int(declared)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        raise ValueError('truncated request')
+                    output = canonical_json(store.respond(json.loads(raw)))
+                except (ValueError, OSError, RecursionError, sqlite3.Error, ContractViolation):
+                    self.send_error(409)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(output)))
+                self.end_headers()
+                self.wfile.write(output)
+            except OSError:
+                # The peer went away before its answer. What it asked for stands, and it asks again.
+                pass
 
         def log_message(self, *args):
             pass
@@ -244,33 +298,69 @@ class ProtectedStateStore:
 
     @classmethod
     def create(cls, path, key, witness):
-        """Explicit local provisioning after independent administrative enrolment."""
+        """Explicit local provisioning after independent administrative enrolment.
+
+        A path that exists is refused and left as it is. A creation that fails takes its own file
+        away again, so it can be repeated. One whose process was killed can leave a file that no
+        engine opens, and while the witness is still at its first head that file may be deleted.
+        """
         store = cls(path, key, witness, witness.connector_id)
         bundle = empty_bundle(witness.connector_id)
         expected = _head(0, sha256_hex(bundle))
         if witness.read() != expected:
             raise ContractViolation("WITNESS_ALREADY_STARTED")
-        # Exclusive creation never overwrites a prior local registry.
-        with store.path.open('xb'):
-            pass
-        with closing(sqlite3.connect(store.path)) as db:
-            db.execute('PRAGMA synchronous=FULL')
-            db.execute('CREATE TABLE protected_state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, mac TEXT NOT NULL)')
-            store._write(db, {'head': expected, 'bundle': bundle, 'pending': None})
-            db.commit()
+        try:
+            # Exclusive creation never overwrites a prior local registry.
+            with store.path.open('xb'):
+                pass
+            whole = False
+            try:
+                with closing(sqlite3.connect(store.path)) as db:
+                    db.execute('PRAGMA synchronous=FULL')
+                    db.execute('CREATE TABLE protected_state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL, mac TEXT NOT NULL)')
+                    store._write(db, {'head': expected, 'bundle': bundle, 'pending': None})
+                    db.commit()
+                whole = True
+            finally:
+                if not whole:
+                    for left in (store.path, store.path.with_name(store.path.name + '-journal')):
+                        left.unlink(missing_ok=True)
+        except (OSError, sqlite3.Error) as exc:
+            raise IntegrityViolation("PROTECTED_STATE_UNAVAILABLE", type(exc).__name__) from exc
         return store
 
     def _open(self):
         # mode=rw refuses a missing registry instead of silently creating one.
-        db = None
+        db, opened = None, False
         try:
-            db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, isolation_level=None)
-            db.execute('PRAGMA synchronous=FULL')
-            db.execute('BEGIN IMMEDIATE')
+            with self._driver_errors():
+                # The process that holds the store may wait for four answers of the witness, and for
+                # six when it completes a pending change first. So the wait for its lock is the 30
+                # seconds of the package's other local stores, which slow answers can outlast.
+                db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, isolation_level=None, timeout=30)
+                db.text_factory = _decode_stored_text
+                db.execute('PRAGMA synchronous=FULL')
+                db.execute('BEGIN IMMEDIATE')
+            opened = True
             return db
-        except sqlite3.Error as exc:
-            if db is not None:
+        finally:
+            # Closed on an interrupt too, or the lock stays with a connection nobody can reach.
+            if db is not None and not opened:
                 db.close()
+
+    @staticmethod
+    @contextmanager
+    def _driver_errors():
+        """Every failure of the local database under a published code.
+
+        A file that is no database, or not this one, is content the store does not vouch for. Every other
+        failure says nothing about the content, a store that stays locked and a disk that fails included.
+        """
+        try:
+            yield
+        except sqlite3.Error as exc:
+            if refuse_unreadable_database(exc) is not None:
+                raise IntegrityViolation("PROTECTED_STATE_INTEGRITY") from exc
             raise IntegrityViolation("PROTECTED_STATE_UNAVAILABLE") from exc
 
     def _mac(self, text):
@@ -283,12 +373,13 @@ class ProtectedStateStore:
 
     def _read(self, db):
         import hmac
-        try:
+        with self._driver_errors():
             rows = db.execute('SELECT id,body,mac FROM protected_state').fetchall()
+        try:
             if len(rows) != 1 or rows[0][0] != 1:
                 raise ValueError('row')
             text, mac = rows[0][1:]
-            if type(text) is not str or type(mac) is not str or not hmac.compare_digest(mac, self._mac(text)):
+            if type(text) is not str or not hmac.compare_digest(mac, self._mac(text)):
                 raise ValueError('mac')
             value = json.loads(text)
             if set(value) != {'head', 'bundle', 'pending'}:
@@ -305,7 +396,7 @@ class ProtectedStateStore:
                 if pending['bundle']['connector_id'] != self.connector_id:
                     raise ValueError('pending identity')
             return value
-        except (sqlite3.Error, ValueError, TypeError, KeyError, ContractViolation) as exc:
+        except (ValueError, TypeError, KeyError, ContractViolation) as exc:
             raise IntegrityViolation("PROTECTED_STATE_INTEGRITY") from exc
 
     def _recover(self, db):
@@ -326,7 +417,8 @@ class ProtectedStateStore:
             if latest != target:
                 raise IntegrityViolation("WITNESS_STATE_MISMATCH")
             value = {'head': target, 'bundle': pending['bundle'], 'pending': None}
-            self._write(db, value)
+            with self._driver_errors():
+                self._write(db, value)
         elif latest != value['head']:
             raise IntegrityViolation("WITNESS_STATE_MISMATCH")
         return value
@@ -340,30 +432,29 @@ class ProtectedStateStore:
             lineage.record(self.connector_id)  # full existing record validation
         engine._lineage = lineage
         state = bundle['states'].get(engine.declaration_hash)
-        engine._restore_state(copy.deepcopy(state if state is not None else engine._protected_initial_state))
-        engine._assert_integrity()
+        engine._restore_state(
+            copy.deepcopy(state if state is not None else engine._protected_initial_state), loaded=state is not None)
 
     def restore(self, engine):
-        db = self._open()
-        try:
+        with closing(self._open()) as db:
             value = self._recover(db)
             self._restore(engine, value['bundle'])
-            db.commit()
-        finally:
-            if db.in_transaction:
-                db.rollback()
-            db.close()
+            with self._driver_errors():
+                db.commit()
 
     def invoke(self, engine, method, args, kwargs, *, write):
         if self.in_call:
             return method(engine, *args, **kwargs)
-        db = self._open()
-        before = None
+        db = before = None
         signer_before = (engine._permit_signer, dict(engine._permit_verifiers))
-        self.in_call = True
         try:
+            self.in_call = True
+            db = self._open()
             value = self._recover(db)
             self._restore(engine, value['bundle'])
+            # In the form of this version. The stored record can be of an earlier one, which has fewer fields.
+            lineage = engine._lineage.record(self.connector_id)
+            adopting = engine._adopt_resolver_configuration
             before = copy.deepcopy(value['bundle'])
             failure = None
             try:
@@ -371,42 +462,46 @@ class ProtectedStateStore:
             except IntegrityViolation:
                 raise
             except ContractViolation as exc:
-                if not write:
-                    raise
                 failure = exc
                 result = None
             if write:
                 bundle = copy.deepcopy(value['bundle'])
                 bundle['states'][engine.declaration_hash] = engine._snapshot_state()
                 bundle['lineage'] = engine._lineage.record(self.connector_id)
+                if failure is not None and bundle['lineage'] != lineage:
+                    # The engine writes the lineage last before the event that belongs to it, so what was
+                    # refused here is the event, by the signer or by the chain. Neither of the two is kept.
+                    raise failure
                 if bundle != value['bundle']:
                     value['pending'] = {'operation_id': secrets.token_hex(32), 'expected': value['head'], 'bundle': bundle}
-                    self._write(db, value)
-                    db.commit()  # durable intent BEFORE the independent witness
-                    db.execute('BEGIN IMMEDIATE')
+                    with self._driver_errors():
+                        self._write(db, value)
+                        db.commit()  # durable intent BEFORE the independent witness
+                        db.execute('BEGIN IMMEDIATE')
                     committed = self._recover(db)
                     # Another writer may have recovered and advanced this store.
                     # Do not overwrite its state or report this result as current.
                     if committed['head'] != _head(value['head']['sequence'] + 1, sha256_hex(bundle)):
                         raise IntegrityViolation("WITNESS_STATE_ADVANCED")
                     self._restore(engine, committed['bundle'])
-            db.commit()
+            with self._driver_errors():
+                db.commit()
             before = None
             if failure is not None:
                 raise failure
             return result
         finally:
             try:
-                # The engine is restored even when the rollback or close raises.
+                # Closing rolls back what was not committed, and the engine is restored even when it raises.
                 try:
-                    try:
-                        if db.in_transaction:
-                            db.rollback()
-                    finally:
+                    if db is not None:
                         db.close()
                 finally:
                     if before is not None:
                         engine._permit_signer, engine._permit_verifiers = signer_before
+                        # The witness may have confirmed the bundle of this call, which ends an
+                        # adoption, and the bundle put back may still hold the adopted record.
+                        engine._adopt_resolver_configuration = adopting
                         self._restore(engine, before)
             finally:
                 self.in_call = False

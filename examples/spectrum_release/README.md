@@ -13,10 +13,11 @@ ends with an image, video, PDF or nested-archive suffix (`.gif`, `.png`,
 without regard to case, is recorded in the manifest with reason
 `IMAGE_SUFFIX` instead of packaged; no other filter exists, and every other
 committed regular file of those trees is packaged, or the run is refused. A path is
-read as Git lists it, without normalization: an absolute path, a backslash, a
-colon, or an empty, `.`, `..` or `.git` part gives `SOURCE_PATH`. The archive path
+read as Git lists it, without normalization, so an absolute path, a backslash, a
+colon, a name that is not UTF-8, or an empty, `.`, `..` or `.git` part gives
+`SOURCE_PATH`. The archive path
 of a root file is its path; the archive path of a layer file has the prefix
-`layers/<Name>/` (for example `layers/NCNC/`). Archive paths are compared without regard to case:
+`layers/<Name>/` (for example `layers/NCNC/`). Archive paths are compared without regard to case, and
 two equal archive paths, or an archive path beginning with `release/`, give
 `SOURCE_PATH_COLLISION`. A layer's own `release/` directory is therefore packaged
 under its layer prefix.
@@ -44,8 +45,8 @@ out at the root's gitlink (`SOURCE_REVISION`).
 Every committed regular file passes the same blob, size, path and
 checkout-byte checks, including the files excluded by suffix, and every
 non-excluded file is packaged, including the 16 MiB limit on every committed
-blob: a larger file is refused with `SOURCE_BLOB`. The exclusion rule reads
-the path suffix only, not the content, and is the only filter: excluded files
+blob, so a larger file is refused with `SOURCE_BLOB`. The exclusion rule reads
+the path suffix only, not the content, and is the only filter. Excluded files
 are not archive members, and nothing else is dropped.
 
 The local source repositories and caller are trusted and must remain quiescent.
@@ -54,11 +55,11 @@ newline normalization, as well as checking revisions, gitlinks and clean state.
 Symlinks, gitlinks inside any layer tree, ignored files and hidden index flags are
 refused. These comparisons are observations, not filesystem locks or protection
 against a hostile process changing and restoring bytes during execution. The
-inventory is collected three times: when the release is prepared, again right
+inventory is collected three times, when the release is prepared, again right
 after the observation, and again before submission; each collection checks every
 file against its blob between two snapshots of the repositories. The observation
 runs the stitch from the checkout by path between the first and the second
-collection: the runner and the modules it imports are read when the child process
+collection, because the runner and the modules it imports are read when the child process
 starts. A file replaced after the first collection and restored before the second
 is not detected, so a successful result is evidence about the committed bytes only
 while the checkout stays quiescent.
@@ -72,7 +73,7 @@ not an assertion that the two engine instances are the same authority. The
 example demonstrates denial before explicitly activating the release fixture
 and issuing its grant. A green Spectrum observation grants no authority.
 
-All boundaries of [the local gateway](../local_release/README.md) apply: synthetic
+All boundaries of [the local gateway](../local_release/README.md) apply, namely synthetic
 identities and a fixed clock, one serialized owner, separate SQLite stores,
 trusted loopback target, and keys retained in the parent process. Reopening stores
 is not a full process restart. After recovering the admitted operation the
@@ -147,13 +148,14 @@ fail at their named test before any earlier test does.
 
 The manifest and result formats of this example changed from
 `nc25ol-spectrum-source-release/v2` / `nc25ol-spectrum-local-release-result/v2`
-to `.../v3`: the manifest and result now cover the root and all thirteen pinned
+to `.../v3`. The manifest and result now cover the root and all thirteen pinned
 layers, and the result additionally records `archive_limit_bytes` and
 `archive_headroom_bytes`. The suffix exclusion itself is unchanged from
-v2: excluded files stay recorded under `excluded_files` with reason
-`IMAGE_SUFFIX`, which also covers the listed video, PDF and ZIP types. Tools reading v2 manifests or results must adapt; the v2
-`RESULT.md`/`result.json` in this directory remain the recorded result of the
-earlier XIV/XV-only run. The observation report keeps its
+v2, and excluded files stay recorded under `excluded_files` with reason
+`IMAGE_SUFFIX`, which also covers the listed video, PDF and ZIP types. Tools reading v2 manifests or results must adapt.
+`RESULT.md`/`result.json` in this directory record the v3 run of 30 November
+2026 over all thirteen layers of Spectrum `v00.13.02`; the earlier v2
+XIV/XV-only result is no longer shipped. The observation report keeps its
 `nc25ol-spectrum-observation/v1` format string; its `facts` gained per-layer
 results with per-connection byte counts and digests, and partial launches now
 carry per-layer `VERIFIED`/`REFUSED`/`NOT_MEASURED` results instead of empty

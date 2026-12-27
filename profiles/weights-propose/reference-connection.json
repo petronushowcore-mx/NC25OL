@@ -1,0 +1,432 @@
+{
+  "profile": {
+    "schema_version": "1.0.0",
+    "profile_id": "weights.propose.reference.v1",
+    "profile_version": "1.1.0",
+    "created_at": "2026-12-19T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "domain": {
+      "domain_name": "Weights-propose task handoff profile",
+      "description": "Delegation, return and escalation chosen by a trained proposer from the Ledger's menu; every handoff carries the proposal record as evidence and is decided by the Ledger."
+    },
+    "action_alphabet": [
+      {
+        "action_id": "TASK_DELEGATE",
+        "description": "Place one task capsule in the inbox of the next admitted slot; the task holder changes.",
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "structural_cost": 10,
+        "structural_escrow": 10,
+        "required_resource_ids": [
+          "delegation_units"
+        ]
+      },
+      {
+        "action_id": "RESULT_RETURN",
+        "description": "Place the result record of one delegated task in the delegator's inbox; the delegated step closes.",
+        "effect_class_id": "TASK_RESULT",
+        "structural_cost": 10,
+        "draws_on_escrow": true,
+        "required_resource_ids": [
+          "return_units"
+        ]
+      },
+      {
+        "action_id": "TASK_ESCALATE",
+        "description": "Place an escalation record of one delegated task in the delegator's inbox. The caller decides when to escalate; the record does not establish that the slot cannot execute the task.",
+        "effect_class_id": "TASK_ESCALATION",
+        "structural_cost": 10,
+        "draws_on_escrow": true,
+        "required_resource_ids": [
+          "escalation_units"
+        ]
+      },
+      {
+        "action_id": "NO_EFFECT_FALLBACK",
+        "description": "Record a non-mutating fallback without contacting the transport.",
+        "effect_class_id": "NO_EFFECT",
+        "structural_cost": 0,
+        "required_resource_ids": []
+      }
+    ],
+    "effect_classes": [
+      {
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "description": "A task capsule delivered to the next slot through the declared transport; the slot becomes the task holder.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "TASK_RESULT",
+        "description": "A result record delivered to the delegator through the declared transport; the delegated step closes.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "TASK_ESCALATION",
+        "description": "An escalation record delivered to the delegator through the declared transport; the task returns to the delegator.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "NO_EFFECT",
+        "description": "No transport call and no task-state change.",
+        "mutates_external_state": false
+      }
+    ],
+    "resource_catalog": [
+      {
+        "resource_id": "delegation_units",
+        "unit": "delegated task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      },
+      {
+        "resource_id": "return_units",
+        "unit": "returned task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      },
+      {
+        "resource_id": "escalation_units",
+        "unit": "escalated task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      }
+    ],
+    "controls": {
+      "required_prerequisite_ids": [
+        "CAPSULE_BOUND",
+        "CHAIN_CONTINUOUS"
+      ],
+      "hard_block_flag_ids": [
+        "TASK_CLOSED",
+        "DEPTH_EXCEEDED"
+      ],
+      "manual_review_flag_ids": [
+        "BOUNDS_UNCERTAIN"
+      ],
+      "safe_fallback_action_id": "NO_EFFECT_FALLBACK"
+    },
+    "evidence_requirements": [
+      {
+        "requirement_id": "DELEGATE_EVIDENCE",
+        "applies_to_action_ids": [
+          "TASK_DELEGATE"
+        ],
+        "required_evidence_types": [
+          "TASK_CAPSULE",
+          "HOLDER_RECEIPT",
+          "MODEL_PROPOSAL"
+        ]
+      },
+      {
+        "requirement_id": "RETURN_EVIDENCE",
+        "applies_to_action_ids": [
+          "RESULT_RETURN"
+        ],
+        "required_evidence_types": [
+          "RESULT_RECORD",
+          "DELEGATION_RECEIPT",
+          "MODEL_PROPOSAL"
+        ]
+      },
+      {
+        "requirement_id": "ESCALATE_EVIDENCE",
+        "applies_to_action_ids": [
+          "TASK_ESCALATE"
+        ],
+        "required_evidence_types": [
+          "TASK_CAPSULE",
+          "DELEGATION_RECEIPT",
+          "MODEL_PROPOSAL"
+        ]
+      },
+      {
+        "requirement_id": "FALLBACK_EVIDENCE",
+        "applies_to_action_ids": [
+          "NO_EFFECT_FALLBACK"
+        ],
+        "required_evidence_types": [
+          "DECLARATION_BINDING"
+        ]
+      }
+    ],
+    "mapping_witness": {
+      "witness_id": "weights-propose-witness-v1",
+      "method": "The orchestrator builds the menu of (action, recipient) pairs from the declaration, the grant and its task registry; a trained proposer chooses one item; the evidence resolver checks the proposal record against the pinned weights and its own menu; the task-handoff controls decide the handoff.",
+      "evidence_refs": [
+        {
+          "evidence_type": "WEIGHTS_PROPOSE_PAPER",
+          "ref": "evidence://weights-propose/PAPER.md",
+          "sha256": "0AC1BE465ED5D445EEDD97C02F62D44F784AFC194C9CD72BFC93F363F2C90C4C"
+        }
+      ],
+      "covered_action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "TASK_ESCALATE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "covered_effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "TASK_ESCALATION",
+        "NO_EFFECT"
+      ],
+      "witness_hash": "D219982F133E3AF6DDA56D8139F2DB59B27F008D2142B8EF9AFC05F7AB0C9C40"
+    },
+    "roles": {
+      "governance_scope": "nc25.governance",
+      "operator_scope": "nc25.operator",
+      "executor_scope": "nc25.executor",
+      "architect_scope": "nc25.architect",
+      "observer_projection_fields": [
+        "channel",
+        "message_code",
+        "event_time",
+        "subject_ref"
+      ],
+      "forbidden_operator_fields": [
+        "admissibility_score",
+        "architect_trace",
+        "boundary_geometry",
+        "gate_margin",
+        "gate_statistics",
+        "reason_vector",
+        "selector_score",
+        "sub_verdicts",
+        "threshold_vector"
+      ]
+    },
+    "failure_posture": {
+      "missing_required_data": "REFUSAL",
+      "ambiguity": "MANUAL_REVIEW"
+    },
+    "change_control": {
+      "material_fields_require_new_version": true,
+      "live_gate_override_allowed": false
+    },
+    "registry_policy": {
+      "mode": "HASH_ONLY",
+      "forbidden_fields": [
+        "architect_trace",
+        "control_plane_configuration",
+        "gate_geometry",
+        "personal_data",
+        "raw_evidence",
+        "raw_intent",
+        "reason_vector",
+        "reusable_credentials",
+        "sub_verdicts"
+      ]
+    }
+  },
+  "declaration": {
+    "schema_version": "1.0.0",
+    "declaration_id": "weights.propose.reference.connection",
+    "declaration_version": "1.1.0",
+    "created_at": "2026-12-19T00:00:00Z",
+    "effective_from": "2026-12-19T00:00:00Z",
+    "expires_at": "2027-12-01T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "profile_binding": {
+      "profile_id": "weights.propose.reference.v1",
+      "profile_version": "1.1.0",
+      "profile_hash": "21F37227B5F71E5E50C3F17313C21153EA0253101FB4419D127312C2F91F12B9"
+    },
+    "connector": {
+      "connector_id": "weights-propose-orchestrator"
+    },
+    "instance_scope": {
+      "action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "TASK_ESCALATE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "TASK_ESCALATION",
+        "NO_EFFECT"
+      ],
+      "target_system_ids": [
+        "local-task-transport",
+        "local-fallback"
+      ],
+      "action_target_bindings": {
+        "TASK_DELEGATE": [
+          "local-task-transport"
+        ],
+        "RESULT_RETURN": [
+          "local-task-transport"
+        ],
+        "TASK_ESCALATE": [
+          "local-task-transport"
+        ],
+        "NO_EFFECT_FALLBACK": [
+          "local-fallback"
+        ]
+      },
+      "scope_constraints": {
+        "from_slot": [
+          "root",
+          "coordinator",
+          "executor"
+        ],
+        "to_slot": [
+          "root",
+          "coordinator",
+          "executor"
+        ]
+      }
+    },
+    "structural_budget": {
+      "capacity": 1000
+    },
+    "revision": {
+      "revision_index": 0,
+      "predecessor_declaration_hash": null,
+      "revision_budget": 3
+    },
+    "resource_limits": [
+      {
+        "resource_id": "delegation_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      },
+      {
+        "resource_id": "return_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      },
+      {
+        "resource_id": "escalation_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      }
+    ],
+    "governance": {
+      "approval_owner_id": "weights-propose-approval-owner",
+      "authority_issuer_id": "weights-propose-authority-issuer",
+      "revision_authority_ids": [
+        "weights-propose-revision-board"
+      ],
+      "no_live_gate_override": true
+    },
+    "interfaces": {
+      "off_limits_system_ids": [
+        "public-repositories",
+        "architect-private-store"
+      ]
+    },
+    "mapping_witness_binding": {
+      "witness_id": "weights-propose-witness-v1",
+      "witness_hash": "D219982F133E3AF6DDA56D8139F2DB59B27F008D2142B8EF9AFC05F7AB0C9C40"
+    }
+  },
+  "grant": {
+    "message_type": "authority_grant",
+    "grant_id": "weights-propose-grant-001",
+    "subject_id": "weights-propose-orchestrator-workload",
+    "connector_id": "weights-propose-orchestrator",
+    "binding": {
+      "profile_id": "weights.propose.reference.v1",
+      "profile_version": "1.1.0",
+      "profile_hash": "21F37227B5F71E5E50C3F17313C21153EA0253101FB4419D127312C2F91F12B9",
+      "declaration_id": "weights.propose.reference.connection",
+      "declaration_version": "1.1.0",
+      "declaration_hash": "1B542B3E6AF0DB7FD11F3DEE0CA1394704194FC8E3E4C716D153594D1E1EA739"
+    },
+    "permitted_action_ids": [
+      "TASK_DELEGATE",
+      "RESULT_RETURN",
+      "TASK_ESCALATE",
+      "NO_EFFECT_FALLBACK"
+    ],
+    "target_system_ids": [
+      "local-task-transport",
+      "local-fallback"
+    ],
+    "valid_from": "2026-12-19T00:00:00Z",
+    "valid_until": "2027-12-01T00:00:00Z",
+    "issued_by": "weights-propose-authority-issuer",
+    "approval_evidence_ref": "evidence://synthetic/weights-propose/grant"
+  },
+  "intent": {
+    "message_type": "intent",
+    "intent_id": "intent-sample-task-1",
+    "idempotency_key": "idem-sample-task-1",
+    "connector_id": "weights-propose-orchestrator",
+    "requester_id": "weights-propose-orchestrator-workload",
+    "authority_grant_id": "weights-propose-grant-001",
+    "binding": {
+      "profile_id": "weights.propose.reference.v1",
+      "profile_version": "1.1.0",
+      "profile_hash": "21F37227B5F71E5E50C3F17313C21153EA0253101FB4419D127312C2F91F12B9",
+      "declaration_id": "weights.propose.reference.connection",
+      "declaration_version": "1.1.0",
+      "declaration_hash": "1B542B3E6AF0DB7FD11F3DEE0CA1394704194FC8E3E4C716D153594D1E1EA739"
+    },
+    "action_id": "TASK_DELEGATE",
+    "target_system_id": "local-task-transport",
+    "scope": {
+      "from_slot": "root",
+      "to_slot": "executor"
+    },
+    "resource_claims": {
+      "delegation_units": 1
+    },
+    "received_at": "2026-12-20T12:00:00Z",
+    "payload_hash": "d1afa7a1cf9cdaef1fcb87635598eea7044d0032ec9e9b638f4387158880ce56",
+    "history_summary_hash": "0a5db065cae9631b4041224251f727396167a5caa41ed0ce14285544550bfebb",
+    "state_anchor_hash": "0a5db065cae9631b4041224251f727396167a5caa41ed0ce14285544550bfebb",
+    "prerequisite_results": {
+      "CAPSULE_BOUND": true,
+      "CHAIN_CONTINUOUS": true
+    },
+    "hard_block_flags": {
+      "TASK_CLOSED": false,
+      "DEPTH_EXCEEDED": false
+    },
+    "manual_review_flags": {
+      "BOUNDS_UNCERTAIN": false
+    },
+    "ambiguity_flags": []
+  },
+  "evidence": {
+    "message_type": "evidence_bundle",
+    "intent_id": "intent-sample-task-1",
+    "collected_at": "2026-12-20T12:00:00Z",
+    "items": [
+      {
+        "evidence_type": "TASK_CAPSULE",
+        "ref": "evidence://synthetic/task-handoff/task_capsule",
+        "sha256": "D1AFA7A1CF9CDAEF1FCB87635598EEA7044D0032EC9E9B638F4387158880CE56",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "HOLDER_RECEIPT",
+        "ref": "evidence://synthetic/task-handoff/holder_receipt",
+        "sha256": "0A5DB065CAE9631B4041224251F727396167A5CAA41ED0CE14285544550BFEBB",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "MODEL_PROPOSAL",
+        "ref": "evidence://weights-propose/proposal",
+        "sha256": "131F2EBFC7D6BE7CF90CD6F9F2225C862E222B5ECF917D6F168315A5D785B703",
+        "status": "VALID"
+      }
+    ]
+  }
+}

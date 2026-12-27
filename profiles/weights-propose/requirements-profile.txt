@@ -1,0 +1,2 @@
+# The profile needs no package beyond the package's requirements-lock.txt. Its inference and its safetensors
+# reader use only the Python standard library; the Ledger SDK it runs on uses the locked packages.

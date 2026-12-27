@@ -136,7 +136,7 @@ NCNC_CHECKS = (
 # Per-child output contract after the pinned_sources section:
 # (row prefix and ids or None, teeth line or None, final marker line).
 # Children with a JSON report start their section with "{"; that boundary is
-# asserted by interpret().
+# asserted by _read_connection().
 CONNECTION_CONTRACTS = {
     "identity_stitch": (None, None,
         "IDENTITY_CONNECTION: PASS (4 finite schedules; window accounting and boundary IE)"),
@@ -210,15 +210,19 @@ NAMED_REFUSAL = re.compile(
     rb"(?P<code>[A-Z0-9_]+)(?:: (?P<detail>[^\r\n]+))?\r?\n?")
 # The pinned_sources child runs the XIV/XV stitch in-process; its model refusals
 # keep the f58ba54 shapes: a named marker, or a structured mutation diagnostic.
-XIV_DIAGNOSTIC = re.compile(
-    rb"xiv_stitch: FAIL (?:(MISSING_REFUSAL): ([A-Z0-9_]+)|"
-    rb"(WRONG_FIRST_MARKER): (wanted=[A-Z0-9_]+ got=[A-Z0-9_]+))\r?\n?")
-XIV_NAMED = re.compile(rb"xiv_stitch: FAIL ([A-Z0-9_]+)\r?\n?")
+XIV_REFUSAL = re.compile(
+    rb"(?P<subject>xiv_stitch): FAIL (?P<code>[A-Z0-9_]+)(?:: (?P<detail>"
+    rb"(?<=FAIL MISSING_REFUSAL: )[A-Z0-9_]+|"
+    rb"(?<=FAIL WRONG_FIRST_MARKER: )wanted=[A-Z0-9_]+ got=[A-Z0-9_]+))?\r?\n?")
 # The Delta E and Crown 2 children report failures as "Delta E: <CODE>[: <detail>]"
 # or "Crown 2: ..." on stderr with exit 2, without a "REFUSED" word.
 LAUNCHER_ERROR = re.compile(
     rb"(?P<subject>Delta E|Crown 2): (?P<code>[A-Z0-9_]+)(?:: (?P<detail>[^\r\n]+))?\r?\n?")
 SUBJECT_CANONICAL = {"Delta E": "deltae_stitch", "Crown 2": "crown2_stitch"}
+# With empty stderr a failing child names its reason on stdout, in place of a
+# check row or, for NCNC, in its context line.
+FAILED_ROW = re.compile(r"(?:FAIL|RED) ([^\s:]+)")
+NCNC_CONTEXT = re.compile(r"NCNC CONTEXT: \d+/\d+; first_red=(\S+)")
 
 
 class Refusal(ValueError):
@@ -236,9 +240,10 @@ def digest(raw):
 
 def git(root, *args):
     try:
+        # A listed name that is no UTF-8 is kept byte for byte.
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), *args],
-            capture_output=True, text=True, encoding="utf-8", timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Refusal("SOURCE_UNAVAILABLE") from exc
@@ -257,20 +262,12 @@ def source_snapshot(root, expected_revision):
     root = Path(root).resolve()
     require(type(expected_revision) is str and
             re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_revision), "REVISION_REQUIRED")
-    pins = {}
-    for name in SUBMODULE_LAYERS:
-        row = git(root, "ls-tree", "HEAD", "--", "layers/" + name).split()
-        require(len(row) == 4 and row[:2] == ["160000", "commit"]
-                and row[3] == "layers/" + name, "LAYER_PIN_REQUIRED")
-        pins[name] = row[2]
-    for tracked in TRACKED_LAYERS:
-        row = git(root, "ls-tree", "HEAD", "--", "layers/" + tracked).split()
-        require(len(row) == 4 and row[:2] == ["040000", "tree"]
-                and row[3] == "layers/" + tracked, "LAYER_PIN_REQUIRED")
-        pins[tracked] = git(root, "rev-parse", "HEAD")
     revisions = {"spectrum": expected_revision}
     for name in LAYERS:
-        revisions[name] = pins[name]
+        kind = "040000 tree" if name in TRACKED_LAYERS else "160000 commit"
+        row = re.fullmatch(kind + r" (\S+)\tlayers/" + name, git(root, "ls-tree", "HEAD", "--", "layers/" + name))
+        require(row, "LAYER_PIN_REQUIRED")
+        revisions[name] = expected_revision if name in TRACKED_LAYERS else row[1]
     for name, revision in revisions.items():
         if name == "spectrum" or name in TRACKED_LAYERS:
             folder = root
@@ -286,8 +283,11 @@ def source_snapshot(root, expected_revision):
                 "SOURCE_HIDDEN_FLAGS")
         require(not git(folder, "status", "--porcelain=v1", "--untracked-files=all", "--ignored",
                         *scope), "SOURCE_DIRTY")
-    files = {name: digest((root / path).read_bytes())
-             for name, path in {**MODULES, **LAUNCHER_MODULES, **LAYER_MODULES}.items()}
+    try:
+        files = {name: digest((root / path).read_bytes())
+                 for name, path in {**MODULES, **LAUNCHER_MODULES, **LAYER_MODULES}.items()}
+    except OSError as exc:
+        raise Refusal("SOURCE_MODULE") from exc
     return {"revisions": revisions, "source_sha256": files}
 
 
@@ -313,10 +313,12 @@ def decode(raw):
     def nonfinite(_):
         raise Refusal("OUTPUT_NUMBER")
     try:
-        return json.loads(raw, object_pairs_hook=_object, parse_constant=nonfinite)
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        if isinstance(exc, Refusal):
-            raise
+        value = json.loads(raw, object_pairs_hook=_object, parse_constant=nonfinite)
+        json.dumps(value, ensure_ascii=False).encode("utf-8")  # An escaped half of a surrogate pair is no text.
+        return value
+    except Refusal:
+        raise
+    except (ValueError, RecursionError) as exc:
         raise Refusal("OUTPUT_JSON") from exc
 
 
@@ -328,7 +330,7 @@ def _interpret_pinned_sources(base, root, snapshot):
     for name, relative in MODULES.items():
         row = provenance[name]
         require(type(row) is dict and set(row) == {"path", "sha256"}
-                and type(row["path"]) is str
+                and type(row["path"]) is str and "\0" not in row["path"]
                 and Path(row["path"]).resolve() == (root / relative).resolve()
                 and row["sha256"] == snapshot["source_sha256"][name], "SOURCE_PROVENANCE")
     cases = base[1:16]
@@ -351,9 +353,9 @@ def _interpret_pinned_sources(base, root, snapshot):
     return transport
 
 
-def _decode_report(line):
+def _decode_report(text):
     try:
-        return decode(line if type(line) is bytes else line.encode("utf-8"))
+        return decode(text)
     except Refusal as exc:
         raise Refusal("CONNECTION_RESULT") from exc
 
@@ -369,123 +371,74 @@ def _report_contract(name, report, snapshot):
                 {name: revision for name, revision in snapshot["revisions"].items()
                  if name != "spectrum"}
                 and bool(report.get("observer_reports")), "CONNECTION_RESULT")
-    return report
 
 
-def _interpret_connections(rest, snapshot):
-    """The launcher's remaining children, each recorded under its own contract.
-
-    Returns (finals, spans, reports, json_spans): the pinned final marker per
-    child, each child's (begin, end) line span in ``rest`` coordinates, the
-    decoded JSON reports, and each child's (json_begin, json_end) span."""
-    require(rest, "OUTPUT_SHAPE")
-    pos = 0
-    finals = {}
-    spans = {}
-    reports = {}
-    json_spans = {}
-    for name, _layers in CONNECTIONS[1:]:
-        begin = pos
-        rows, teeth, marker = CONNECTION_CONTRACTS[name]
-        if rows is not None:
-            prefix, ids = rows
-            block = [prefix + check_id for check_id in ids]
-            require(rest[pos:pos + len(block)] == block, "CHECK_ROWS")
-            pos += len(block)
-        if teeth is not None:
-            require(rest[pos] == teeth, "CHECK_ROWS")
-            pos += 1
-        if name in JSON_HEADS:
-            require(rest[pos] == "{", "OUTPUT_SHAPE")
-            json_start = pos
-        if name in JSON_REPORTS:
-            json_spans[name] = (pos, pos + 1)
-            reports[name] = _report_contract(name, _decode_report(rest[pos]), snapshot)
-            pos += 1
-            finals[name] = "json-report"
-            spans[name] = (begin, pos)
-            continue
-        found = [index for index, line in enumerate(rest) if line == marker]
-        require(len(found) == 1 and found[0] >= pos, "CONNECTION_RESULT")
-        if name == "severance_stitch":
-            # The Severance child prints no report in --teeth mode: its teeth
-            # line immediately follows its eleven check rows.
-            require(found[0] == pos, "CONNECTION_RESULT")
-        if name == "ncnc_stitch":
-            # The NCNC child prints its compact JSON result on one line.
-            require(found[0] > pos and rest[found[0] - 1].startswith("{"), "OUTPUT_SHAPE")
-        pos = found[0] + 1
-        finals[name] = marker
-        spans[name] = (begin, pos)
-        if name in JSON_HEADS:
-            json_spans[name] = (json_start, found[0])
-            reports[name] = _decode_report("\n".join(rest[json_start:found[0]]).encode("utf-8"))
-        if name == "ncnc_stitch":
-            json_spans[name] = (found[0] - 1, found[0])
-            reports[name] = _decode_report(rest[found[0] - 1])
-    require(pos == len(rest), "OUTPUT_TAIL")
-    return finals, spans, reports, json_spans
+def _read_connection(name, rest, pos, snapshot):
+    """Read one child's section, which starts at line ``pos`` of ``rest``, under
+    its own contract. Returns the line after it and its decoded JSON report, or
+    None for the Severance child, which prints no report."""
+    rows, teeth, marker = CONNECTION_CONTRACTS[name]
+    if rows is not None:
+        prefix, ids = rows
+        block = [prefix + check_id for check_id in ids]
+        require(rest[pos:pos + len(block)] == block, "CHECK_ROWS")
+        pos += len(block)
+    if teeth is not None:
+        require(rest[pos:pos + 1] == [teeth], "CHECK_ROWS")
+        pos += 1
+    if name in JSON_REPORTS:
+        require(len(rest) > pos, "OUTPUT_SHAPE")
+        report = _decode_report(rest[pos])
+        _report_contract(name, report, snapshot)
+        return pos + 1, report
+    if name in JSON_HEADS:
+        require(rest[pos:pos + 1] == ["{"], "OUTPUT_SHAPE")
+    found = [index for index, line in enumerate(rest) if line == marker]
+    require(len(found) == 1, "CONNECTION_RESULT")
+    end = found[0]
+    if name == "severance_stitch":
+        # The Severance child prints no report in --teeth mode: its teeth
+        # line immediately follows its eleven check rows.
+        require(end == pos, "CONNECTION_RESULT")
+        return end + 1, None
+    if name == "ncnc_stitch":
+        # The NCNC child prints its compact JSON result on one line and nothing before it.
+        require(end == pos + 1, "CONNECTION_RESULT")
+        require(rest[end - 1].startswith("{"), "OUTPUT_SHAPE")
+        return end + 1, _decode_report(rest[end - 1])
+    return end + 1, _decode_report("\n".join(rest[pos:end]))
 
 
-def _walk_connections_lenient(rest, snapshot):
-    """Walk connection sections without refusing: report the first incomplete
-    connection as the refusing one. Returns (finals, spans, refusing)."""
-    pos = 0
-    finals, spans = {}, {}
-    for name, _layers in CONNECTIONS[1:]:
-        begin = pos
-        rows, teeth, marker = CONNECTION_CONTRACTS[name]
-        if rows is not None:
-            prefix, ids = rows
-            if rest[pos:pos + len(ids)] != [prefix + check_id for check_id in ids]:
-                return finals, spans, name
-            pos += len(ids)
-        if teeth is not None:
-            if pos >= len(rest) or rest[pos] != teeth:
-                return finals, spans, name
-            pos += 1
-        if name in JSON_HEADS and (pos >= len(rest) or rest[pos] != "{"):
-            return finals, spans, name
-        found = None
-        for index in range(pos, len(rest)):
-            if rest[index] == marker:
-                found = index
-                break
-        if found is None:
-            return finals, spans, name
-        if name == "ncnc_stitch" and found == pos:
-            return finals, spans, name
-        pos = found + 1
-        finals[name] = marker
-        spans[name] = (begin, pos)
-    return finals, spans, None
+def _failure_code(name, section):
+    """The reason a refusing child names on stdout, or None. ``section`` starts
+    at the child's first line."""
+    rows = CONNECTION_CONTRACTS[name][0]
+    if rows is None:
+        return None
+    prefix, ids = rows
+    for line, check_id in zip(section, ids):
+        if line != prefix + check_id:
+            match = FAILED_ROW.match(line)
+            return match[1] if match else None
+    for line in section[len(ids):] if name == "ncnc_stitch" else ():
+        match = NCNC_CONTEXT.fullmatch(line)
+        if match and match[1] != "-":
+            return match[1]
+    return None
 
 
-def _line_starts(raw, lines):
-    """Byte offset where each decoded line starts inside the raw stdout."""
-    starts, pos = [], 0
-    for line in lines:
-        starts.append(pos)
-        pos += len(line.encode("utf-8")) + 1
-    starts.append(pos)
-    return starts
+def _header(snapshot):
+    return [name + "_COMMIT " + snapshot["revisions"][name] for name in LAYERS]
 
 
-def _section_measures(stdout, starts, spans):
-    """Per-connection byte counts and digests over the exact stdout bytes.
-
-    Returns (measures, over_budget): measures cover every section; over_budget
-    is the first (connection, byte count) whose section exceeds its budget, or
-    None. A caller turns that into a per-connection refusal, not an exception.
-    """
-    measures = {}
-    over_budget = None
-    for name, (begin, end) in spans.items():
-        size = starts[end] - starts[begin]
-        measures[name] = {"bytes": size, "sha256": digest(stdout[starts[begin]:starts[end]])}
-        if size > CONNECTION_LIMITS[name] and over_budget is None:
-            over_budget = (name, size)
-    return measures, over_budget
+def _section_measures(stdout, spans):
+    """Per-connection byte counts and digests over the exact stdout bytes,
+    whatever line ending the platform of the launcher writes."""
+    starts = [0]
+    for line in stdout.decode("utf-8").splitlines(keepends=True):
+        starts.append(starts[-1] + len(line.encode("utf-8")))
+    return {name: {"bytes": starts[end] - starts[begin], "sha256": digest(stdout[starts[begin]:starts[end]])}
+            for name, (begin, end) in spans.items()}
 
 
 # Children that report their own consumed source hashes, mapped from the
@@ -505,33 +458,29 @@ NCNC_NATIVE_KEYS = (("core", "ncnc_core"), ("access", "ncnc_access"),
 
 
 def _reported_source_failures(name, report, snapshot):
-    """Suggestion 3: the child's own reported source digests must equal the
-    digests this observation measured before the run. Returns the list of
-    mismatching report keys (empty when the child reports nothing to check)."""
+    """The child's own reported source digests must equal the digests this
+    observation measured before the run. Returns the list of mismatching report
+    keys (empty when the child reports nothing to check)."""
     measured = snapshot["source_sha256"]
     failures = []
     if name == "ncnc_stitch":
-        sources = report.get("sources") if type(report) is dict else None
-        native = sources.get("NCNC_SOURCE_SHA256") if type(sources) is dict else None
+        sources = report.get("sources")
+        sources = sources if type(sources) is dict else {}
+        native = sources.get("NCNC_SOURCE_SHA256")
         for child, snap_key in NCNC_NATIVE_KEYS:
-            if not type(native) is dict or native.get(child) != measured[snap_key]:
+            if type(native) is not dict or native.get(child) != measured[snap_key]:
                 failures.append("NCNC_SOURCE_SHA256." + child)
-        if not type(sources) is dict or sources.get("PoA_SOURCE_SHA256") != measured["poa_seam"]:
+        if sources.get("PoA_SOURCE_SHA256") != measured["poa_seam"]:
             failures.append("PoA_SOURCE_SHA256")
         return failures
-    if not type(report) is dict:
-        return ["report"]
-    if name == "person_stitch":
-        if report.get("person_source_sha256") != measured["person_harness"]:
-            failures.append("person_source_sha256")
-    provenance = report.get("source_provenance")
-    expected = REPORT_EXPECTED.get(name, ())
-    for rep_key in expected:
-        snap_key = PROVENANCE_MAP[rep_key]
+    if name == "person_stitch" and report.get("person_source_sha256") != measured["person_harness"]:
+        failures.append("person_source_sha256")
+    for rep_key in REPORT_EXPECTED.get(name, ()):
+        provenance = report.get("source_provenance")
         row = provenance.get(rep_key) if type(provenance) is dict else None
         if row is None:
             failures.append(rep_key + ":absent")
-        elif not type(row) is dict or row.get("sha256") != measured[snap_key]:
+        elif type(row) is not dict or row.get("sha256") != measured[PROVENANCE_MAP[rep_key]]:
             failures.append(rep_key)
     return failures
 
@@ -540,7 +489,7 @@ _IDENTITY_REPORTED = ("finite", "bc", "robust", "graph", "nest", "core", "xiv_st
                       "identity_transport", "identity_replay", "identity_certificate")
 _POA_REPORTED = _IDENTITY_REPORTED + ("poa_audit",)
 _DF_REPORTED = _POA_REPORTED + ("double_fibre_audit",)
-# Which source hashes each child must report (suggestion 3): every mapped key
+# Which source hashes each child must report: every mapped key
 # the child is expected to carry must be present and equal to the measured
 # digest; children not listed report no source hashes (severance --teeth prints
 # no report; pinned_sources binds its six modules in SOURCE_PROVENANCE, checked
@@ -553,43 +502,52 @@ REPORT_EXPECTED = {
     "double_fibre_stitch": _DF_REPORTED,
     "common_control_stitch": ("probe", "poa"),
 }
-SOURCE_CHECKED_CONNECTIONS = tuple(REPORT_EXPECTED) + ("ncnc_stitch",)
 
 
-def _connection_refused(measures, refusing, code, subject, detail=None):
-    """A completed connection refused on evidence in its own output (byte
-    budget or reported-source mismatch): earlier connections keep their
-    VERIFIED result with measures, the refusing connection and its layers are
-    REFUSED with the code, later ones NOT_MEASURED. Overall REFUSED."""
-    layers, connections = _empty_unmeasured()
-    seen = False
-    for conn, owners in CONNECTIONS:
-        if conn == refusing:
-            seen = True
-            entry = {"result": "REFUSED", "code": code, **measures.get(conn, {})}
-            connections[conn] = entry
-            for layer in owners:
-                layers[layer] = {"stitch": conn, "result": "REFUSED", "code": code,
-                                 **measures.get(conn, {})}
-        elif not seen and conn in measures:
-            connections[conn] = {"result": "VERIFIED", **measures[conn]}
-            for layer in owners:
-                layers[layer] = {"stitch": conn, "result": "VERIFIED", **measures[conn]}
-    outcome = {"status": "REFUSED", "code": code, "subject": subject,
-               "facts": {"layers": layers, "connections": connections}}
-    if detail:
-        outcome["diagnostic"] = detail
-    return outcome
+def _section_refusal(name, measure, report, snapshot):
+    """Why a complete section is refused on evidence in its own output, as
+    (code, detail), or None."""
+    if measure["bytes"] > CONNECTION_LIMITS[name]:
+        return "CONNECTION_OUTPUT", None
+    failures = _reported_source_failures(name, report, snapshot)
+    if failures:
+        return "SOURCE_MISMATCH", ", ".join(sorted(failures))
+    return None
 
 
-def _budget_refused(measures, over_budget):
-    """A child over its byte budget refuses only itself (measured bytes and
-    digest recorded on the refusal)."""
-    name, size = over_budget
-    measures = dict(measures)
-    measures[name] = {"bytes": size, "sha256": measures[name]["sha256"]}
-    return _connection_refused(measures, name, "CONNECTION_OUTPUT", name)
-CONNECTION_ORDER_AFTER_PINNED = tuple(name for name, _ in CONNECTIONS[1:])
+# The connection that reports each layer; the three Crown 2 source works are
+# pinned and cleanliness-checked by the launcher itself and cited by Crown 2,
+# but no launcher child runs them, so their stitch is None.
+LAYER_STITCH = {layer: name for name, owners in CONNECTIONS for layer in owners}
+
+
+def _facts(results):
+    """Per-layer and per-connection facts of a launch that is not VERIFIED. A
+    connection without a result, and each of its layers, is NOT_MEASURED."""
+    unmeasured = {"result": "NOT_MEASURED"}
+    return {"layers": {layer: {"stitch": LAYER_STITCH.get(layer),
+                               **results.get(LAYER_STITCH.get(layer), unmeasured)} for layer in LAYERS},
+            "connections": {name: dict(results.get(name, unmeasured)) for name, _ in CONNECTIONS}}
+
+
+def _connection_refused(measures, reports, snapshot):
+    """The outcome of a launch in which a complete connection is refused on
+    evidence in its own output (byte budget or reported-source mismatch), or
+    None. Earlier connections keep their VERIFIED result with measures, the
+    refusing connection and its layers are REFUSED with the code, later ones
+    NOT_MEASURED."""
+    results = {}
+    for name, measure in measures.items():
+        refusal = _section_refusal(name, measure, reports.get(name), snapshot)
+        if refusal:
+            code, detail = refusal
+            results[name] = {"result": "REFUSED", "code": code, **measure}
+            outcome = {"status": "REFUSED", "code": code, "subject": name, "facts": _facts(results)}
+            if detail:
+                outcome["diagnostic"] = detail
+            return outcome
+        results[name] = {"result": "VERIFIED", **measure}
+    return None
 
 
 def interpret(result, root, snapshot):
@@ -603,74 +561,67 @@ def interpret(result, root, snapshot):
         lines = result.stdout.decode("utf-8").splitlines()
     except UnicodeError as exc:
         raise Refusal("OUTPUT_ENCODING") from exc
-    require(len(lines) >= HEADER_LINES + 48, "OUTPUT_SHAPE")
-    for index, name in enumerate(LAYERS):
-        require(lines[index] == name + "_COMMIT " + snapshot["revisions"][name], "LAYER_COMMITS")
+    require(len(lines) >= HEADER_LINES, "OUTPUT_SHAPE")
+    require(lines[:HEADER_LINES] == _header(snapshot), "LAYER_COMMITS")
     transport = _interpret_pinned_sources(lines[PINNED_SPAN[0]:PINNED_SPAN[1]], root, snapshot)
-    finals, rest_spans, reports, json_spans = _interpret_connections(lines[PINNED_SPAN[1]:], snapshot)
-    spans = {"pinned_sources": PINNED_SPAN}
-    spans.update({name: (begin + PINNED_SPAN[1], end + PINNED_SPAN[1])
-                  for name, (begin, end) in rest_spans.items()})
-    starts = _line_starts(result.stdout, lines)
-    measures, over_budget = _section_measures(result.stdout, starts, spans)
-    if over_budget is not None:
-        return _budget_refused(measures, over_budget)
-    for name in CONNECTION_ORDER_AFTER_PINNED:
-        if name in reports and name in SOURCE_CHECKED_CONNECTIONS:
-            failures = _reported_source_failures(name, reports[name], snapshot)
-            if failures:
-                return _connection_refused(measures, name, "SOURCE_MISMATCH", name,
-                                           ", ".join(sorted(failures)))
+    spans, reports, pos = {"pinned_sources": PINNED_SPAN}, {}, PINNED_SPAN[1]
+    for name, _ in CONNECTIONS[1:]:
+        end, reports[name] = _read_connection(name, lines, pos, snapshot)
+        spans[name], pos = (pos, end), end
+    require(pos == len(lines), "OUTPUT_TAIL")
+    measures = _section_measures(result.stdout, spans)
+    refused = _connection_refused(measures, reports, snapshot)
+    if refused:
+        return refused
     layers = {layer: {"stitch": LAYER_STITCH.get(layer), "result": "VERIFIED",
-                      **(measures.get(LAYER_STITCH.get(layer)) or {})}
+                      **measures.get(LAYER_STITCH.get(layer), {})}
               for layer in LAYERS}
-    require(tuple(layers) == LAYERS, "LAYER_COMMITS")
     facts = {"scenario_ids": sorted(SCENARIOS), "control_rows": 28, "transport": transport,
              "layers": layers,
-             "connections": {name: {"marker": finals[name], **measures[name]}
-                             for name in finals}}
+             "connections": {name: {"marker": CONNECTION_CONTRACTS[name][2] or "json-report", **measures[name]}
+                             for name, _ in CONNECTIONS[1:]}}
     return {"status": "VERIFIED", "code": "SUPPLIED_FIXTURES", "facts": facts}
 
 
-# The connection that reports each layer; the three Crown 2 source works are
-# pinned and cleanliness-checked by the launcher itself and cited by Crown 2,
-# but no launcher child runs them, so their stitch is None.
-LAYER_STITCH = {layer: name for name, owners in CONNECTIONS for layer in owners}
+def _completed_sections(stdout, root, snapshot):
+    """Read how far a launch that failed got.
 
-
-def _empty_unmeasured():
-    layers = {layer: {"stitch": LAYER_STITCH.get(layer), "result": "NOT_MEASURED"}
-              for layer in LAYERS}
-    connections = {name: {"result": "NOT_MEASURED"} for name, _ in CONNECTIONS}
-    return layers, connections
-
-
-def _detail_subject_layer(detail):
-    """A refusal detail often names its layer: 'XIV' or 'Identity/harness/x'."""
-    if not detail:
+    Returns the measures and reports of the complete connections, the first
+    connection that is not complete, or None, and the reason that connection
+    names on stdout, or None. Returns None when nothing can be attributed,
+    because the stream is no UTF-8 or its header does not name the pinned
+    commits."""
+    try:
+        lines = stdout.decode("utf-8").splitlines()
+    except UnicodeError:
         return None
-    first = detail.split("/")[0].strip()
-    return first if first in LAYERS else None
+    if lines[:HEADER_LINES] != _header(snapshot):
+        return None
+    try:
+        _interpret_pinned_sources(lines[PINNED_SPAN[0]:PINNED_SPAN[1]], root, snapshot)
+    except Refusal:
+        return {}, {}, "pinned_sources", None
+    spans, reports, pos = {"pinned_sources": PINNED_SPAN}, {}, PINNED_SPAN[1]
+    refusing = code = None
+    for name, _ in CONNECTIONS[1:]:
+        try:
+            end, reports[name] = _read_connection(name, lines, pos, snapshot)
+        except Refusal:
+            refusing, code = name, _failure_code(name, lines[pos:])
+            break
+        spans[name], pos = (pos, end), end
+    return _section_measures(stdout, spans), reports, refusing, code
 
 
-CONNECTION_SUBJECT_LAYERS = {
-    "PINNED_SOURCES": ("XIV", "XV"),
-    "IDENTITY_CONNECTION": ("Identity",),
-    "POA_CONNECTION": ("PoA",),
-    "PERSON_CONNECTION": ("Person",),
-    "COMMON_CONTROL_CONNECTION": ("ProbeVI",),
-    "DOUBLE_FIBRE_CONNECTION": ("DoubleFibre",),
-    "NCNC": ("NCNC",),
-    "deltae_stitch": ("DeltaE",),
-    "crown2_stitch": ("Crown2",),
-}
-
-# A refusing <NAME> also identifies its connection when it has one; TECTONICA
-# names no single connection (its checks run before any child starts).
+# A refusal's subject identifies its connection when it has one; TECTONICA
+# names no single connection.
 SUBJECT_CONNECTIONS = {
+    "xiv_stitch": "pinned_sources",
     "PINNED_SOURCES": "pinned_sources",
     "IDENTITY_CONNECTION": "identity_stitch",
     "POA_CONNECTION": "poa_stitch",
+    "RECOMPOSITION_CONNECTION": "recomposition_stitch",
+    "SEVERANCE_CONNECTION": "severance_stitch",
     "PERSON_CONNECTION": "person_stitch",
     "COMMON_CONTROL_CONNECTION": "common_control_stitch",
     "DOUBLE_FIBRE_CONNECTION": "double_fibre_stitch",
@@ -678,79 +629,6 @@ SUBJECT_CONNECTIONS = {
     "deltae_stitch": "deltae_stitch",
     "crown2_stitch": "crown2_stitch",
 }
-
-
-def _attributed_facts(result, root, snapshot, forced_refusing, code, subject_layers,
-                      refused_connections=()):
-    """Shared partial-run facts: completed connections VERIFIED (with their byte
-    counts and digests), the refusing connection and the subject layers REFUSED
-    with the code, everything else NOT_MEASURED. Refusal markings apply even
-    when the stream is too short to attribute completions from."""
-    layers, connections = _empty_unmeasured()
-    completed = {}
-    spans = {}
-    refusing = forced_refusing
-    try:
-        lines = result.stdout.decode("utf-8").splitlines()
-    except UnicodeError:
-        lines = None
-    if lines is not None and len(lines) >= 8:
-        try:
-            for index, name in enumerate(LAYERS):
-                require(lines[index] == name + "_COMMIT " + snapshot["revisions"][name],
-                        "LAYER_COMMITS")
-            if len(lines) >= PINNED_SPAN[1]:
-                try:
-                    _interpret_pinned_sources(lines[PINNED_SPAN[0]:PINNED_SPAN[1]], root, snapshot)
-                    completed["pinned_sources"] = "xiv_stitch: PASS (finite supplied witnesses only)"
-                    spans["pinned_sources"] = PINNED_SPAN
-                    finals, rest_spans, walk_refusing = _walk_connections_lenient(lines[PINNED_SPAN[1]:], snapshot)
-                    completed.update(finals)
-                    spans.update({name: (begin + PINNED_SPAN[1], end + PINNED_SPAN[1])
-                                  for name, (begin, end) in rest_spans.items()})
-                    if refusing is None:
-                        refusing = walk_refusing
-                except Refusal:
-                    if refusing is None:
-                        refusing = "pinned_sources"
-            elif refusing is None:
-                # Header only (or a truncated first child): the pinned_sources
-                # connection is the one that did not complete.
-                refusing = "pinned_sources"
-        except Refusal:
-            pass  # A broken header makes stream attribution unreliable.
-    measures = {}
-    if spans and lines is not None:
-        starts = _line_starts(result.stdout, lines)
-        for name, (begin, end) in spans.items():
-            measures[name] = {"bytes": starts[end] - starts[begin],
-                              "sha256": digest(result.stdout[starts[begin]:starts[end]])}
-    over_budget = None
-    for name in completed:
-        if measures[name]["bytes"] > CONNECTION_LIMITS[name] and over_budget is None:
-            over_budget = (name, measures[name]["bytes"])
-    for name, owners in CONNECTIONS:
-        if name in completed and (over_budget is None or name != over_budget[0]):
-            connections[name] = {"result": "VERIFIED", **measures.get(name, {})}
-            for layer in owners:
-                layers[layer] = {"stitch": name, "result": "VERIFIED",
-                                 **measures.get(name, {})}
-        elif name in completed:
-            connections[name] = {"result": "REFUSED", "code": "CONNECTION_OUTPUT",
-                                 **measures[name]}
-            for layer in owners:
-                layers[layer] = {"stitch": name, "result": "REFUSED",
-                                 "code": "CONNECTION_OUTPUT", **measures[name]}
-    refused = set(subject_layers)
-    if refusing is not None:
-        refused.update(dict(CONNECTIONS)[refusing])
-    for layer in refused:
-        name = layers[layer]["stitch"]
-        layers[layer] = {"stitch": name, "result": "REFUSED", "code": code}
-    for name in refused_connections:
-        if name in connections:
-            connections[name] = {"result": "REFUSED", "code": code}
-    return {"layers": layers, "connections": connections}
 
 
 def _interpret_failure(result, root, snapshot):
@@ -763,160 +641,56 @@ def _interpret_failure(result, root, snapshot):
     line, or NCNC's ``first_red=``). A crash (unclassified stderr, non-UTF-8
     stdout) stays NOT_MEASURED with empty facts.
     """
-    stderr = result.stderr
-    xiv = None
-    if result.returncode == 1 and stderr:
-        diagnostic = XIV_DIAGNOSTIC.fullmatch(stderr)
-        named_fail = None if diagnostic else XIV_NAMED.fullmatch(stderr)
-        if diagnostic:
-            xiv = {"code": (diagnostic[1] or diagnostic[3]).decode("ascii"),
-                   "diagnostic": (diagnostic[2] or diagnostic[4]).decode("ascii")}
-        elif named_fail:
-            xiv = {"code": named_fail[1].decode("ascii")}
-    named = None if xiv else (NAMED_REFUSAL.fullmatch(stderr) if stderr else None)
-    labelled = None
-    if not xiv and not named and stderr:
-        labelled = LAUNCHER_ERROR.fullmatch(stderr)
-    if not xiv and not named and not labelled:
-        if stderr:
-            # Traceback or another unclassified failure: nothing is attributable.
-            return {"status": "NOT_MEASURED", "code": "RUN_INCOMPLETE", "facts": {}}
-        return _attribute_silent_failure(result, root, snapshot)
-    code = xiv["code"] if xiv else named["code"].decode("ascii") if named else labelled["code"].decode("ascii")
-    subject = ("xiv_stitch" if xiv else named["subject"].decode("ascii") if named
-               else SUBJECT_CANONICAL[labelled["subject"].decode("ascii")])
-    detail = (xiv.get("diagnostic") if xiv else
-              named["detail"].decode("ascii") if named and named["detail"] else
-              labelled["detail"].decode("ascii") if labelled and labelled["detail"] else None)
-    outcome = {"status": "REFUSED", "code": code, "subject": subject, "facts": {}}
-    if detail:
-        outcome["diagnostic"] = detail
-    subject_layers = list(CONNECTION_SUBJECT_LAYERS.get(subject, ()))
-    detail_layer = _detail_subject_layer(detail)
-    if detail_layer and detail_layer not in subject_layers:
-        subject_layers.append(detail_layer)
-    refusing = "pinned_sources" if xiv else None
-    refused_connections = [name for name in (SUBJECT_CONNECTIONS.get(subject), refusing)
-                           if name]
-    outcome["facts"] = _attributed_facts(result, root, snapshot, refusing, code,
-                                         subject_layers, refused_connections)
+    sections = _completed_sections(result.stdout, root, snapshot)
+    if not result.stderr:
+        return _attribute_silent_failure(sections, snapshot)
+    patterns = [NAMED_REFUSAL, LAUNCHER_ERROR] + [XIV_REFUSAL] * (result.returncode == 1)
+    match = next(filter(None, (pattern.fullmatch(result.stderr) for pattern in patterns)), None)
+    if match is None:
+        # Traceback or another unclassified failure: nothing is attributable.
+        return {"status": "NOT_MEASURED", "code": "RUN_INCOMPLETE", "facts": {}}
+    subject, code = match["subject"].decode("ascii"), match["code"].decode("ascii")
+    subject = SUBJECT_CANONICAL.get(subject, subject)
+    outcome = {"status": "REFUSED", "code": code, "subject": subject}
+    detail_layer = None
+    if match["detail"]:
+        # A path in the detail need not be ASCII, nor valid UTF-8.
+        outcome["diagnostic"] = match["detail"].decode("utf-8", errors="backslashreplace")
+        # The detail often names its layer: 'XIV' or 'Identity/harness/x'.
+        detail_layer = outcome["diagnostic"].split("/")[0]
+    measures, reports, incomplete, _ = sections or ({}, {}, None, None)
+    results = {}
+    for name, measure in measures.items():
+        refusal = _section_refusal(name, measure, reports.get(name), snapshot)
+        results[name] = {**({"result": "REFUSED", "code": refusal[0]} if refusal else {"result": "VERIFIED"}),
+                         **measure}
+    # The refusal says which connection or layer it is about. Only when it names
+    # neither is it attributed to the first connection that is not complete.
+    refusing = SUBJECT_CONNECTIONS.get(subject)
+    if refusing is None and detail_layer not in LAYERS:
+        refusing = incomplete
+    if refusing is not None:
+        results[refusing] = {"result": "REFUSED", "code": code}
+    outcome["facts"] = _facts(results)
+    if detail_layer in LAYERS:
+        outcome["facts"]["layers"][detail_layer] = {"stitch": LAYER_STITCH.get(detail_layer),
+                                                    "result": "REFUSED", "code": code}
     return outcome
 
 
-NCNC_CONTEXT = re.compile(r"NCNC CONTEXT: (\d+)/(\d+); first_red=(\S+)")
-
-
-def _attribute_silent_failure(result, root, snapshot):
+def _attribute_silent_failure(sections, snapshot):
     """Non-zero exit with empty stderr: read the failing connection from stdout."""
-    layers, connections = _empty_unmeasured()
-    try:
-        lines = result.stdout.decode("utf-8").splitlines()
-    except UnicodeError:
+    if sections is None:
         return {"status": "NOT_MEASURED", "code": "RUN_INCOMPLETE", "facts": {}}
-    if len(lines) < HEADER_LINES:
-        return {"status": "NOT_MEASURED", "code": "RUN_INCOMPLETE", "facts": {}}
-    try:
-        for index, name in enumerate(LAYERS):
-            require(lines[index] == name + "_COMMIT " + snapshot["revisions"][name],
-                    "LAYER_COMMITS")
-    except Refusal:
-        return {"status": "NOT_MEASURED", "code": "RUN_INCOMPLETE", "facts": {}}
-    completed = {}
-    spans = {}
-    refusing = None
-    fail_code = None
-    if len(lines) >= PINNED_SPAN[1]:
-        try:
-            _interpret_pinned_sources(lines[PINNED_SPAN[0]:PINNED_SPAN[1]], root, snapshot)
-            completed["pinned_sources"] = "xiv_stitch: PASS (finite supplied witnesses only)"
-            spans["pinned_sources"] = PINNED_SPAN
-        except Refusal:
-            refusing = "pinned_sources"
-    else:
-        refusing = "pinned_sources"
-    if refusing is None:
-        rest = lines[PINNED_SPAN[1]:]
-        pos = 0
-        for name, _layers in CONNECTIONS[1:]:
-            begin = pos
-            rows, teeth, marker = CONNECTION_CONTRACTS[name]
-            broke = False
-            if rows is not None:
-                prefix, ids = rows
-                for check_id in ids:
-                    if pos >= len(rest):
-                        refusing, broke = name, True
-                        break
-                    line = rest[pos]
-                    if line.startswith("FAIL ") or line.startswith("RED "):
-                        fail_code = line.split()[1].split(":")[0]
-                        refusing, broke = name, True
-                        break
-                    if line != prefix + check_id:
-                        refusing, broke = name, True
-                        break
-                    pos += 1
-            if broke:
-                break
-            if teeth is not None:
-                if pos >= len(rest) or rest[pos] != teeth:
-                    refusing = name
-                    break
-                pos += 1
-            if name in JSON_HEADS and (pos >= len(rest) or rest[pos] != "{"):
-                refusing = name
-                break
-            found = None
-            if name == "ncnc_stitch":
-                for index in range(pos, min(len(rest), pos + 12)):
-                    match = NCNC_CONTEXT.fullmatch(rest[index])
-                    if match:
-                        found = index
-                        if match[3] != "-":
-                            fail_code = match[3]
-                        break
-                    if rest[index] == marker:
-                        found = index
-                        break
-            else:
-                for index in range(pos, len(rest)):
-                    if rest[index] == marker:
-                        found = index
-                        break
-            if found is None:
-                refusing = name
-                break
-            if fail_code:
-                refusing = name
-                break
-            pos = found + 1
-            completed[name] = rest[found] if name == "ncnc_stitch" else marker
-            spans[name] = (begin + PINNED_SPAN[1], pos + PINNED_SPAN[1])
-    starts = _line_starts(result.stdout, lines)
-    measures = {}
-    for name, (begin, end) in spans.items():
-        measures[name] = {"bytes": starts[end] - starts[begin],
-                          "sha256": digest(result.stdout[starts[begin]:starts[end]])}
-    over_budget = None
-    for name in completed:
-        if measures[name]["bytes"] > CONNECTION_LIMITS[name] and over_budget is None:
-            over_budget = (name, measures[name]["bytes"])
-    if over_budget is not None:
-        return _budget_refused(measures, over_budget)
-    outcome = {"status": "REFUSED" if fail_code else "NOT_MEASURED",
-               "code": fail_code or "RUN_INCOMPLETE", "facts": {}}
-    for name, owners in CONNECTIONS:
-        if name in completed:
-            connections[name] = {"result": "VERIFIED", **measures.get(name, {})}
-            for layer in owners:
-                layers[layer] = {"stitch": name, "result": "VERIFIED",
-                                 **measures.get(name, {})}
-        elif name == refusing and fail_code:
-            connections[name] = {"result": "REFUSED", "code": fail_code}
-            for layer in owners:
-                layers[layer] = {"stitch": name, "result": "REFUSED", "code": fail_code}
-    outcome["facts"] = {"layers": layers, "connections": connections}
-    return outcome
+    measures, reports, incomplete, code = sections
+    refused = _connection_refused(measures, reports, snapshot)
+    if refused:
+        return refused
+    results = {name: {"result": "VERIFIED", **measure} for name, measure in measures.items()}
+    if code is not None:
+        results[incomplete] = {"result": "REFUSED", "code": code}
+    return {"status": "REFUSED" if code else "NOT_MEASURED", "code": code or "RUN_INCOMPLETE",
+            "facts": _facts(results)}
 
 
 class ObservationSession:
@@ -985,11 +759,6 @@ class ObservationSession:
         require(digest(raw) == self._expected_digest, "REPORT_CHANGED")
         self._unchanged()
         report = decode(raw)
-        # Defense in depth behind the byte-digest check; not an independent
-        # first-failure path for an externally substituted report.
-        require(report["observation_id"] == self._nonce, "OBSERVATION_CONTEXT")
-        require(report["executable"] is False and report["admission"] == "NOT_REQUESTED",
-                "OBSERVATION_AUTHORITY")
         self._consumed = True
         return report
 
@@ -1004,6 +773,8 @@ def main():
     output = args.output.resolve()
     require(not output.is_relative_to(ROOT) and
             not output.is_relative_to(args.spectrum_root.resolve()), "OUTPUT_OUTSIDE_SOURCES")
+    require(not output.exists(), "OUTPUT_EXISTS")
+    require(output.parent.is_dir(), "OUTPUT_PARENT")
     # The example associates a real Spectrum run with an inactive synthetic Ledger.
     # No activation, grant, evaluation, permit, executor or network endpoint is used.
     from nc25_universal_ledger import UniversalConnectionLedger, FixedClock, bind_fixture

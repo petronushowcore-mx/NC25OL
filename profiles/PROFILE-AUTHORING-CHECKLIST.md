@@ -27,20 +27,34 @@ Use this checklist before sealing a profile.
 - Every action whose effect class mutates external state has a positive
   structural cost; the engine refuses a free one with
   `EFFECTFUL_ACTION_ZERO_COST`.
+- An action that opens an obligation may hold escrow (`structural_escrow`) for
+  the action that discharges it, which draws on the escrow
+  (`draws_on_escrow`). Both mutate external state, no action does both, the
+  fallback does neither, and every held amount equals every drawing cost. The
+  profile, and each declaration over the actions it selects, has holders if
+  and only if it has drawers. The escrow covers a discharge at the structural
+  gate only while each obligation has at most one discharge in flight and one
+  committed. A revision carries the escrow whole. The close is refused while a
+  discharge permit is live, and it needs a successor that declares a structural
+  capacity of at least the escrow carried and selects a discharge at a cost no
+  higher than here. A successor profile that prices a discharge higher can
+  therefore take over only when no escrow is left to carry. The engine's
+  `close_for_revision` holds a close to this, and the registry called directly
+  does not.
 
 ## Controls and evidence
 
 - Required prerequisites are complete and objectively testable.
 - Control coverage is checked in both directions, and the two directions are
   different obligations. Every clean reading must correspond to an admitted
-  transition: this is the safety obligation, and it is needed only for the
+  transition. This is the safety obligation, and it is needed only for the
   transitions the connector can actually reach. A detector that cannot see a
   prohibited transition returns a clean reading that certifies nothing (The
   Physics of Abstraction, §5; The Double Fibre of Verification, one-sided
   domination on the reachable support). Every admitted transition should also
-  read clean: this second direction guards against false refusals, which the
+  read clean. This second direction guards against false refusals, which the
   fixed fail-closed posture does not otherwise address. This package has no distinct forbidden-effect
-  declaration type: a prohibited action, effect, or target is expressed by
+  declaration type, and a prohibited action, effect, or target is expressed by
   omission from the declaration's admissible scope (refused as
   `ACTION_OUT_OF_SCOPE` / `EFFECT_OUT_OF_SCOPE` / `TARGET_OUT_OF_SCOPE`),
   and a prohibited condition within an admitted action is expressed by a
@@ -75,12 +89,14 @@ Use this checklist before sealing a profile.
 - Any empirical calibration or load model, including its evidence and limits,
   must be identified and verified in an external governance record. This
   package does not bind that record in the declaration schema.
-- Every declaration states its revision: index 0 and no predecessor for the
-  genesis, which also fixes the revision budget; a successor names the closed
+- Every declaration states its revision. The genesis has index 0 and no
+  predecessor and fixes the revision budget; a successor names the closed
   head and takes the next index under the same budget. With the lineage
   registry a successor starts with at most the structural capacity its
-  predecessor carried; a new version is not a fresh budget. Without one
-  shared registry a new genesis is.
+  predecessor carried and with the escrow it carried, which the successor must
+  declare the capacity to hold; a new version is not a fresh budget, and without
+  one shared registry a new genesis is. Open obligations delay a revision to a
+  smaller successor until enough of them are discharged.
 
 ## Mapping witness
 
@@ -109,9 +125,10 @@ Use this checklist before sealing a profile.
 - Live gate override is disabled.
 - The NC2.5 core obligation against unlimited micro-revision
   (crosswalk `A53-A59-REVISION`) is held by the lineage registry
-  (`DeclarationLineage`): it admits only the next revision within the genesis
+  (`DeclarationLineage`), which admits only the next revision within the genesis
   budget, after the predecessor was closed, carrying at most the predecessor's
-  remaining structural capacity, and refuses a second genesis for the same
+  free structural capacity and, apart from it, its escrow of obligations still
+  open, and refuses a second genesis for the same
   connector. Working mode keeps the registry in its witnessed state bundle;
   demonstration mode may omit it. Without it only a genesis
   declaration activates, and nothing stops another genesis for the same
@@ -119,7 +136,7 @@ Use this checklist before sealing a profile.
   through one shared registry. A deployment uses that one registry for every
   engine of the connector, or enforces revision finiteness in its own
   governance layer.
-- The shared registry carries only the closed registry record: its schema
+- The shared registry carries only the closed registry record, which holds its schema
   version, the connector identifier, the profile and declaration identifiers,
   versions and hashes, the core anchor, status, activation time, the revocation
   flag, the local ledger head hash and the latest receipt root.
@@ -145,7 +162,7 @@ JSON Schema validation is a mandatory ingress gate; the engine command below is
 semantic validation only. The shipped conformance suite exercises both layers
 and reports `NOT_RUN`, never a pass, when its schema libraries are absent.
 
-From the package root:
+Run these from the package root.
 
 ```text
 python -B tests/test_contract_conformance.py
@@ -156,3 +173,5 @@ python -B -c "import sys; sys.path.insert(0, 'sdk/python'); from nc25_universal_
 
 - [ ] `required_prerequisite_ids`, `hard_block_flag_ids`, and `manual_review_flag_ids` are pairwise disjoint.
 - [ ] Moving an identifier between classes is treated as a profile revision and rebinding event.
+- [ ] No name in `roles.forbidden_operator_fields` is the identifier of a control or a resource, a scope dimension, or a field of the intent. The validator accepts such a profile, and the engine then refuses every intent that carries the name with `OPERATOR_GATE_DATA_FORBIDDEN`.
+- [ ] No name in `registry_policy.forbidden_fields` is a field of the closed registry record. The validator accepts such a profile, and every registry read then answers `REGISTRY_DATA_EXPANSION`.

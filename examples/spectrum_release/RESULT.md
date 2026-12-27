@@ -1,8 +1,8 @@
-# Spectrum and NC25OL: one local source release
+# Spectrum and NC25OL, one local source release
 
 On 30 November 2026, Spectrum's supplied fixtures were executed through the root
 launcher from the pinned source trees of all thirteen layers of the
-Tectonica Spectrum release `v00.13.02`. NC25OL then admitted a separate operation:
+Tectonica Spectrum release `v00.13.02`. NC25OL then admitted a separate operation,
 storing the source ZIP and its observation in an authenticated local document
 target. The original machine result is [result.json](result.json).
 
@@ -58,7 +58,7 @@ This result records that local artifact; the archive is not included here.
 bytes, not the ZIP SHA-256.
 
 25 committed files end with an image, video, PDF or nested-archive
-suffix. The manifest records them instead of packaging them:
+suffix. The manifest records them instead of packaging them.
 
 | Path | Size | Git blob | SHA-256 |
 | --- | --- | --- | --- |
@@ -96,7 +96,7 @@ path and commit only.
 Use Python 3.11, 3.12 or 3.14 and Git 2.45 or later; the recorded run used
 Python 3.14.4 and Git 2.53.0 on Linux x86_64. Create a separate Spectrum
 checkout without newline transformations, with every submodule at the root's
-gitlink:
+gitlink.
 
 ```text
 git -c core.autocrlf=false -c core.eol=lf clone --recurse-submodules --branch v00.13.02 https://github.com/petronushowcore-mx/TECTONICA.git spectrum
@@ -107,7 +107,7 @@ The recorded checkout was cloned on Windows without `core.eol=lf`; the two
 which gives their committed LF bytes. A clone made as above needs no such step.
 
 From the NC25OL package root, with absolute paths to that checkout and a new
-output directory outside both source trees:
+output directory outside both source trees, run this.
 
 ```text
 python -m pip install --require-hashes -r requirements-lock.txt

@@ -1,0 +1,379 @@
+{
+  "profile": {
+    "schema_version": "1.0.0",
+    "profile_id": "lineage.ledger.v1",
+    "profile_version": "1.0.0",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "domain": {
+      "domain_name": "Lineage task authority",
+      "description": "Assignment and return evidence for exact attempts in one authorised task tree."
+    },
+    "action_alphabet": [
+      {
+        "action_id": "TASK_DELEGATE",
+        "description": "Assign the step to its named executor.",
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "structural_cost": 10,
+        "required_resource_ids": [
+          "delegation_units"
+        ]
+      },
+      {
+        "action_id": "RESULT_RETURN",
+        "description": "Return one attempt's result to its issuer for evaluation.",
+        "effect_class_id": "TASK_RESULT",
+        "structural_cost": 10,
+        "required_resource_ids": [
+          "return_units"
+        ]
+      },
+      {
+        "action_id": "NO_EFFECT_FALLBACK",
+        "description": "Record an outcome without contacting the transport.",
+        "effect_class_id": "NO_EFFECT",
+        "structural_cost": 0,
+        "required_resource_ids": []
+      }
+    ],
+    "effect_classes": [
+      {
+        "effect_class_id": "TASK_ASSIGNMENT",
+        "description": "Store the assignment at the executor address.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "TASK_RESULT",
+        "description": "Store the result at the issuer address.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "NO_EFFECT",
+        "description": "No transport call and no task-state change.",
+        "mutates_external_state": false
+      }
+    ],
+    "resource_catalog": [
+      {
+        "resource_id": "delegation_units",
+        "unit": "delegated task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      },
+      {
+        "resource_id": "return_units",
+        "unit": "returned task steps",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      }
+    ],
+    "controls": {
+      "required_prerequisite_ids": [
+        "CAPSULE_BOUND",
+        "CHAIN_CONTINUOUS"
+      ],
+      "hard_block_flag_ids": [
+        "TASK_CLOSED",
+        "DEPTH_EXCEEDED"
+      ],
+      "manual_review_flag_ids": [
+        "BOUNDS_UNCERTAIN"
+      ],
+      "safe_fallback_action_id": "NO_EFFECT_FALLBACK"
+    },
+    "evidence_requirements": [
+      {
+        "requirement_id": "DELEGATE_EVIDENCE",
+        "applies_to_action_ids": [
+          "TASK_DELEGATE"
+        ],
+        "required_evidence_types": [
+          "TASK_CAPSULE",
+          "HOLDER_RECEIPT"
+        ]
+      },
+      {
+        "requirement_id": "RETURN_EVIDENCE",
+        "applies_to_action_ids": [
+          "RESULT_RETURN"
+        ],
+        "required_evidence_types": [
+          "RESULT_RECORD",
+          "DELEGATION_RECEIPT"
+        ]
+      },
+      {
+        "requirement_id": "FALLBACK_EVIDENCE",
+        "applies_to_action_ids": [
+          "NO_EFFECT_FALLBACK"
+        ],
+        "required_evidence_types": [
+          "DECLARATION_BINDING"
+        ]
+      }
+    ],
+    "mapping_witness": {
+      "witness_id": "lineage-profile-witness",
+      "method": "The profile validates the grant tree and phase before binding the native transport receipt.",
+      "evidence_refs": [
+        {
+          "evidence_type": "CORE_ANCHOR",
+          "ref": "doi:10.17605/OSF.IO/69XJV",
+          "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+        }
+      ],
+      "covered_action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "covered_effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "NO_EFFECT"
+      ],
+      "witness_hash": "D83B4E882C1DF28B0AE9F304DB705A1015ACD86A2AD240672BFD7E0F1C421F38"
+    },
+    "roles": {
+      "governance_scope": "nc25.governance",
+      "operator_scope": "nc25.operator",
+      "executor_scope": "nc25.executor",
+      "architect_scope": "nc25.architect",
+      "observer_projection_fields": [
+        "channel",
+        "message_code",
+        "event_time",
+        "subject_ref"
+      ],
+      "forbidden_operator_fields": [
+        "admissibility_score",
+        "architect_trace",
+        "boundary_geometry",
+        "gate_margin",
+        "gate_statistics",
+        "reason_vector",
+        "selector_score",
+        "sub_verdicts",
+        "threshold_vector"
+      ]
+    },
+    "failure_posture": {
+      "missing_required_data": "REFUSAL",
+      "ambiguity": "MANUAL_REVIEW"
+    },
+    "change_control": {
+      "material_fields_require_new_version": true,
+      "live_gate_override_allowed": false
+    },
+    "registry_policy": {
+      "mode": "HASH_ONLY",
+      "forbidden_fields": [
+        "architect_trace",
+        "control_plane_configuration",
+        "gate_geometry",
+        "personal_data",
+        "raw_evidence",
+        "raw_intent",
+        "reason_vector",
+        "reusable_credentials",
+        "sub_verdicts"
+      ]
+    },
+    "created_at": "2026-12-01T00:00:00Z"
+  },
+  "declaration": {
+    "schema_version": "1.0.0",
+    "declaration_id": "lineage.connection",
+    "declaration_version": "1.0.0",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "profile_binding": {
+      "profile_id": "lineage.ledger.v1",
+      "profile_version": "1.0.0",
+      "profile_hash": "8635DACC85C7E5DD8F5F41891AB6D3397425DF42AB1664D7CC10EEDA70200FCB"
+    },
+    "connector": {
+      "connector_id": "lineage-profile"
+    },
+    "instance_scope": {
+      "action_ids": [
+        "TASK_DELEGATE",
+        "RESULT_RETURN",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "effect_class_ids": [
+        "TASK_ASSIGNMENT",
+        "TASK_RESULT",
+        "NO_EFFECT"
+      ],
+      "target_system_ids": [
+        "coura-transport",
+        "local-fallback"
+      ],
+      "action_target_bindings": {
+        "TASK_DELEGATE": [
+          "coura-transport"
+        ],
+        "RESULT_RETURN": [
+          "coura-transport"
+        ],
+        "NO_EFFECT_FALLBACK": [
+          "local-fallback"
+        ]
+      },
+      "scope_constraints": {
+        "from_slot": [
+          "chief",
+          "coordinator-b",
+          "replacement-b2",
+          "worker-a",
+          "worker-b1",
+          "worker-b2"
+        ],
+        "to_slot": [
+          "chief",
+          "coordinator-b",
+          "replacement-b2",
+          "worker-a",
+          "worker-b1",
+          "worker-b2"
+        ]
+      }
+    },
+    "structural_budget": {
+      "capacity": 1000
+    },
+    "revision": {
+      "revision_index": 0,
+      "predecessor_declaration_hash": null,
+      "revision_budget": 3
+    },
+    "resource_limits": [
+      {
+        "resource_id": "delegation_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      },
+      {
+        "resource_id": "return_units",
+        "max_per_intent": 1,
+        "max_committed_per_window": 100,
+        "window_seconds": 86400
+      }
+    ],
+    "governance": {
+      "approval_owner_id": "lineage-approval",
+      "authority_issuer_id": "lineage-issuer",
+      "revision_authority_ids": [
+        "lineage-revision"
+      ],
+      "no_live_gate_override": true
+    },
+    "interfaces": {
+      "off_limits_system_ids": [
+        "public-repositories",
+        "architect-private-store"
+      ]
+    },
+    "mapping_witness_binding": {
+      "witness_id": "lineage-profile-witness",
+      "witness_hash": "D83B4E882C1DF28B0AE9F304DB705A1015ACD86A2AD240672BFD7E0F1C421F38"
+    },
+    "created_at": "2026-12-01T00:00:00Z",
+    "effective_from": "2026-12-01T00:00:00Z",
+    "expires_at": "2027-01-01T00:00:00Z"
+  },
+  "grant": {
+    "approval_evidence_ref": "evidence://lineage/grants/24914cb44364a1927ba8ccce0458e47b276e3a1ef4a824d7e00f394003d3ca54",
+    "binding": {
+      "declaration_hash": "5D192F2721EA6BC033CE8E15E9A12B8D95E904B9DEC35026A349834A1BA9D2DC",
+      "declaration_id": "lineage.connection",
+      "declaration_version": "1.0.0",
+      "profile_hash": "8635DACC85C7E5DD8F5F41891AB6D3397425DF42AB1664D7CC10EEDA70200FCB",
+      "profile_id": "lineage.ledger.v1",
+      "profile_version": "1.0.0"
+    },
+    "connector_id": "lineage-profile",
+    "grant_id": "g-b9a2a2468d58d4d115d53c7d894dabe6963426a8c78918ac013f66bae5b60410",
+    "issued_by": "lineage-issuer",
+    "message_type": "authority_grant",
+    "permitted_action_ids": [
+      "TASK_DELEGATE"
+    ],
+    "subject_id": "p-9285827b8031a1dbe7d1d04eb8a08c8891ee424a8002cfc7dd2df3d82cbff611",
+    "target_system_ids": [
+      "coura-transport"
+    ],
+    "valid_from": "2026-12-01T00:00:00Z",
+    "valid_until": "2027-01-01T00:00:00Z"
+  },
+  "intent": {
+    "action_id": "TASK_DELEGATE",
+    "ambiguity_flags": [],
+    "authority_grant_id": "g-b9a2a2468d58d4d115d53c7d894dabe6963426a8c78918ac013f66bae5b60410",
+    "binding": {
+      "declaration_hash": "5D192F2721EA6BC033CE8E15E9A12B8D95E904B9DEC35026A349834A1BA9D2DC",
+      "declaration_id": "lineage.connection",
+      "declaration_version": "1.0.0",
+      "profile_hash": "8635DACC85C7E5DD8F5F41891AB6D3397425DF42AB1664D7CC10EEDA70200FCB",
+      "profile_id": "lineage.ledger.v1",
+      "profile_version": "1.0.0"
+    },
+    "connector_id": "lineage-profile",
+    "hard_block_flags": {
+      "DEPTH_EXCEEDED": false,
+      "TASK_CLOSED": false
+    },
+    "history_summary_hash": "24914cb44364a1927ba8ccce0458e47b276e3a1ef4a824d7e00f394003d3ca54",
+    "idempotency_key": "i-0e0088f89c197e83e9c289b8eab4a2e3197e4ecba2ad4bab91965457d631edcd",
+    "intent_id": "i-0e0088f89c197e83e9c289b8eab4a2e3197e4ecba2ad4bab91965457d631edcd",
+    "manual_review_flags": {
+      "BOUNDS_UNCERTAIN": false
+    },
+    "message_type": "intent",
+    "payload_hash": "4e436700bbb2993e3bfd75088bde5df664afbca1203a506930905132ac122a17",
+    "prerequisite_results": {
+      "CAPSULE_BOUND": true,
+      "CHAIN_CONTINUOUS": true
+    },
+    "received_at": "2026-12-15T11:00:00Z",
+    "requester_id": "p-9285827b8031a1dbe7d1d04eb8a08c8891ee424a8002cfc7dd2df3d82cbff611",
+    "resource_claims": {
+      "delegation_units": 1
+    },
+    "scope": {
+      "from_slot": "chief",
+      "to_slot": "worker-a"
+    },
+    "state_anchor_hash": "F06502DCF1B6694A368EE03F7D378719E4F47EADD01AC6467F1844DDDA7A5064",
+    "target_system_id": "coura-transport"
+  },
+  "evidence": {
+    "collected_at": "2026-12-15T11:00:00Z",
+    "intent_id": "i-0e0088f89c197e83e9c289b8eab4a2e3197e4ecba2ad4bab91965457d631edcd",
+    "items": [
+      {
+        "evidence_type": "TASK_CAPSULE",
+        "ref": "evidence://lineage/phase",
+        "sha256": "4e436700bbb2993e3bfd75088bde5df664afbca1203a506930905132ac122a17",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "HOLDER_RECEIPT",
+        "ref": "evidence://lineage/predecessor",
+        "sha256": "664a14585671841050c54d45161d1ee3f2fbe35bcdf81c1f423d6bbf868bdbb9",
+        "status": "VALID"
+      }
+    ],
+    "message_type": "evidence_bundle"
+  }
+}

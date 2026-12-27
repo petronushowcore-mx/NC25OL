@@ -88,6 +88,13 @@
             "type": "integer",
             "minimum": 0
           },
+          "structural_escrow": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "draws_on_escrow": {
+            "type": "boolean"
+          },
           "required_resource_ids": {
             "type": "array",
             "uniqueItems": true,
@@ -393,7 +400,7 @@
           "const": "3.0"
         },
         "doi": {
-          "const": "10.17605/OSF.IO/NHTC5"
+          "const": "10.17605/OSF.IO/69XJV"
         },
         "sha256": {
           "const": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"

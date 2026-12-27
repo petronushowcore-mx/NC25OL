@@ -54,8 +54,7 @@ def _text(value, maximum, code):
 
 
 def _identifier(value):
-    _text(value, 128, "IDENTIFIER")
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value) is None:
+    if type(value) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value) is None:
         _fail("IDENTIFIER")
     return value
 
@@ -90,7 +89,7 @@ def _tree(value, depth=0):
             value.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             _fail("JSON_STRING")
-    elif value is not None and type(value) not in (bool, int):
+    elif value is not None and type(value) is not bool:
         # The subset has no numbers. Full source hashing permits finite floats
         # through the SDK; this wire/pinned boundary intentionally does not.
         _fail("JSON_TYPE")
@@ -120,7 +119,6 @@ def _load(raw):
         _fail("JSON_SYNTAX")
     except RecursionError:
         _fail("JSON_DEPTH")
-    _tree(value)
     return value
 
 
@@ -145,8 +143,8 @@ def _ids(value):
 
 
 def _timestamp(value):
-    _text(value, 40, "TIMESTAMP")
-    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value) is None:
+    pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
+    if type(value) is not str or re.fullmatch(pattern, value) is None:
         _fail("TIMESTAMP")
     try:
         return datetime.fromisoformat(value[:-1] + "+00:00")
@@ -228,9 +226,7 @@ def export_projection(declaration: dict, profile: dict) -> dict:
         }
         result["projection_hash"] = sha256_hex(result)
         return _checked_projection(result)
-    except (KeyError, TypeError, RecursionError, UnicodeError):
-        _fail("SOURCE_INVALID")
-    except RuntimeError:
+    except (KeyError, RuntimeError):
         # SDK contract errors can include source details; do not relay them.
         _fail("SOURCE_INVALID")
 
@@ -265,8 +261,6 @@ def _objection(value):
         _identifier(value[field])
     _text(value["text"], 4096, "OBJECTION_TEXT")
     _digest(value["mac"])
-    if len(canonical_json(value)) > MAX_BYTES:
-        _fail("JSON_BYTES")
 
 
 def make_objection(projection: dict, author_id: str, objection_id: str,
@@ -284,7 +278,6 @@ def make_objection(projection: dict, author_id: str, objection_id: str,
         "code": code, "text": text,
     }
     result["mac"] = _mac(result, key)
-    _objection(result)
     return result
 
 

@@ -7,7 +7,7 @@
     "core_anchor": {
       "file_name": "NC25_v3_0_patched_v4.tex",
       "core_version": "3.0",
-      "doi": "10.17605/OSF.IO/NHTC5",
+      "doi": "10.17605/OSF.IO/69XJV",
       "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
     },
     "domain": {
@@ -175,13 +175,13 @@
     "core_anchor": {
       "file_name": "NC25_v3_0_patched_v4.tex",
       "core_version": "3.0",
-      "doi": "10.17605/OSF.IO/NHTC5",
+      "doi": "10.17605/OSF.IO/69XJV",
       "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
     },
     "profile_binding": {
       "profile_id": "otcs.registry.reference.v1",
       "profile_version": "1.0.0",
-      "profile_hash": "450A29C8AAD4078BC5412C9685EF600A398A7B49D7D464F2559D25F6D4FCE9AF"
+      "profile_hash": "8F1770FBFA90C30E455931729ED9003C982F3D6E701B7E8DBD8C692EAA76D97D"
     },
     "connector": {
       "connector_id": "synthetic-otcs-connector"
@@ -265,10 +265,10 @@
     "binding": {
       "profile_id": "otcs.registry.reference.v1",
       "profile_version": "1.0.0",
-      "profile_hash": "450A29C8AAD4078BC5412C9685EF600A398A7B49D7D464F2559D25F6D4FCE9AF",
+      "profile_hash": "8F1770FBFA90C30E455931729ED9003C982F3D6E701B7E8DBD8C692EAA76D97D",
       "declaration_id": "synthetic.otcs.registry.connection",
       "declaration_version": "1.0.0",
-      "declaration_hash": "71015D71B269A3C6E7A160B81258D712F345B0BE086553757D29A0AE2DB074D7"
+      "declaration_hash": "C26422BD705391C9A405B7D9F5C54C896221330D3FE10F293B4F9A0BB26E5744"
     },
     "permitted_action_ids": [
       "OTCS_APPEND_EVENT",
@@ -293,10 +293,10 @@
     "binding": {
       "profile_id": "otcs.registry.reference.v1",
       "profile_version": "1.0.0",
-      "profile_hash": "450A29C8AAD4078BC5412C9685EF600A398A7B49D7D464F2559D25F6D4FCE9AF",
+      "profile_hash": "8F1770FBFA90C30E455931729ED9003C982F3D6E701B7E8DBD8C692EAA76D97D",
       "declaration_id": "synthetic.otcs.registry.connection",
       "declaration_version": "1.0.0",
-      "declaration_hash": "71015D71B269A3C6E7A160B81258D712F345B0BE086553757D29A0AE2DB074D7"
+      "declaration_hash": "C26422BD705391C9A405B7D9F5C54C896221330D3FE10F293B4F9A0BB26E5744"
     },
     "action_id": "OTCS_APPEND_EVENT",
     "target_system_id": "synthetic-otcs-registry",

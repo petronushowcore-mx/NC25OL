@@ -1,16 +1,19 @@
 openapi: 3.1.0
 info:
   title: NC25OL - Navigational Cybernetics 2.5 Open Ledger API
-  version: 01.13.02
+  version: 01.13.03
   description: >-
     Role-separated reference contract for activating one connection
     declaration, issuing and revoking workload authority, evaluating bound
     intents, consuming single-use permits, and reading architect or closed
     registry projections. Every route requires mTLS and a scoped workload
     identity. Beyond the responses listed per route, any route returns 503 on a
-    local integrity-halt condition and 400 on a malformed path parameter; a
-    path that carries a C0 or C1 control character or DEL is instead answered 404
-    before routing, as an unknown path is. Every
+    local integrity-halt condition and 400 on a malformed path parameter. A path
+    parameter that carries a C0 or C1 control character, DEL or an encoded slash,
+    or a byte 0x80 to 0x9F in a path that is not UTF-8, is instead answered 404,
+    as an unknown path is. A WSGI server hands the path over decoded, so an encoded
+    slash between the fixed segments reaches the same route, and an ingress that
+    judges the path as text must refuse or decode it first. Every
     status the reference WSGI adapter can emit is declared: 403 for a missing
     or wrong workload scope on every route, and 413 for an oversized body on
     every body-bearing route. The reference WSGI adapter reads the role from
@@ -58,6 +61,8 @@ paths:
                   type: string
                 approval_evidence_ref:
                   type: string
+                  minLength: 1
+                  maxLength: 500
       responses:
         "201":
           description: >-
@@ -149,7 +154,7 @@ paths:
       tags:
         - Governance
       operationId: revokeAuthorityGrant
-      summary: Revoke a grant and invalidate outstanding permits
+      summary: Revoke a grant and invalidate its outstanding permits
       description: >-
         revoked_at may be at most five seconds ahead of the trusted
         processing clock. A later timestamp is rejected before state changes.
@@ -274,7 +279,15 @@ paths:
         EXECUTION_PERMIT_MISMATCH before permit lookup, replay, consumption, or
         debit. An exact canonical replay returns the stored execution receipt without
         another event or debit. A changed request for the consumed permit is a
-        conflict.
+        conflict. A request refused for a known permit that is not consumed and is
+        invalidated, or that the refusal invalidates, appends an
+        EXECUTION_REPORT_REFUSED ledger event when it is the permit's first refused
+        request with its outcome that names the permit's own connector and binding. A
+        request after the end of the declaration is one of them, since its permit has
+        expired. When the event cannot be appended, the next such request tries again.
+        The response is the same error in every case, unless working mode cannot
+        confirm the changed state with the witness, in which case the response is that
+        failure, such as 503 WITNESS_UNAVAILABLE.
       security:
         - mutualTLS: []
           OAuth2:
@@ -359,6 +372,144 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /v1/architect/executions/{permit_hash}:
+    get:
+      tags:
+        - Architect
+      operationId: getArchitectExecution
+      summary: Read the recorded execution of a permit
+      security:
+        - mutualTLS: []
+          OAuth2:
+            - nc25.architect
+      parameters:
+        - name: permit_hash
+          in: path
+          required: true
+          description: >-
+            Hexadecimal SHA-256, accepted in either case. A value that is not a
+            well-formed digest is a contract error (400). A well-formed digest that
+            names no permit, or a permit without a recorded execution, is 404. The
+            second one is EXECUTION_UNKNOWN and also covers a permit whose report was
+            refused, which stands in the chain as EXECUTION_REPORT_REFUSED. A
+            value carrying a C0 or C1 control character, DEL or an encoded slash,
+            or a byte 0x80 to 0x9F in a path that is not UTF-8, is answered 404.
+          schema:
+            $ref: "#/components/schemas/Sha256"
+      responses:
+        "400":
+          $ref: "#/components/responses/ContractError"
+        "200":
+          description: >-
+            Architect-only execution record. request_hash is the execution
+            request's identity as the commit recorded it, receipt is the receipt
+            the commit returned, and event is the EXECUTION_RECORDED ledger event
+            the receipt names; its signature envelope signs the event hash.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - request_hash
+                  - receipt
+                  - event
+                properties:
+                  request_hash:
+                    $ref: "#/components/schemas/Sha256"
+                  receipt:
+                    $ref: "../core/schemas/runtime-contracts.schema.json#/$defs/execution_receipt"
+                  event:
+                    type: object
+                    additionalProperties: false
+                    required:
+                      - event_index
+                      - event_time
+                      - event_type
+                      - actor_role
+                      - subject_ref
+                      - payload
+                      - previous_event_hash
+                      - event_hash
+                      - signature
+                    properties:
+                      event_index:
+                        type: integer
+                        minimum: 0
+                      event_time:
+                        type: string
+                        format: date-time
+                      event_type:
+                        const: EXECUTION_RECORDED
+                      actor_role:
+                        const: nc25.executor
+                      subject_ref:
+                        $ref: "../core/schemas/runtime-contracts.schema.json#/$defs/identifier"
+                      payload:
+                        type: object
+                        additionalProperties: false
+                        required:
+                          - execution_request_hash
+                          - receipt_seed
+                        properties:
+                          execution_request_hash:
+                            $ref: "#/components/schemas/Sha256"
+                          receipt_seed:
+                            type: object
+                            additionalProperties: false
+                            required:
+                              - message_type
+                              - receipt_id
+                              - permit_hash
+                              - intent_id
+                              - outcome
+                              - structural_debit
+                              - resource_debits
+                              - downstream_receipt_hash
+                              - recorded_at
+                            properties:
+                              message_type:
+                                const: execution_receipt
+                              receipt_id:
+                                $ref: "../core/schemas/runtime-contracts.schema.json#/$defs/identifier"
+                              permit_hash:
+                                $ref: "#/components/schemas/Sha256"
+                              intent_id:
+                                $ref: "../core/schemas/runtime-contracts.schema.json#/$defs/identifier"
+                              outcome:
+                                enum:
+                                  - COMMITTED
+                                  - FAILED
+                                  - ABORTED
+                              structural_debit:
+                                type: integer
+                                minimum: 0
+                              resource_debits:
+                                type: object
+                                propertyNames:
+                                  $ref: "../core/schemas/runtime-contracts.schema.json#/$defs/identifier"
+                                additionalProperties:
+                                  type: integer
+                                  minimum: 0
+                              downstream_receipt_hash:
+                                oneOf:
+                                  - type: "null"
+                                  - $ref: "#/components/schemas/Sha256"
+                              recorded_at:
+                                type: string
+                                format: date-time
+                      previous_event_hash:
+                        $ref: "#/components/schemas/Sha256"
+                      event_hash:
+                        $ref: "#/components/schemas/Sha256"
+                      signature:
+                        $ref: "#/components/schemas/SignatureEnvelope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/architect/decisions/{request_hash}:
     get:
       tags:
@@ -377,7 +528,8 @@ paths:
             Hexadecimal SHA-256, accepted in either case. A value that is not a
             well-formed digest is a contract error (400); a well-formed digest
             that names no decision is 404. A value carrying a C0 or C1 control
-            character or DEL is answered 404 before routing.
+            character, DEL or an encoded slash, or a byte 0x80 to 0x9F in a path
+            that is not UTF-8, is answered 404.
           schema:
             $ref: "#/components/schemas/Sha256"
       responses:
@@ -388,6 +540,10 @@ paths:
             Architect-only decision trace. permit_hash is present only when the
             disposition is ALLOW; gate_bit, structural_gate, and effect_gate are
             null when the decision was taken before the gate was engaged.
+            failed_checks is present only on a refusal taken at the gate and
+            lists every check that failed, in the order the gate reads them,
+            each with the resource it concerns; its first code is message_code.
+            A refusal recorded before this list existed carries none.
           content:
             application/json:
               schema:
@@ -433,6 +589,22 @@ paths:
                       - type: boolean
                   permit_hash:
                     $ref: "#/components/schemas/Sha256"
+                  failed_checks:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required:
+                        - code
+                        - resource_id
+                      properties:
+                        code:
+                          type: string
+                        resource_id:
+                          oneOf:
+                            - type: "null"
+                            - type: string
                   recorded_at:
                     type: string
         "404":
@@ -490,8 +662,9 @@ paths:
             Exact connector selector. A well-formed but different or unknown value
             returns 404; the server MUST NOT substitute the active connector. A
             selector that is not a well-formed identifier is a contract error (400).
-            A selector carrying a C0 or C1 control character or DEL is answered 404
-            before routing.
+            A selector carrying a C0 or C1 control character, DEL or an encoded
+            slash, or a byte 0x80 to 0x9F in a path that is not UTF-8, is answered
+            404.
           schema:
             type: string
             pattern: '^[A-Za-z][A-Za-z0-9._:-]{1,127}$'
@@ -538,8 +711,9 @@ components:
       description: >-
         Hexadecimal SHA-256, accepted in either case. A value that is not a
         well-formed digest is a contract error (400); a well-formed digest that
-        names no permit is 404. A value carrying a C0 or C1 control character or DEL
-        is answered 404 before routing.
+        names no permit is 404. A value carrying a C0 or C1 control character, DEL
+        or an encoded slash, or a byte 0x80 to 0x9F in a path that is not UTF-8, is
+        answered 404.
       schema:
         $ref: "#/components/schemas/Sha256"
   schemas:
@@ -614,6 +788,7 @@ components:
             - ACTIVATION_ACTOR
             - ACTIVATION_ACTOR_UNAUTHORIZED
             - ACTIVATION_EVIDENCE_REQUIRED
+            - ADOPT_RESOLVER_CONFIGURATION
             - ALLOW_WITHOUT_PERMIT
             - AMBIGUITY_FLAGS
             - ARCHITECT_MESSAGE_CODE
@@ -666,6 +841,7 @@ components:
             - DECLARATION_VERSION
             - DOWNSTREAM_RECEIPT_FORBIDDEN
             - DOWNSTREAM_RECEIPT_HASH
+            - DRAWS_ON_ESCROW
             - DUPLICATE_ACTION_ID
             - DUPLICATE_EFFECT_ID
             - DUPLICATE_EVIDENCE_REQUIREMENT
@@ -677,8 +853,17 @@ components:
             - ED25519_UNAVAILABLE
             - EFFECTFUL_ACTION_ZERO_COST
             - EMPTY_SCOPE_CONSTRAINTS
+            - ESCROW_ACTION_NOT_EFFECTFUL
+            - ESCROW_AMOUNT_MISMATCH
+            - ESCROW_HOLD_AND_DRAW
+            - ESCROW_UNPAIRED
+            - EVENT_SIGNER_HISTORY
             - EVENT_SIGNER_INVALID
+            - EVENT_SIGNER_KEY_REUSED
+            - EVENT_SIGNER_POSSESSION
             - EVENT_SIGNER_REQUIRED
+            - EVENT_SIGNER_RETIRED
+            - EVENT_SIGNER_ROTATION_TARGET
             - EVENT_SUBJECT
             - EVENT_TYPE
             - EVIDENCE_ACTION_COVERAGE
@@ -702,6 +887,7 @@ components:
             - EXECUTION_BINDING_MISMATCH
             - EXECUTION_CONNECTOR
             - EXECUTION_CONNECTOR_MISMATCH
+            - EXECUTION_EVENT_MISSING
             - EXECUTION_FIELDS
             - EXECUTION_MESSAGE_TYPE
             - EXECUTION_OUTCOME
@@ -713,6 +899,7 @@ components:
             - EXECUTION_STATE_ANCHOR
             - EXECUTION_TIME_IN_FUTURE
             - EXECUTION_TIME_PRECEDES_PERMIT
+            - EXECUTION_UNKNOWN
             - FAILURE_POSTURE
             - FIXED_FAILURE_POSTURE
             - FORBIDDEN_OPERATOR_COVERAGE
@@ -829,6 +1016,7 @@ components:
             - REQUEST_HASH
             - REQUIRED_EVIDENCE_TYPES
             - RESERVATION_INACTIVE
+            - RESOLVER_CONFIGURATION_ID
             - RESOURCE_CLAIMS
             - RESOURCE_CLAIM_AMOUNT
             - RESOURCE_CLAIM_ID
@@ -850,6 +1038,8 @@ components:
             - REVISION_BUDGET
             - REVISION_BUDGET_CHANGED
             - REVISION_BUDGET_EXHAUSTED
+            - REVISION_ESCROW_IN_FLIGHT
+            - REVISION_ESCROW_NOT_COVERED
             - REVISION_INDEX
             - REVISION_INDEX_NOT_NEXT
             - REVISION_LINEAGE_EXISTS
@@ -916,6 +1106,7 @@ components:
             - STATE_PERMIT_SIGNATURE
             - STATE_PERMIT_TTL_MISMATCH
             - STATE_PROFILE_MISMATCH
+            - STATE_RESOLVER_CONFIGURATION_MISMATCH
             - STATE_REVOKED_ACTIVE_KEY
             - STATE_REVOKED_GRANTS
             - STATE_REVOKED_PERMIT_KEYS
@@ -927,6 +1118,7 @@ components:
             - STRUCTURAL_CAPACITY
             - STRUCTURAL_COST
             - STRUCTURAL_DEBIT_UNAVAILABLE
+            - STRUCTURAL_ESCROW
             - TARGET_OFF_LIMITS_OVERLAP
             - TIMEZONE_REQUIRED
             - UNKNOWN_DISPOSITION
@@ -1007,9 +1199,13 @@ components:
         The engine halted on an integrity failure, the adapter caught an
         unclassified fault and answered with INTERNAL_FAILURE, or request
         schema validation was unavailable and answered with
-        SCHEMA_VALIDATION_UNAVAILABLE. Execution remains blocked and nothing
-        was recorded for this request. Declared on every operation: the adapter's last-resort guard
-        can answer on any route.
+        SCHEMA_VALIDATION_UNAVAILABLE. The outcome of the request is not
+        confirmed. In working mode its change may already wait for the witness,
+        and it then takes effect with the next call that reaches the witness.
+        Send the identical request again or read the record. The Ledger records
+        the request once, and a repeated activation that has taken effect
+        answers 409. Declared on every operation, since the adapter's
+        last-resort guard can answer on any route.
       content:
         application/json:
           schema:

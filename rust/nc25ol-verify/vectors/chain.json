@@ -1,0 +1,1507 @@
+{
+ "events": [
+  {
+   "actor_role": "governance",
+   "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+   "event_index": 0,
+   "event_time": "2026-08-01T10:00:00Z",
+   "event_type": "DECLARATION_ACTIVATED",
+   "payload": {
+    "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+    "weights": [
+     0.5,
+     1e+16,
+     -0.0
+    ]
+   },
+   "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+   "signature": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "event-key-0",
+    "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+    "version": "1"
+   },
+   "subject_ref": "connector-1"
+  },
+  {
+   "actor_role": "operator",
+   "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+   "event_index": 1,
+   "event_time": "2026-08-01T10:00:05Z",
+   "event_type": "INTENT_EVALUATED",
+   "payload": {
+    "disposition": "REFUSAL",
+    "failed_checks": [
+     {
+      "code": "RESOURCE_WINDOW_LIMIT",
+      "resource_id": "document_units"
+     }
+    ],
+    "message_code": "RESOURCE_WINDOW_LIMIT"
+   },
+   "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+   "signature": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "event-key-0",
+    "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+    "version": "1"
+   },
+   "subject_ref": "intent-1"
+  },
+  {
+   "actor_role": "governance",
+   "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+   "event_index": 2,
+   "event_time": "2026-08-01T10:00:10Z",
+   "event_type": "EVENT_SIGNER_ROTATED",
+   "payload": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "event-key-1"
+   },
+   "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+   "signature": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "event-key-0",
+    "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+    "version": "1"
+   },
+   "subject_ref": "connector-1"
+  },
+  {
+   "actor_role": "executor",
+   "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+   "event_index": 3,
+   "event_time": "2026-08-01T10:00:15Z",
+   "event_type": "EXECUTION_COMMITTED",
+   "payload": {
+    "amount": 12,
+    "nested": {
+     "deep": [
+      1,
+      [
+       2,
+       [
+        3
+       ]
+      ]
+     ]
+    }
+   },
+   "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+   "signature": {
+    "algorithm": "HMAC-SHA256",
+    "key_id": "event-key-1",
+    "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+    "version": "1"
+   },
+   "subject_ref": "permit-1"
+  }
+ ],
+ "keys": [
+  {
+   "algorithm": "HMAC-SHA256",
+   "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+   "key_id": "event-key-0"
+  },
+  {
+   "algorithm": "HMAC-SHA256",
+   "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+   "key_id": "event-key-1"
+  }
+ ],
+ "variants": [
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "the chain as written"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "OTHER"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a payload changed"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "B5A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a stored hash changed"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "6B127084A5EE2B564D9641AA28DBA381B1A6E75A068B0B3BAE50B501515912C8",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "1107FC99515DC6E30973C2EA55BC07C2AA1F711DA68AEFF4B41B149B364B54A2",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a back-link broken under a fresh hash and signature"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "BBB903E96D07BB60C5FEA11D21041E192AE89BA86FCFF83DD4CF191CABFB750C",
+     "event_index": 7,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "3218A5732ED80B35333CDF27CA99CACD74D1AC6F18AC01A4635D051B964E9F3B",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "33F02BAFE0BCCA3CEED69BBB17507D320356560D6E0B772076A710C3DC2193FD",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "BBB903E96D07BB60C5FEA11D21041E192AE89BA86FCFF83DD4CF191CABFB750C",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "88B0652C6AFDEA97C3F9259E45B085652A5CF4848542B3E29B34DDB83697BCE5",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "an index out of sequence"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "0D158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a signature changed"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "extra": "x",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a signature envelope with another field"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-9",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "EVENT_SIGNER_REQUIRED",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "the first envelope under an undeclared key"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "44698D5668B6CD75C243485C9E5282F251D8118DC239CF1B9BFED40A14540698",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "EVENT_SIGNER_REQUIRED",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    }
+   ],
+   "name": "a history without the rotated key"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "CAF959DFBD425EF7E20EF672B99DA6C6659CF2311E80A59ED79EAA76DCE53AA6",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "4F3C2E3E03AB5674974FBFB7004CB75C4C54610F54A6636060242FF481DF2DB9",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "66E1BBC290D95B3037806C7E278D480F0183D807B2ED110827609400E92FCC53",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "B87A2897B4AF7C5E19AEB3034AE2DBC83852FD00291FCB64DB9EB80CEB1B684F",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "an event after the rotation under the earlier key"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "EE290894DC6EF4C7EFD18509C224606ECC3644669E706FDEA07F26EA160726E5",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "4BA0446A8FB80255883963FEACBBB806473C790E426B58375713614C3DAEE79C",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "1919E6BEEE0492495B4A56842D2719177B5739A8CD232320AF2C1761852DEEE8",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "EE290894DC6EF4C7EFD18509C224606ECC3644669E706FDEA07F26EA160726E5",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "D60DD3E4E4DD9F2A5394CDE12EA8B9B3260D74B633DAC349BFD97041A4EE8FF3",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a rotation back to a key the chain used"
+  },
+  {
+   "events": [
+    {
+     "actor_role": "governance",
+     "event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "event_index": 0,
+     "event_time": "2026-08-01T10:00:00Z",
+     "event_type": "DECLARATION_ACTIVATED",
+     "payload": {
+      "declaration_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "note": "\u0410\u043a\u0442\u0438\u0432\u0430\u0446\u0438\u044f \u2014 ok",
+      "weights": [
+       0.5,
+       1e+16,
+       -0.0
+      ]
+     },
+     "previous_event_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "915E9591ED008D3A64CDA7235AB7DF9AB04C80D3432F18FEBD767D90FF07EB65",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "operator",
+     "event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "event_index": 1,
+     "event_time": "2026-08-01T10:00:05Z",
+     "event_type": "INTENT_EVALUATED",
+     "payload": {
+      "disposition": "REFUSAL",
+      "failed_checks": [
+       {
+        "code": "RESOURCE_WINDOW_LIMIT",
+        "resource_id": "document_units"
+       }
+      ],
+      "message_code": "RESOURCE_WINDOW_LIMIT"
+     },
+     "previous_event_hash": "75A585E890E688CCA535B089A9EB584082A472EEC74C18BD3FB5C7ADC8BAAE0F",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "FD158F039FF04824B6251F8BFE7C328F706890481717BF3A94B6EA06D6500FFF",
+      "version": "1"
+     },
+     "subject_ref": "intent-1"
+    },
+    {
+     "actor_role": "governance",
+     "event_hash": "FC14977F551D263D0ED2D814BA75C27D27826BD8A0704E3F6F137CF7088163A8",
+     "event_index": 2,
+     "event_time": "2026-08-01T10:00:10Z",
+     "event_type": "EVENT_SIGNER_ROTATED",
+     "payload": {
+      "algorithm": "HMAC-SHA256"
+     },
+     "previous_event_hash": "DE5B846442D4410D679BC5584317E2754CB7E454BDE9DD2BCAA345B78933B287",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-0",
+      "signature": "62509720F2A18C4A6DF16A0EF53192373C6CF5F78D977ABB1CB0B9165C46D6C3",
+      "version": "1"
+     },
+     "subject_ref": "connector-1"
+    },
+    {
+     "actor_role": "executor",
+     "event_hash": "48DE60237B597062D4D9D0F26A2D78CABB76C6DF31BE32D7C2C95044DEE08C8D",
+     "event_index": 3,
+     "event_time": "2026-08-01T10:00:15Z",
+     "event_type": "EXECUTION_COMMITTED",
+     "payload": {
+      "amount": 12,
+      "nested": {
+       "deep": [
+        1,
+        [
+         2,
+         [
+          3
+         ]
+        ]
+       ]
+      }
+     },
+     "previous_event_hash": "FC14977F551D263D0ED2D814BA75C27D27826BD8A0704E3F6F137CF7088163A8",
+     "signature": {
+      "algorithm": "HMAC-SHA256",
+      "key_id": "event-key-1",
+      "signature": "0C70866837E835C42650861A8A232A4BCB9A44D5D8DE1BEE7765C04FA650849C",
+      "version": "1"
+     },
+     "subject_ref": "permit-1"
+    }
+   ],
+   "expected": "not_verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "a rotation payload without a key"
+  },
+  {
+   "events": [],
+   "expected": "verified",
+   "keys": [
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d7a65726f",
+     "key_id": "event-key-0"
+    },
+    {
+     "algorithm": "HMAC-SHA256",
+     "key_hex": "727573742d766563746f722d6576656e742d6b65792d6f6e65",
+     "key_id": "event-key-1"
+    }
+   ],
+   "name": "an empty chain"
+  }
+ ]
+}

@@ -65,7 +65,7 @@
       "source_lines": "1687-1837, 5686-6055",
       "core_object": "Revision cost, finite authorized revision, query budget, and Evidence Isolation",
       "universal_use": "Authorized version change counted in a per-connector revision lineage, and isolated evidence references.",
-      "constraint": "The lineage registry admits only the next revision within the genesis budget, after predecessor closure, carrying at most its remaining structural capacity. Working mode makes that registry mandatory in the witnessed state bundle and refuses a second genesis for the same connector. This finite integer budget is not the core's strictly descending Lyapunov functional. Demonstration mode may omit the registry; changing the trusted connector identity or resetting the witness is outside the guarantee."
+      "constraint": "The lineage registry admits only the next revision within the genesis budget, after predecessor closure, carrying at most its free structural capacity and, apart from it, its whole escrow with what its live holding permits would add, which never becomes free capacity. Working mode makes that registry mandatory in the witnessed state bundle and refuses a second genesis for the same connector. This finite integer budget is not the core's strictly descending Lyapunov functional. Demonstration mode may omit the registry; changing the trusted connector identity or resetting the witness is outside the guarantee."
     },
     {
       "id": "A60-A61-BUDGET",
