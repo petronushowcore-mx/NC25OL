@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
-from contextlib import closing
-from datetime import datetime, timezone
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,10 +29,12 @@ from nc25_otcs_bridge import (  # noqa: E402
     OTCSReconciliationRequired,
     SQLiteOTCSOutbox,
     _OUTBOX_NULLABLE,
+    _OUTBOX_STATES,
     _plain_copy,
 )
 from nc25_universal_ledger import (  # noqa: E402
     ContractViolation,
+    DeclarationLineage,
     FixedClock,
     HmacDetachedSigner,
     IntegrityViolation,
@@ -39,8 +43,10 @@ from nc25_universal_ledger import (  # noqa: E402
     ROLE_OPERATOR,
     UniversalConnectionLedger,
     bind_fixture,
+    parse_utc,
     refuse_unreadable_database,
     sha256_hex,
+    utc_text,
     _normalize_declared_hash_case,
 )
 
@@ -221,6 +227,25 @@ class OTCSBridgeRegressions(unittest.TestCase):
             actor_scope=ROLE_GOVERNANCE,
         )
         self.outbox_path = self.temporary_root / "otcs-outbox.sqlite"
+        # The key the bridge derives for its row MAC; a store opened directly reads the
+        # bridge's rows only under it.
+        self.row_key = self.engine._derived_key("otcs-outbox-row")
+
+    def resign_rows(self, path=None) -> None:
+        """Write a fresh MAC on every stored row, as a holder of the key would.
+
+        For the tests whose subject is a guard BEHIND the MAC. A row edited in place
+        reaches that guard only if it carries the MAC of its new columns.
+        """
+        import nc25_otcs_bridge
+        with closing(sqlite3.connect(path or self.outbox_path)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            for row in connection.execute("SELECT * FROM otcs_bridge_outbox").fetchall():
+                connection.execute(
+                    "UPDATE otcs_bridge_outbox SET row_mac = ? "
+                    "WHERE project_id = ? AND idempotency_key = ?",
+                    (nc25_otcs_bridge._row_mac(self.row_key, row), row["project_id"],
+                     row["idempotency_key"]))
 
     def bridge(self, client, *, fault_hook=None) -> OTCSBridge:
         return OTCSBridge(
@@ -294,6 +319,9 @@ class OTCSBridgeRegressions(unittest.TestCase):
         )
 
         self.assertEqual(result["status"], "COMMITTED")
+        # The caller gets the engine's own answer beside the bridge's.
+        self.assertEqual((result["operator_result"]["disposition"], result["operator_result"]["permit_hash"]),
+                         ("ALLOW", result["permit_hash"]))
         self.assertEqual(client.calls, 1)
         request = client.requests[0]
         keys: set[str] = set()
@@ -1081,6 +1109,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             " state TEXT NOT NULL, request_json TEXT, receipt_json TEXT,"
             " execution_request_json TEXT, local_receipt_json TEXT,"
             " rejection_code TEXT, last_error TEXT, updated_at TEXT NOT NULL,"
+            " lease_owner TEXT, lease_until TEXT, row_mac TEXT,"
             " PRIMARY KEY (project_id, idempotency_key))"
         )
         connection.execute(
@@ -1091,14 +1120,14 @@ class OTCSBridgeRegressions(unittest.TestCase):
         connection.commit()
         connection.close()
 
-        outbox = SQLiteOTCSOutbox(foreign)
+        outbox = SQLiteOTCSOutbox(foreign, row_key=self.row_key)
         with self.assertRaisesRegex(OTCSBridgeError, r"^OTCS_OUTBOX_STATE(:|$)"):
             outbox.get("p-1", "k-1")
 
         # Control: an outbox this module created answers the same public read
         # without refusing, so the refusal above belongs to the planted row and
         # not to the read itself.
-        own = SQLiteOTCSOutbox(self.temporary_root / "own-outbox.sqlite")
+        own = SQLiteOTCSOutbox(self.temporary_root / "own-outbox.sqlite", row_key=self.row_key)
         self.assertIsNone(own.get("p-1", "k-1"))
 
     def test_a_database_that_lost_its_table_is_refused_as_absent_not_as_malformed(
@@ -1119,7 +1148,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         import sqlite3
 
         path = self.temporary_root / "vanishing-outbox.sqlite"
-        outbox = SQLiteOTCSOutbox(path)
+        outbox = SQLiteOTCSOutbox(path, row_key=self.row_key)
         self.assertIsNone(outbox.get("p-1", "k-1"))
         path.unlink()
 
@@ -1134,7 +1163,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         connection.commit()
         connection.close()
         with self.assertRaisesRegex(OTCSBridgeError, r"^OTCS_OUTBOX_COLUMNS: missing "):
-            SQLiteOTCSOutbox(wrong)
+            SQLiteOTCSOutbox(wrong, row_key=self.row_key)
 
         # A third fact under the same code, and one the guard's own reads can leak: the
         # statements that read the schema are statements, so a path holding bytes that are
@@ -1144,7 +1173,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         prose = self.temporary_root / "not-a-database.sqlite"
         prose.write_bytes(b"this file is a hundred bytes of ordinary prose, not a database.")
         with self.assertRaisesRegex(OTCSBridgeError, r"^OTCS_OUTBOX_COLUMNS: not a database$"):
-            SQLiteOTCSOutbox(prose)
+            SQLiteOTCSOutbox(prose, row_key=self.row_key)
 
         # A fourth, and the one that showed the classifier was too coarse: a real database
         # whose outbox NAME is a virtual table of a module this build lacks. `PRAGMA
@@ -1169,7 +1198,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         connection.close()
         with self.assertRaisesRegex(
                 OTCSBridgeError, r"^OTCS_OUTBOX_COLUMNS: unreadable: SQLITE_ERROR$"):
-            SQLiteOTCSOutbox(alien)
+            SQLiteOTCSOutbox(alien, row_key=self.row_key)
 
         # A fifth: a valid header over a schema page that is not. Guarding the header read
         # alone is not enough, because the create runs on the same connection after it.
@@ -1195,7 +1224,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             probe.close()
         with self.assertRaisesRegex(
                 OTCSBridgeError, r"^OTCS_OUTBOX_COLUMNS: malformed database$"):
-            SQLiteOTCSOutbox(readable_header)
+            SQLiteOTCSOutbox(readable_header, row_key=self.row_key)
 
         # And the other side of that classifier, by code, because it moved three times.
         # First it re-raised every OperationalError as transient, which let a database
@@ -1449,6 +1478,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 (stored.rstrip().rstrip("}") + ', "planted_amount": 1.5}',
                  operation["project_id"], operation["idempotency_key"]))
             store.commit()
+        # The subject is the number walk, behind the MAC; the edited row carries a fresh one.
+        self.resign_rows()
 
         record = self.bridge(client).outbox_record(
             operation["project_id"], operation["idempotency_key"])
@@ -2314,7 +2345,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
         # bound the copy returns what it was given; one container further it refuses with
         # the words the rows above require - the two sides of the boundary, one reader.
         for label, inside in (("a list nested 40 deep", nest(1, 40)),
-                              ("64 containers, the innermost empty", nest([], 63))):
+                              ("64 containers, the innermost empty", nest([], 63)),
+                              ("64 containers with a null inside", nest(None, 64))):
             with self.subTest(admitted=label):
                 self.assertEqual(_plain_copy(inside, "OTCS_OPERATION_FIELDS"), inside)
         with self.subTest(admitted="65 containers, the innermost empty"):
@@ -2361,7 +2393,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
 
         columns = sorted(base_row)
 
-        def plant(name, column, value):
+        def plant(name, column, value, put="?"):
             path = self.temporary_root / name
             row = dict(base_row, **{column: value})
             with closing(sqlite3.connect(path)) as connection:
@@ -2370,7 +2402,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     + ", PRIMARY KEY (project_id, idempotency_key))")
                 connection.execute(
                     "INSERT INTO otcs_bridge_outbox (" + ", ".join(columns) + ") VALUES ("
-                    + ", ".join("?" for _ in columns) + ")", [row[c] for c in columns])
+                    + ", ".join(put if c == column else "?" for c in columns) + ")", [row[c] for c in columns])
                 connection.commit()
             return OTCSBridge(self.engine, client, path)
 
@@ -2409,12 +2441,24 @@ class OTCSBridgeRegressions(unittest.TestCase):
              "OTCS_OUTBOX_ROW_JSON", "request_json: not an object"),
             ("an array in a nullable JSON column", "receipt_json", "[]",
              "OTCS_OUTBOX_ROW_JSON", "receipt_json: not an object"),
+            ("text that is no JSON", "receipt_json", "{", "OTCS_OUTBOX_ROW_JSON", "receipt_json"),
+            ("deeper than any parser", "request_json", "[" * 100_000, "OTCS_OUTBOX_ROW_JSON", "request_json"),
+            ("an integer past the digit limit", "receipt_json", "9" * 5000, "OTCS_OUTBOX_ROW_JSON", "receipt_json"),
+            ("a key that cannot be written back", "receipt_json", '{"\\ud800": 1}',
+             "OTCS_OUTBOX_ROW_TEXT", "receipt_json"),
+            ("a state nobody writes", "state", "SENT", "OTCS_OUTBOX_STATE", "SENT"),
         ):
             with self.subTest(stored=label, column=column):
                 with self.assertRaises(OTCSBridgeError) as raised:
                     plant(f"wrong-{column}-{label[:4]}.sqlite", column, value).outbox_record(*key)
                 self.assertEqual(raised.exception.code, code)
                 self.assertIn(detail, str(raised.exception))
+        with self.subTest(stored="text the driver cannot decode"):
+            # Only a CAST stores such bytes as text. It is refused before a recovery writes it back.
+            bridge = plant("undecodable-last-error.sqlite", "last_error", b"\xff\xfe", "CAST(? AS TEXT)")
+            with self.assertRaises(OTCSBridgeError) as raised:
+                bridge.outbox_record(*key)
+            self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_OUTBOX_ROW_TEXT", "last_error"))
         with self.subTest(stored="NULL where the schema allows it"):
             record = plant("null-last-error.sqlite", "last_error", None).outbox_record(*key)
             self.assertIsNone(record["last_error"])
@@ -2448,8 +2492,11 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 columns, connection.execute("SELECT * FROM otcs_bridge_outbox").fetchone()))
 
         def read_back(name, text):
+            import nc25_otcs_bridge
             path = self.temporary_root / name
             row = dict(base_row, request_json=text)
+            # The subject is the nesting walk, behind the MAC; the row carries the MAC of its text.
+            row["row_mac"] = nc25_otcs_bridge._row_mac(self.row_key, row)
             with closing(sqlite3.connect(path)) as connection:
                 connection.execute(
                     "CREATE TABLE otcs_bridge_outbox (" + ", ".join(columns)
@@ -2609,7 +2656,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 self.assertEqual({row[1] for row in schema if row[5]}, set(primary_key))
                 before = path.read_bytes()
                 with self.assertRaises(OTCSBridgeError) as refusal:
-                    SQLiteOTCSOutbox(path)
+                    SQLiteOTCSOutbox(path, row_key=self.row_key)
                 self.assertEqual(refusal.exception.code, "OTCS_OUTBOX_COLUMNS")
                 self.assertEqual(refusal.exception.detail, detail)
                 self.assertEqual(path.read_bytes(), before,
@@ -2627,7 +2674,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     self._write_outbox_schema(path, columns, key_collations)
                     with self.assertRaisesRegex(
                             OTCSBridgeError, r"^OTCS_OUTBOX_COLUMNS: primary key collation is not BINARY$"):
-                        SQLiteOTCSOutbox(path)
+                        SQLiteOTCSOutbox(path, row_key=self.row_key)
 
     def test_outbox_admits_equivalent_binary_key_schemas(self) -> None:
         """Key order, storage layout and unrelated indexes do not change key identity."""
@@ -2638,7 +2685,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     self._write_outbox_schema(
                         path, key_collations=("binary", "BiNaRy"), reverse_key=reverse,
                         without_rowid=without_rowid, extra_index=True)
-                    self.assertIsNone(SQLiteOTCSOutbox(path).get("project", "key"))
+                    self.assertIsNone(SQLiteOTCSOutbox(path, row_key=self.row_key).get("project", "key"))
 
     def test_outbox_queries_keep_binary_keys_under_column_collation(self) -> None:
         """Every read and update uses the key's identity, not the column's collation."""
@@ -2651,7 +2698,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 columns[position] = "NOCASE"
                 path = self.temporary_root / f"column-collation-{position}.sqlite"
                 self._write_outbox_schema(path, column_collations=columns)
-                outbox = SQLiteOTCSOutbox(path)
+                outbox = SQLiteOTCSOutbox(path, row_key=self.row_key)
                 selectors = [base.project_id, base.idempotency_key]
                 selectors[position] = selectors[position].swapcase()
                 self.assertNotEqual(selectors[position],
@@ -2704,10 +2751,12 @@ class OTCSBridgeRegressions(unittest.TestCase):
             grant,
             intent,
         )
+        # The same signing key, so the row MAC holds and the engine binding is what refuses:
+        # another declaration is another engine even under one key.
         other_engine = UniversalConnectionLedger(
             profile,
             declaration,
-            signing_key=b"synthetic-other-signing-key",
+            signing_key=b"synthetic-reference-signing-key",
             clock=self.clock,
             state_path=self.temporary_root / "other-ledger.sqlite",
             runtime_mode="demonstration")
@@ -2725,6 +2774,23 @@ class OTCSBridgeRegressions(unittest.TestCase):
         self.assertEqual(
             caught.exception.code,
             "OTCS_OUTBOX_ENGINE_BINDING",
+        )
+        # Under another signing key the row MAC is not that engine's, and refuses first.
+        foreign_engine = UniversalConnectionLedger(
+            profile,
+            declaration,
+            signing_key=b"synthetic-other-signing-key",
+            clock=self.clock,
+            state_path=self.temporary_root / "foreign-ledger.sqlite",
+            runtime_mode="demonstration")
+        with self.assertRaises(OTCSBridgeError) as caught:
+            OTCSBridge(foreign_engine, client, self.outbox_path).recover(
+                self.bundle["bridge_operation"]["project_id"],
+                self.bundle["bridge_operation"]["idempotency_key"],
+            )
+        self.assertEqual(
+            (caught.exception.code, caught.exception.detail),
+            ("OTCS_OUTBOX_ROW_MAC", "MAC does not match the row"),
         )
         self.assertEqual(client.calls, 0)
         self.assertEqual(client.effects, 0)
@@ -2748,7 +2814,9 @@ class OTCSBridgeRegressions(unittest.TestCase):
 
     @staticmethod
     def _rehash_admission_row(row):
-        # Model a writer who knows the public hash recipe, but not the engine key.
+        # Model a writer who knows the public hash recipe, but not the engine key. Stored
+        # through _store_admission_row, the row also carries a fresh MAC, as the writer holds the
+        # row key and not the permit key, so the admission binding is what must refuse it.
         request = row["request"]
         admission = request["admission"]
         row["operation_hash"] = sha256_hex(_normalize_declared_hash_case({
@@ -2768,6 +2836,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 (json.dumps(row["request"]), row["operation_hash"], row["permit_hash"],
                  row["state"], operation["project_id"], operation["idempotency_key"]),
             )
+        self.resign_rows()
 
     def test_stored_operation_is_bound_to_its_original_admission(self) -> None:
         bridge, client, original = self._prepared_admission_row()
@@ -2838,6 +2907,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
             with self.subTest(selector=column):
                 with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
                     connection.execute(f"UPDATE otcs_bridge_outbox SET {column}=?", (replacement,))
+                # Behind the MAC. The moved row carries the MAC of its new selector.
+                self.resign_rows()
                 altered_key = (replacement, key[1]) if column == "project_id" else (key[0], replacement)
                 with self.assertRaises(OTCSBridgeError) as caught:
                     bridge.recover(*altered_key)
@@ -2846,6 +2917,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 self.assertEqual(client.calls, 0)
                 with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
                     connection.execute(f"UPDATE otcs_bridge_outbox SET {column}=?", (original[column],))
+                self.resign_rows()
         # Changing BOTH the physical selector and the operation cannot manufacture
         # a new admitted project/key either, even with an honestly recomputed hash.
         for column, replacement in (("project_id", "other-project"),
@@ -2859,6 +2931,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 self._store_admission_row(row)
                 with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
                     connection.execute(f"UPDATE otcs_bridge_outbox SET {column}=?", (replacement,))
+                self.resign_rows()
                 altered_key = (replacement, key[1]) if column == "project_id" else (key[0], replacement)
                 with self.assertRaises(OTCSBridgeError) as caught:
                     bridge.recover(*altered_key)
@@ -2946,7 +3019,12 @@ class OTCSBridgeRegressions(unittest.TestCase):
                                  if item["evidence_type"] != "NC25_OTCS_BRIDGE_OPERATION"]
             return evidence
 
-        self.engine._evidence_resolver = resolve
+        # setUp wrote the state without a resolver; this process is constructed with one and adopts it.
+        self.engine = UniversalConnectionLedger(
+            self.bundle["profile"], self.bundle["declaration"],
+            signing_key=b"synthetic-reference-signing-key", clock=self.clock,
+            state_path=self.temporary_root / "ledger.sqlite", evidence_resolver=resolve,
+            runtime_mode="demonstration", adopt_resolver_configuration=True)
         bridge, client, prepared = self._prepared_admission_row()
         self.assertIn("NC25_OTCS_BRIDGE_OPERATION", seen)
         self.assertEqual(prepared["request"]["admission"], {
@@ -3328,6 +3406,353 @@ class OTCSBridgeRegressions(unittest.TestCase):
         )
         self.assertEqual(stored["state"], "RECONCILIATION_REQUIRED")
 
+    def test_a_refused_local_finalization_is_recorded_in_the_chain(self) -> None:
+        # The engine records the execution report it refuses. For the bridge that is the report
+        # of an OTCS outcome the Ledger no longer accepts, here once after a grant is revoked
+        # between the OTCS append and the local commit, and once after a definitive OTCS
+        # rejection that came back after the permit expired. Each row ends as before, and the
+        # chain holds one EXECUTION_REPORT_REFUSED bound to the execution request the row stores.
+        operation = self.bundle["bridge_operation"]
+        key = (operation["project_id"], operation["idempotency_key"])
+
+        def reports() -> list[dict]:
+            return [
+                event["payload"] for event in self.engine.ledger.events_copy()
+                if event["event_type"] == "EXECUTION_REPORT_REFUSED"
+            ]
+
+        def revoke_after_downstream_persisted(point: str) -> None:
+            if point == "after_downstream_persisted":
+                self.engine.revoke_grant(
+                    {
+                        "message_type": "authority_revocation",
+                        "grant_id": self.bundle["grant"]["grant_id"],
+                        "declaration_hash": self.engine.declaration_hash,
+                        "revoked_at": "2026-08-01T10:00:00Z",
+                        "revoked_by": self.bundle["declaration"]["governance"]["authority_issuer_id"],
+                        "reason_code": "APPROVAL_WITHDRAWN",
+                        "evidence_ref": "evidence://synthetic/otcs/late-withdrawal",
+                    },
+                    actor_scope=ROLE_GOVERNANCE,
+                )
+
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        with self.assertRaises(OTCSReconciliationRequired) as caught:
+            self.bridge(client, fault_hook=revoke_after_downstream_persisted).execute(
+                operation, self.bundle["intent"], self.bundle["evidence"]
+            )
+        self.assertEqual(
+            (caught.exception.code, caught.exception.detail),
+            ("OTCS_LOCAL_FINALIZATION_REFUSED", "AUTHORITY_REVOKED"),
+        )
+        stored = self.bridge(client).outbox_record(*key)
+        self.assertEqual((stored["state"], stored["last_error"]), ("RECONCILIATION_REQUIRED", "AUTHORITY_REVOKED"))
+        request = stored["execution_request"]
+        self.assertEqual(
+            reports(),
+            [{
+                "permit_hash": stored["permit_hash"],
+                "execution_request_hash": sha256_hex(_normalize_declared_hash_case(request)),
+                "outcome": "COMMITTED",
+                "downstream_receipt_hash": request["downstream_receipt_hash"].upper(),
+                "refusal_code": "AUTHORITY_REVOKED",
+            }],
+            "REFUSED_FINALIZATION_RECORDED_WITH_THE_OTCS_RECEIPT",
+        )
+        self.assertEqual((client.calls, client.effects), (1, 1))
+
+        class RefusesAfterExpiry:
+            """A definitive refusal, returned after the clock has passed the permit's expiry."""
+
+            def __init__(self, clock) -> None:
+                self.clock = clock
+                self.calls = 0
+                self.effects = 0
+
+            def append_event(self, request):
+                self.calls += 1
+                self.clock.advance(seconds=301)
+                raise OTCSAppendRejected("DOWNSTREAM_SYNTHETIC_REFUSAL")
+
+        self.setUp()
+        result = self.bridge(RefusesAfterExpiry(self.clock)).execute(
+            operation, self.bundle["intent"], self.bundle["evidence"]
+        )
+        stored = self.bridge(FakeOTCSClient(self.bundle["downstream_receipt"])).outbox_record(*key)
+        self.assertEqual(
+            (result["status"], stored["state"], stored["last_error"]),
+            ("NOT_EXECUTED", "NOT_EXECUTED", "PERMIT_EXPIRED"),
+        )
+        self.assertEqual(
+            [(report["outcome"], report["downstream_receipt_hash"], report["refusal_code"],
+              report["execution_request_hash"]) for report in reports()],
+            [("FAILED", None, "PERMIT_EXPIRED",
+              sha256_hex(_normalize_declared_hash_case(stored["execution_request"])))],
+            "REFUSED_FAILED_REPORT_RECORDED_WITHOUT_A_RECEIPT",
+        )
+
+    def _revoke_the_grant(self, revoked_at: str = "2026-08-01T10:00:00Z") -> None:
+        """Revoke the grant that the intent names, as its approver does when an approval is withdrawn."""
+        self.engine.revoke_grant(
+            {
+                "message_type": "authority_revocation",
+                "grant_id": self.bundle["intent"]["authority_grant_id"],
+                "declaration_hash": self.engine.declaration_hash,
+                "revoked_at": revoked_at,
+                "revoked_by": self.bundle["declaration"]["governance"]["approval_owner_id"],
+                "reason_code": "APPROVAL_WITHDRAWN",
+                "evidence_ref": "evidence://synthetic/otcs/approval-withdrawal/001",
+            },
+            actor_scope=ROLE_GOVERNANCE,
+        )
+
+    def _events_from_the_permit_on(self) -> list[str]:
+        """The types of the chain's events in chain order, starting at the issued permit."""
+        types = [event["event_type"] for event in self.engine.ledger.events_copy()]
+        return types[types.index("PERMIT_ISSUED"):]
+
+    def _assert_refused_after_the_append(self, client, bridge, refusal) -> None:
+        """Hold the row and the chain to what a revocation leaves once OTCS has made the append.
+
+        The execution report was refused, so no execution is recorded. The refused report is the
+        chain's last event, and it carries the digest of the receipt that OTCS returned.
+        """
+        operation = self.bundle["bridge_operation"]
+        receipt = self.bundle["downstream_receipt"]
+        row = bridge.outbox_record(operation["project_id"], operation["idempotency_key"])
+        self.assertEqual(
+            (refusal.code, refusal.detail),
+            ("OTCS_LOCAL_FINALIZATION_REFUSED", "AUTHORITY_REVOKED"),
+        )
+        self.assertEqual((client.calls, client.effects), (1, 1))
+        self.assertEqual(
+            (row["state"], row["last_error"], row["receipt"]),
+            ("RECONCILIATION_REQUIRED", "AUTHORITY_REVOKED", receipt),
+        )
+        self.assertEqual(
+            self._events_from_the_permit_on(),
+            ["PERMIT_ISSUED", "AUTHORITY_REVOKED", "EXECUTION_REPORT_REFUSED"],
+        )
+        report = self.engine.ledger.events_copy()[-1]["payload"]
+        self.assertEqual(
+            (report["permit_hash"], report["outcome"], report["refusal_code"]),
+            (row["permit_hash"], "COMMITTED", "AUTHORITY_REVOKED"),
+        )
+        self.assertEqual(
+            report["downstream_receipt_hash"],
+            receipt["receipt_digest"]["digest"],
+            "REFUSED_REPORT_CARRIES_THE_OTCS_RECEIPT_DIGEST",
+        )
+
+    def test_a_grant_revoked_before_the_permit_check_prevents_the_append(self) -> None:
+        # The grant is revoked once the permit is issued and its row is stored, before the bridge
+        # checks the permit. The check finds the permit invalidated, so nothing is sent to OTCS.
+        # The bridge has no execution to report, so the revocation is the chain's last event.
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+
+        def revoke_after_prepare(point: str) -> None:
+            if point == "after_prepare":
+                self._revoke_the_grant()
+
+        bridge = self.bridge(client, fault_hook=revoke_after_prepare)
+        result = bridge.execute(
+            self.bundle["bridge_operation"], self.bundle["intent"], self.bundle["evidence"]
+        )
+
+        self.assertEqual(
+            (result["status"], result["rejection_code"]), ("NOT_EXECUTED", "AUTHORITY_REVOKED")
+        )
+        self.assertEqual((client.calls, client.effects), (0, 0))
+        self.assertIsNone(result["otcs_receipt"])
+        self.assertIsNone(result["ledger_receipt"])
+        self.assertEqual(
+            self._events_from_the_permit_on(), ["PERMIT_ISSUED", "AUTHORITY_REVOKED"]
+        )
+
+    def test_a_permit_that_ends_on_the_way_to_the_call_stops_it(self) -> None:
+        """The permit is asked for again under the lease, after the wait for the outbox.
+
+        Here it ends once the row has moved to CALLING. A row that was never in a call becomes
+        NOT_EXECUTED, and one an earlier call left goes to reconciliation. OTCS hears of neither.
+        """
+        def expires():
+            self.clock.advance(seconds=300)
+
+        for label, end, reason in (
+            ("expired", expires, "PERMIT_EXPIRED"), ("revoked", self._revoke_the_grant, "AUTHORITY_REVOKED"),
+        ):
+            for earlier_call in (False, True):
+                with self.subTest(permit=label, earlier_call=earlier_call):
+                    self.setUp()
+                    bridge, client, _ = self._prepared_admission_row()
+                    key = self.operation_key()
+                    if earlier_call:
+                        bridge._outbox.transition(*key, {"PREPARED"}, "AMBIGUOUS")
+                    real = bridge._outbox.transition
+
+                    def then_the_permit_ends(*args, **kwargs):
+                        row = real(*args, **kwargs)
+                        if row["state"] == "CALLING":
+                            end()
+                        return row
+
+                    with patch.object(bridge._outbox, "transition", side_effect=then_the_permit_ends):
+                        if earlier_call:
+                            with self.assertRaises(OTCSReconciliationRequired) as raised:
+                                bridge.recover(*key)
+                            self.assertEqual((raised.exception.code, raised.exception.detail),
+                                             ("OTCS_PERMIT_NOT_LIVE_ON_RECOVERY", reason))
+                        else:
+                            self.assertEqual(bridge.recover(*key)["status"], "NOT_EXECUTED")
+                    row = bridge.outbox_record(*key)
+                    self.assertEqual(
+                        (row["state"], row["rejection_code"], row["lease_owner"], client.calls),
+                        ("RECONCILIATION_REQUIRED" if earlier_call else "NOT_EXECUTED", reason, None, 0))
+
+    def test_a_row_whose_permit_is_dead_is_never_marked_as_called(self) -> None:
+        """After that mark a crash would leave the row to reconciliation, though nothing was sent."""
+        for state, end in (("PREPARED", "NOT_EXECUTED"), ("AMBIGUOUS", "RECONCILIATION_REQUIRED")):
+            with self.subTest(state=state):
+                self.setUp()
+                bridge, client, _ = self._prepared_admission_row()
+                key = self.operation_key()
+                if state != "PREPARED":
+                    bridge._outbox.transition(*key, {"PREPARED"}, state)
+                self._revoke_the_grant()
+                with patch.object(bridge._outbox, "transition", side_effect=bridge._outbox.transition) as moved:
+                    if state == "PREPARED":
+                        bridge.recover(*key)
+                    else:
+                        with self.assertRaises(OTCSReconciliationRequired):
+                            bridge.recover(*key)
+                self.assertEqual(([call.args[3] for call in moved.call_args_list], client.calls), ([end], 0))
+
+    def test_a_last_check_that_fails_puts_the_row_back(self) -> None:
+        """Nothing was sent, so the row returns to what was known of it and a later recovery ends it."""
+        for earlier_call, state in ((False, "PREPARED"), (True, "AMBIGUOUS")):
+            for failure in (IntegrityViolation("LEDGER_CHAIN_FAILURE"), KeyboardInterrupt()):
+                with self.subTest(state=state, failure=type(failure).__name__):
+                    self.setUp()
+                    bridge, client, _ = self._prepared_admission_row()
+                    key = self.operation_key()
+                    if earlier_call:
+                        bridge._outbox.transition(*key, {"PREPARED"}, "AMBIGUOUS")
+                    check, asked = bridge._permit_not_live_reason, []
+
+                    def fails_the_second_time(row, operation):
+                        asked.append(row["state"])
+                        if len(asked) == 2:
+                            raise failure
+                        return check(row, operation)
+
+                    with patch.object(bridge, "_permit_not_live_reason", side_effect=fails_the_second_time):
+                        with self.assertRaises(type(failure)):
+                            bridge.recover(*key)
+                    row = bridge.outbox_record(*key)
+                    self.assertEqual((asked, row["state"], row["lease_owner"], client.calls),
+                                     ([state, "CALLING"], state, None, 0))
+                    self.assertEqual(self.bridge(client).recover(*key)["status"], "COMMITTED")
+                    self.assertEqual((client.calls, client.effects), (1, 1))
+
+    def test_a_grant_revoked_after_the_last_permit_check_does_not_stop_the_append(
+        self,
+    ) -> None:
+        # The bridge asks for the permit once more with the row in CALLING, and nothing but the
+        # call follows. A grant revoked after that answer does not stop the call, so OTCS makes the
+        # append although the grant is already revoked, and only the local commit is refused. No
+        # check of the bridge closes this moment.
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        bridge = self.bridge(client)
+        check = bridge._permit_not_live_reason
+        calls_at_revocation = []
+
+        def revoke_once_it_has_answered(row, operation):
+            reason = check(row, operation)
+            if row["state"] == "CALLING":
+                self._revoke_the_grant()
+                calls_at_revocation.append(client.calls)
+            return reason
+
+        with patch.object(
+            bridge, "_permit_not_live_reason", side_effect=revoke_once_it_has_answered
+        ):
+            with self.assertRaises(OTCSReconciliationRequired) as caught:
+                bridge.execute(
+                    self.bundle["bridge_operation"],
+                    self.bundle["intent"],
+                    self.bundle["evidence"],
+                )
+
+        self.assertEqual(calls_at_revocation, [0])
+        self._assert_refused_after_the_append(client, bridge, caught.exception)
+
+    def test_a_grant_revoked_after_the_append_leaves_the_same_record_and_no_second_call(
+        self,
+    ) -> None:
+        # The grant is revoked once OTCS has answered and its receipt is stored, before the local
+        # commit. The row ends in the same state and the chain in the same events as when the grant
+        # is revoked just before the call, and neither names the order of the two. A later
+        # recovery is refused, makes no second call and adds nothing to the chain.
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        calls_at_revocation = []
+
+        def revoke_after_downstream_persisted(point: str) -> None:
+            if point == "after_downstream_persisted":
+                self._revoke_the_grant()
+                calls_at_revocation.append(client.calls)
+
+        bridge = self.bridge(client, fault_hook=revoke_after_downstream_persisted)
+        operation = self.bundle["bridge_operation"]
+        with self.assertRaises(OTCSReconciliationRequired) as caught:
+            bridge.execute(operation, self.bundle["intent"], self.bundle["evidence"])
+
+        self.assertEqual(calls_at_revocation, [1])
+        self._assert_refused_after_the_append(client, bridge, caught.exception)
+
+        with self.assertRaises(OTCSReconciliationRequired) as repeated:
+            bridge.recover(operation["project_id"], operation["idempotency_key"])
+        self.assertEqual(
+            (repeated.exception.code, repeated.exception.detail),
+            ("OTCS_RECONCILIATION_REQUIRED", "AUTHORITY_REVOKED"),
+        )
+        self._assert_refused_after_the_append(client, bridge, caught.exception)
+
+    def test_a_permit_that_ends_with_its_grant_is_refused_before_the_call(self) -> None:
+        # The grant ends 60 seconds after the permit is issued, while the permit's own lifetime is
+        # 300 seconds, so the permit ends with the grant. Before the call the bridge reads the
+        # permit and not the grant, so it is the permit's earlier end that prevents an append under
+        # an ended grant. A later revocation does not change the reason the permit ended for.
+        grant = copy.deepcopy(self.bundle["grant"])
+        grant["grant_id"] = "synthetic-otcs-short-grant-001"
+        grant["valid_until"] = "2026-08-01T10:01:00Z"
+        self.engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+        self.bundle["intent"]["authority_grant_id"] = grant["grant_id"]
+        submission = (
+            self.bundle["bridge_operation"], self.bundle["intent"], self.bundle["evidence"]
+        )
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+
+        def pass_the_end_of_the_grant(point: str) -> None:
+            if point == "after_prepare":
+                self.clock.advance(seconds=60)
+
+        bridge = self.bridge(client, fault_hook=pass_the_end_of_the_grant)
+        result = bridge.execute(*submission)
+
+        self.assertEqual(
+            (result["status"], result["rejection_code"]), ("NOT_EXECUTED", "PERMIT_EXPIRED")
+        )
+        self.assertEqual((client.calls, client.effects), (0, 0))
+
+        self._revoke_the_grant(revoked_at=grant["valid_until"])
+        permit = self.engine.architect_permit(result["permit_hash"], actor_scope=ROLE_ARCHITECT)
+        self.assertEqual(
+            (permit["permit_body"]["expires_at"], permit["invalidated_reason"]),
+            (grant["valid_until"], "PERMIT_EXPIRED"),
+        )
+        self.assertEqual(bridge.execute(*submission)["rejection_code"], "PERMIT_EXPIRED")
+        self.assertEqual((client.calls, client.effects), (0, 0))
+
     def test_otcs_admissibility_field_is_rejected_as_receipt_shape(self) -> None:
         client = FakeOTCSClient(
             self.bundle["downstream_receipt"],
@@ -3583,6 +4008,10 @@ class OTCSBridgeRegressions(unittest.TestCase):
              lambda o: o["expected_head"]["event_digest"].__setitem__(
                  "object_id", "otcs-event-9999"),
              "OTCS_HEAD_EVENT_REF_MISMATCH"),
+            ("head: event of another kind",
+             lambda o: o["expected_head"]["event_digest"].__setitem__(
+                 "object_kind", "project_eventx"),
+             "OTCS_HEAD_EVENT_REF_MISMATCH"),
             ("head: history kind",
              lambda o: o["expected_head"]["history_digest"].__setitem__(
                  "object_kind", "project_historyx"),
@@ -3666,6 +4095,14 @@ class OTCSBridgeRegressions(unittest.TestCase):
              lambda r: r["event_digest"].__setitem__(
                  "object_id", "otcs-event-9999"),
              "OTCS_RECEIPT_EVENT_REF_MISMATCH"),
+            ("rcpt: event of another kind",
+             lambda r: r["event_digest"].__setitem__(
+                 "object_kind", "project_eventx"),
+             "OTCS_RECEIPT_EVENT_REF_MISMATCH"),
+            ("rcpt: digest of another receipt",
+             lambda r: r["receipt_digest"].__setitem__(
+                 "object_id", "otcs-receipt-9999"),
+             "OTCS_RECEIPT_DIGEST_REF_MISMATCH"),
             ("rcpt: digest ref mismatch",
              lambda r: r["receipt_digest"].__setitem__(
                  "object_kind", "append_receiptx"),
@@ -3847,7 +4284,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
             return copy.deepcopy(admitted_row["request"])
 
         def outbox(name):
-            return SQLiteOTCSOutbox(self.temporary_root / name)
+            return SQLiteOTCSOutbox(self.temporary_root / name, row_key=self.row_key)
 
         def bridge_for(name):
             return self.bridge(FakeOTCSClient(self.bundle["downstream_receipt"]))
@@ -3950,8 +4387,9 @@ class OTCSBridgeRegressions(unittest.TestCase):
     def test_no_stored_row_value_leaves_the_bridge_vocabulary(self) -> None:
         """A stored outbox value answers with a bridge refusal, never raw.
 
-        The outbox is plain SQLite without a MAC, and the bridge accepts a
-        database it did not create (the reason OTCS_OUTBOX_STATE left the
+        The outbox is plain SQLite, each planted row here carries the MAC of
+        its columns (so the value reaches what lies behind the MAC), and the
+        bridge accepts a database it did not create (the reason OTCS_OUTBOX_STATE left the
         internal-only list). A JSON column that did not parse - invalid text,
         an integer literal past the parser's digit limit, undecodable bytes -
         raised JSONDecodeError or ValueError out of the row decoder, past the
@@ -4094,9 +4532,19 @@ class OTCSBridgeRegressions(unittest.TestCase):
             case_engines[base_state] = (engine_on(case_ledger), case_ledger)
 
         def foreign_outbox(name, base_state, column, value, *, reset_engine=True):
+            import nc25_otcs_bridge
             path = self.temporary_root / name
             base_row, base_ledger = bases[base_state]
             row = dict(base_row, **{column: value})
+            # The sweep's subject lies behind the row MAC, so each planted row carries the MAC of
+            # its columns, as a holder of the key would write it, unless the MAC is the column
+            # swept. A value the MAC cannot be computed over (bytes) keeps the base row's MAC;
+            # the decoder refuses such a value by its column before the MAC is asked.
+            if column != "row_mac":
+                try:
+                    row["row_mac"] = nc25_otcs_bridge._row_mac(self.row_key, row)
+                except OTCSBridgeError:
+                    pass
             engine, case_ledger = case_engines[base_state]
             if reset_engine:
                 state_copy(base_ledger, case_ledger)
@@ -4167,6 +4615,15 @@ class OTCSBridgeRegressions(unittest.TestCase):
                         [base_row[name] for name in kept],
                     )
                     connection.commit()
+                if missing == "row_mac":
+                    # The table of the version before the MAC is migrated, and its row,
+                    # written without a MAC, is refused by name on the read.
+                    with self.assertRaisesRegex(OTCSBridgeError, r"^OTCS_OUTBOX_ROW_MAC(:|$)"):
+                        OTCSBridge(
+                            case_engines["LOCAL_COMMITTED"][0],
+                            FakeOTCSClient(self.bundle["downstream_receipt"]), path,
+                        ).outbox_record(*key)
+                    continue
                 # The store refuses where it is opened: construction is what raises, and the
                 # read below is never reached. Both are inside the assertion so the case still
                 # says that no public path sees the foreign table.
@@ -4894,36 +5351,44 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     bridge.execute(operation, self.bundle["intent"], self.bundle["evidence"])
                 self.assertEqual(bridge.outbox_record(*key)["lease_until"], until)
 
-    def test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable(self) -> None:
-        """An outbox an earlier version created has no lease columns, and opening it adds them.
+    def test_an_outbox_an_earlier_version_wrote_is_migrated_only_without_rows(self) -> None:
+        """An outbox an earlier version created lacks columns, and opening it adds them if it holds no row.
 
-        Built as that version built it: the twelve columns it declared, holding a genuine
-        admitted row in CALLING. Opening it adds the two lease columns, NULL in every row,
-        and rewrites nothing else; the row then reads with no lease, which counts as
-        expired, so it is recovered at once as that version recovered it - one call, one
-        effect. A second opening finds the columns there. Only a table of exactly those
-        twelve columns is migrated: one that lacks a column is refused by name as before,
-        and left as it was.
+        Built as each earlier version built it, with the twelve columns of the version before the
+        lease and the fourteen of the version before the row MAC. One that holds a genuine admitted
+        row in CALLING is refused by name before anything is written, so the file keeps its bytes and
+        the version that wrote the row can still bring it to its end. An empty one gains the columns
+        that version lacked and then takes an operation like any other, and a second opening finds
+        the columns there. Only a table of exactly one of those shapes is migrated, and one that lacks
+        another column is refused by name as before, and left as it was. A row without a MAC in a
+        table that has the column is refused on the public read and on recovery, before any call.
         """
         _, client, admitted = self._prepared_admission_row()
         key = (admitted["project_id"], admitted["idempotency_key"])
         with closing(sqlite3.connect(self.outbox_path)) as connection:
             connection.row_factory = sqlite3.Row
             stored = dict(connection.execute("SELECT * FROM otcs_bridge_outbox").fetchone())
-        twelve = [name for name in stored if name not in ("lease_owner", "lease_until")]
+        twelve = [name for name in stored if name not in ("lease_owner", "lease_until", "row_mac")]
         self.assertEqual(len(twelve), 12)
+        fourteen = [name for name in stored if name != "row_mac"]
+        self.assertEqual(len(fourteen), 14)
 
-        def legacy_outbox(name, columns):
+        def legacy_outbox(name, columns, *, with_a_row=True):
             path = self.temporary_root / name
             self._write_outbox_schema(path)
             with closing(sqlite3.connect(path)) as connection:
                 for column in set(twelve) - set(columns):
                     connection.execute("ALTER TABLE otcs_bridge_outbox DROP COLUMN " + column)
-                connection.execute(
-                    "INSERT INTO otcs_bridge_outbox (" + ", ".join(columns) + ") VALUES ("
-                    + ", ".join("?" for _ in columns) + ")",
-                    ["CALLING" if name == "state" else stored[name] for name in columns],
-                )
+                for column in ("lease_owner", "lease_until"):
+                    if column in columns:
+                        connection.execute(
+                            "ALTER TABLE otcs_bridge_outbox ADD COLUMN " + column + " TEXT")
+                if with_a_row:
+                    connection.execute(
+                        "INSERT INTO otcs_bridge_outbox (" + ", ".join(columns) + ") VALUES ("
+                        + ", ".join("?" for _ in columns) + ")",
+                        ["CALLING" if name == "state" else stored[name] for name in columns],
+                    )
                 connection.commit()
             return path
 
@@ -4932,17 +5397,38 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 return [row[1] for row in connection.execute(
                     "PRAGMA table_info(otcs_bridge_outbox)")]
 
-        legacy = legacy_outbox("legacy-outbox.sqlite", twelve)
-        self.assertEqual(columns_of(legacy), twelve)
-        bridge = OTCSBridge(self.engine, client, legacy)
-        self.assertEqual(columns_of(legacy), list(stored))
-        self.assertEqual(bridge.outbox_record(*key), dict(admitted, state="CALLING"))
-        OTCSBridge(self.engine, client, legacy)
-        self.assertEqual(columns_of(legacy), list(stored))
+        for label, columns in (("before the lease", twelve), ("before the row MAC", fourteen)):
+            with self.subTest(version=label, rows=1):
+                legacy = legacy_outbox(f"legacy-outbox-{len(columns)}.sqlite", columns)
+                self.assertEqual(columns_of(legacy), columns)
+                before = legacy.read_bytes()
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    OTCSBridge(self.engine, client, legacy)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.detail),
+                    ("OTCS_OUTBOX_ROW_MAC", "the outbox holds rows an earlier version wrote"))
+                self.assertEqual(columns_of(legacy), columns, "a refused outbox must keep its columns")
+                self.assertEqual(legacy.read_bytes(), before, "a refused outbox must keep its bytes")
+            with self.subTest(version=label, rows=0):
+                empty = legacy_outbox(f"empty-outbox-{len(columns)}.sqlite", columns, with_a_row=False)
+                self.assertEqual(columns_of(empty), columns)
+                OTCSBridge(self.engine, client, empty)
+                self.assertEqual(columns_of(empty), list(stored))
+                OTCSBridge(self.engine, client, empty)
+                self.assertEqual(columns_of(empty), list(stored))
+        self.assertEqual((client.calls, client.effects), (0, 0))
 
-        result = bridge.recover(*key)
-        self.assertEqual(result["status"], "COMMITTED")
-        self.assertEqual((client.calls, client.effects), (1, 1))
+        # A row that lost its MAC, or was written without one, in a table that has the column.
+        with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
+            connection.execute("UPDATE otcs_bridge_outbox SET state = 'CALLING', row_mac = NULL")
+        bridge = OTCSBridge(self.engine, client, self.outbox_path)
+        for surface in (bridge.outbox_record, bridge.recover):
+            with self.assertRaises(OTCSBridgeError) as raised:
+                surface(*key)
+            self.assertEqual(
+                (raised.exception.code, raised.exception.detail),
+                ("OTCS_OUTBOX_ROW_MAC", "row written without a MAC"))
+        self.assertEqual((client.calls, client.effects), (0, 0))
 
         # The other side of "exactly": eleven of the twelve is not that version's table.
         eleven = [name for name in twelve if name != "last_error"]
@@ -4950,7 +5436,7 @@ class OTCSBridgeRegressions(unittest.TestCase):
         with self.assertRaises(OTCSBridgeError) as raised:
             OTCSBridge(self.engine, client, short)
         self.assertEqual(raised.exception.code, "OTCS_OUTBOX_COLUMNS")
-        self.assertEqual(raised.exception.detail, "missing last_error,lease_owner,lease_until")
+        self.assertEqual(raised.exception.detail, "missing last_error,lease_owner,lease_until,row_mac")
         self.assertEqual(columns_of(short), eleven)
 
     def test_a_stored_lease_this_module_did_not_write_is_refused_by_name(self) -> None:
@@ -4983,6 +5469,8 @@ class OTCSBridgeRegressions(unittest.TestCase):
              "lease_owner: not a lease token"),
             ("an owner in upper case", "CALLING", token.upper(), "2026-08-01T10:02:00Z",
              "lease_owner: not a lease token"),
+            ("an owner in bytes", "CALLING", token.encode("ascii"), "2026-08-01T10:02:00Z",
+             "lease_owner: not text"),
             ("an expiry that is not a time", "CALLING", token, "soon",
              "lease_until: not a timestamp"),
             ("an expiry without a zone", "CALLING", token, "2026-08-01T10:02:00",
@@ -5009,15 +5497,878 @@ class OTCSBridgeRegressions(unittest.TestCase):
                 connection.execute("SELECT state, lease_owner FROM otcs_bridge_outbox").fetchone(),
                 ("CALLING", "not-a-token"))
 
-        # Control: the pair this module writes.
+        # Control: the pair this module writes. Planted by hand, it needs the MAC the module
+        # would have written with it; without one the row MAC refuses it before the lease is
+        # read, which the test of the MAC holds.
         plant("CALLING", token, "2026-08-01T10:02:00Z")
+        self.resign_rows()
         self.assertEqual(bridge.outbox_record(*key)["lease_owner"], token)
         with self.assertRaises(OTCSBridgeError) as raised:
             bridge.recover(*key)
         self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+        with self.assertRaises(OTCSBridgeError) as raised:  # no time to judge the lease by
+            bridge._outbox.transition(*key, {"CALLING"}, "AMBIGUOUS")
+        self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
         self.clock.advance(seconds=120)
         self.assertEqual(bridge.recover(*key)["status"], "COMMITTED")
         self.assertEqual((client.calls, client.effects), (1, 1))
+
+    def test_a_row_the_store_did_not_sign_is_refused_before_it_is_read(self) -> None:
+        """Every stored row carries the MAC of its columns, and a row without its own is refused.
+
+        A writer of the file without the key can forge a lease that blocks recovery, move a
+        row to another state, or put any other value in the MAC column; each edit is refused by
+        name on the public read, on recovery and inside the transition, before any call, and
+        the stored row is left as it was. A MAC under the engine's signing key itself is one
+        of them, because the row key is derived under its own label. The control signs the forged
+        lease with the store's key, and the read then returns it and recovery honours it.
+        """
+        import nc25_otcs_bridge
+
+        bridge, client, admitted = self._prepared_admission_row()
+        key = (admitted["project_id"], admitted["idempotency_key"])
+        token = "0123456789abcdef" * 2
+        lease = {"state": "CALLING", "lease_owner": token, "lease_until": "2099-01-01T00:00:00Z"}
+
+        def rows():
+            with closing(sqlite3.connect(self.outbox_path)) as connection:
+                connection.row_factory = sqlite3.Row
+                return [dict(row) for row in connection.execute("SELECT * FROM otcs_bridge_outbox")]
+
+        def write(assignments):
+            with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
+                connection.execute(
+                    "UPDATE otcs_bridge_outbox SET "
+                    + ", ".join(column + " = ?" for column in assignments),
+                    tuple(assignments.values()))
+
+        def under_signing_key():
+            row = dict(rows()[0], **lease)
+            return dict(lease, row_mac=nc25_otcs_bridge._row_mac(
+                b"synthetic-reference-signing-key", row))
+
+        original = rows()[0]
+        for label, assignments, detail in (
+            ("a lease that blocks recovery", lease, "MAC does not match the row"),
+            ("a row moved to another state", {"state": "AMBIGUOUS"}, "MAC does not match the row"),
+            ("a MAC that is not one", {"row_mac": "not-a-mac"}, "MAC does not match the row"),
+            ("a MAC outside ASCII", {"row_mac": "\u00e9" * 64}, "MAC does not match the row"),
+            ("a MAC under the engine's signing key", under_signing_key(),
+             "MAC does not match the row"),
+            ("no MAC", {"row_mac": None}, "row written without a MAC"),
+        ):
+            write(assignments)
+            before = rows()
+            for surface, read in (
+                ("outbox_record", bridge.outbox_record),
+                ("recover", bridge.recover),
+                ("transition", lambda *selectors: bridge._outbox.transition(
+                    *selectors, {"PREPARED", "CALLING", "AMBIGUOUS"}, "NOT_EXECUTED",
+                    now=self.clock.now())),
+            ):
+                with self.subTest(stored=label, surface=surface):
+                    with self.assertRaises(OTCSBridgeError) as raised:
+                        read(*key)
+                    self.assertEqual(
+                        (raised.exception.code, raised.exception.detail),
+                        ("OTCS_OUTBOX_ROW_MAC", detail))
+                    self.assertEqual(rows(), before, "a refused row was written")
+            write(original)
+        self.assertEqual(client.calls, 0)
+
+        # The control. The same forged lease under the store's key is a lease this store wrote.
+        write(lease)
+        self.resign_rows()
+        record = bridge.outbox_record(*key)
+        self.assertEqual(record["lease_owner"], token)
+        self.assertNotIn("row_mac", record, "the MAC is the store's, not part of the record")
+        with self.assertRaises(OTCSBridgeError) as raised:
+            bridge.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_CALL_IN_FLIGHT")
+        self.assertEqual(client.calls, 0)
+
+        for label, row_key in (("short", b"k" * 31), ("text", "k" * 32)):
+            with self.subTest(row_key=label):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    SQLiteOTCSOutbox(self.temporary_root / f"keyed-{label}.sqlite", row_key=row_key)
+                self.assertEqual(raised.exception.code, "OTCS_OUTBOX_ROW_KEY")
+                self.assertFalse((self.temporary_root / f"keyed-{label}.sqlite").exists())
+
+    # ---- one worker's reading of a row, and one worker's clock ------------------
+    def operation_key(self) -> tuple[str, str]:
+        operation = self.bundle["bridge_operation"]
+        return operation["project_id"], operation["idempotency_key"]
+
+    def submission(self) -> tuple[dict, dict, dict]:
+        return self.bundle["bridge_operation"], self.bundle["intent"], self.bundle["evidence"]
+
+    def worker(self, client, clock) -> OTCSBridge:
+        """A bridge of another process on the same two files, which reads this clock."""
+        return OTCSBridge(
+            UniversalConnectionLedger(
+                self.bundle["profile"], self.bundle["declaration"], signing_key=b"synthetic-reference-signing-key",
+                clock=clock, state_path=self.temporary_root / "ledger.sqlite", runtime_mode="demonstration",
+            ), client, self.outbox_path)
+
+    def test_a_recovery_moves_only_the_row_it_judged(self) -> None:
+        """A row read as PREPARED that another recovery drove meanwhile is refused, with no call.
+
+        Whether a rejection answers a first call or a retry is read from the state the call judged.
+        Here a second recovery runs entirely between the first one's reading and its move. OTCS makes
+        the append, the answer is lost and the row is AMBIGUOUS. Had the first recovery taken the row
+        from there, the port's refusal of its retry would have been recorded as a FAILED execution over
+        an append OTCS holds.
+        """
+        class LosesItsAnswerAndRefusesEveryRetry(FakeOTCSClient):
+            def append_event(self, request):
+                if self.effects:
+                    self.calls += 1
+                    raise OTCSAppendRejected("OTCS_STALE_HEAD")
+                super().append_event(request)
+                raise ConnectionError("the answer was lost")
+
+        self._prepared_admission_row()
+        client = LosesItsAnswerAndRefusesEveryRetry(self.bundle["downstream_receipt"])
+        first, key = self.bridge(client), self.operation_key()
+        permit_check = first._permit_not_live_reason
+
+        def second_recovery_meanwhile(row, operation):
+            if not client.calls:
+                with self.assertRaises(ConnectionError):
+                    self.bridge(client).recover(*key)
+            return permit_check(row, operation)
+
+        with patch.object(first, "_permit_not_live_reason", side_effect=second_recovery_meanwhile):
+            with self.assertRaises(OTCSBridgeError) as raised:
+                first.recover(*key)
+        self.assertEqual((raised.exception.code, client.calls, client.effects), ("OTCS_OUTBOX_CONFLICT", 1, 1))
+        self.assertEqual(first.outbox_record(*key)["state"], "AMBIGUOUS")
+        with self.assertRaises(OTCSReconciliationRequired) as raised:
+            first.recover(*key)
+        self.assertEqual(raised.exception.code, "OTCS_REJECTED_AFTER_PRIOR_CALL")
+        self.assertEqual(self._execution_events(), [], "no execution is recorded for an append nobody can settle")
+
+    def test_a_clock_that_reads_early_once_costs_no_reconciliation(self) -> None:
+        """One reading six seconds early, wherever it falls, leaves a row that a later recovery ends.
+
+        The engine refuses a report stamped more than five seconds before the permit or after its own
+        clock. Neither says anything about the permit, so neither may end the row.
+        """
+        class ReadsEarlyOnce:
+            def __init__(self, clock) -> None:
+                self.clock, self.at, self.readings = clock, 0, 0
+
+            def now(self):
+                self.readings += 1
+                return self.clock.now() - timedelta(seconds=6 if self.readings == self.at else 0)
+
+        for port, options, state, outcome in (
+            ("appends", {}, "LOCAL_COMMITTED", "COMMITTED"),
+            ("refuses", {"reject_code": "OTCS_STALE_HEAD"}, "LOCAL_FAILED", "FAILED"),
+        ):
+            at, readings = 1, 1
+            while at <= readings:
+                with self.subTest(port=port, reading=at):
+                    self.setUp()
+                    client = FakeOTCSClient(self.bundle["downstream_receipt"], **options)
+                    clock = ReadsEarlyOnce(self.clock)
+                    worker = self.worker(client, clock)
+                    clock.at, clock.readings = at, 0
+                    try:
+                        worker.execute(*self.submission())
+                    except (ContractViolation, OTCSBridgeError):
+                        pass
+                    readings = max(readings, clock.readings)
+                    later = self.bridge(client)
+                    if later.outbox_record(*self.operation_key()) is None:
+                        later.execute(*self.submission())
+                    else:
+                        later.recover(*self.operation_key())
+                    self.assertEqual(later.outbox_record(*self.operation_key())["state"], state)
+                    self.assertEqual([event["payload"]["receipt_seed"]["outcome"] for event in self._execution_events()],
+                                     [outcome])
+                    self.assertEqual((client.calls, client.effects), (1, int(port == "appends")))
+                at += 1
+            self.assertGreater(readings, 6, "the clock was read too few times to mean anything")
+
+    def test_a_worker_whose_clock_reads_before_the_permit_sends_nothing(self) -> None:
+        """Such a clock judges no permit. The row stays, and a worker with the right time ends it."""
+        bridge, client, prepared = self._prepared_admission_row()
+        key = self.operation_key()
+        # Six seconds early, and before the declaration itself began.
+        for early in ({"seconds": 6}, {"days": 400}):
+            with self.subTest(early=early):
+                worker = self.worker(client, FixedClock(self.clock.now() - timedelta(**early)))
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    worker.recover(*key)
+                self.assertEqual((raised.exception.code, client.calls), ("OTCS_CLOCK_BEFORE_PERMIT", 0))
+                self.assertEqual(bridge.outbox_record(*key), prepared)
+        # Five seconds are the engine's own tolerance.
+        worker = self.worker(client, FixedClock(self.clock.now() - timedelta(seconds=5)))
+        self.assertEqual(worker.recover(*key)["status"], "COMMITTED")
+        self.engine.ledger_head(actor_scope=ROLE_ARCHITECT)  # reads what the other process stored
+        self.assertEqual((client.calls, client.effects, len(self._execution_events())), (1, 1, 1))
+
+    def test_a_report_a_slow_clock_calls_future_waits_for_that_clock(self) -> None:
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+
+        def crash(point):
+            if point == "after_downstream_persisted":
+                raise RuntimeError("SYNTHETIC_CRASH")
+
+        with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_CRASH$"):
+            self.bridge(client, fault_hook=crash).execute(*self.submission())
+        key, bridge = self.operation_key(), self.bridge(client)
+        persisted = bridge.outbox_record(*key)
+        self.assertEqual(persisted["state"], "DOWNSTREAM_COMMITTED")
+        with self.assertRaises(ContractViolation) as raised:
+            self.worker(client, FixedClock(self.clock.now() - timedelta(seconds=6))).recover(*key)
+        self.assertEqual(raised.exception.code, "EXECUTION_TIME_IN_FUTURE")
+        self.assertEqual(bridge.outbox_record(*key), persisted)
+        self.assertEqual(bridge.recover(*key)["status"], "COMMITTED")
+        self.assertEqual((client.calls, client.effects), (1, 1))
+
+    def test_a_row_another_worker_finished_first_is_answered_as_it_stands(self) -> None:
+        """A second recovery ends the row between this worker's write and its reading of it.
+
+        The row then reads LOCAL_COMMITTED, or whatever the other worker reached. Taken for a rejection,
+        it was written over as LOCAL_FAILED, and the caller of an accepted append was told that OTCS
+        had rejected it.
+        """
+        for port, options, status, state, outcomes in (
+            ("appends", {}, "COMMITTED", "LOCAL_COMMITTED", ["COMMITTED"]),
+            ("refuses", {"reject_code": "OTCS_STALE_HEAD"}, "DOWNSTREAM_REJECTED", "LOCAL_FAILED", ["FAILED"]),
+            ("appends, and the permit has ended for the other", {}, None, "RECONCILIATION_REQUIRED", []),
+        ):
+            with self.subTest(port=port):
+                self.setUp()
+                client = FakeOTCSClient(self.bundle["downstream_receipt"], **options)
+                late = timedelta(seconds=0 if status else 301)
+                other = self.worker(client, FixedClock(self.clock.now() + late))
+                first, key = self.bridge(client), self.operation_key()
+                read, finished = first._outbox.get, []
+
+                def another_worker_first(*selectors):
+                    row = read(*selectors)
+                    if row is None or not row["state"].startswith("DOWNSTREAM_") or finished:
+                        return row
+                    finished.append(row["state"])
+                    try:
+                        finished.append(other.recover(*key)["status"])
+                    except OTCSReconciliationRequired as refused:
+                        finished.append(refused.code)
+                    return read(*selectors)
+
+                with patch.object(first._outbox, "get", side_effect=another_worker_first):
+                    if status:
+                        self.assertEqual(first.execute(*self.submission())["status"], status)
+                        self.assertEqual(finished[1], status)
+                    else:
+                        with self.assertRaises(OTCSReconciliationRequired) as raised:
+                            first.execute(*self.submission())
+                        self.assertEqual((finished[1], raised.exception.code),
+                                         ("OTCS_LOCAL_FINALIZATION_REFUSED", "OTCS_RECONCILIATION_REQUIRED"))
+                self.assertEqual((first.outbox_record(*key)["state"], client.calls), (state, 1))
+                self.engine.ledger_head(actor_scope=ROLE_ARCHITECT)  # reads what the other process stored
+                self.assertEqual([event["payload"]["receipt_seed"]["outcome"] for event in self._execution_events()],
+                                 outcomes)
+
+    def test_a_clock_before_the_grant_or_the_declaration_began_leaves_an_accepted_append(self) -> None:
+        """Such a clock is behind the permit's issue, and it says nothing against the permit."""
+        grant = copy.deepcopy(self.bundle["grant"])
+        grant.update(grant_id="synthetic-otcs-young-grant-001", valid_from=utc_text(self.clock.now()))
+        for stored in ("PREPARED", "DOWNSTREAM_COMMITTED"):
+            for behind, commits in ((1, True), (5, True), (6, False), (86400 * 400, False)):
+                with self.subTest(row=stored, seconds_behind=behind):
+                    self.setUp()
+                    self.engine.issue_grant(grant, actor_scope=ROLE_GOVERNANCE)
+                    submission = copy.deepcopy(self.submission())
+                    submission[1]["authority_grant_id"] = grant["grant_id"]
+                    client, key = FakeOTCSClient(self.bundle["downstream_receipt"]), self.operation_key()
+                    at = {"PREPARED": "after_prepare", "DOWNSTREAM_COMMITTED": "after_downstream_persisted"}[stored]
+
+                    def crash(point):
+                        if point == at:
+                            raise RuntimeError("SYNTHETIC_CRASH")
+
+                    with self.assertRaisesRegex(RuntimeError, "^SYNTHETIC_CRASH$"):
+                        self.bridge(client, fault_hook=crash).execute(*submission)
+                    bridge = self.bridge(client)
+                    row = bridge.outbox_record(*key)
+                    self.assertEqual(row["state"], stored)
+                    worker = self.worker(client, FixedClock(self.clock.now() - timedelta(seconds=behind)))
+                    if commits:
+                        self.assertEqual(worker.recover(*key)["status"], "COMMITTED")
+                    else:
+                        with self.assertRaises((ContractViolation, OTCSBridgeError)) as raised:
+                            worker.recover(*key)
+                        self.assertEqual(
+                            raised.exception.code,
+                            "OTCS_CLOCK_BEFORE_PERMIT" if stored == "PREPARED" else "EXECUTION_TIME_IN_FUTURE")
+                        self.assertEqual(bridge.outbox_record(*key), row)
+                        view = self.engine.architect_permit(row["permit_hash"], actor_scope=ROLE_ARCHITECT)
+                        self.assertEqual((view["reservation_active"], view["invalidated_reason"]), (True, None))
+                        self.assertEqual(bridge.recover(*key)["status"], "COMMITTED")
+                    self.assertEqual((client.calls, client.effects), (1, 1))
+
+    def test_a_lease_begins_when_the_outbox_lets_the_call_in(self) -> None:
+        """The wait for the outbox's lock takes nothing from the lease the call then holds."""
+        bridge, client, _ = self._prepared_admission_row()
+        key, rows, append, seen = self.operation_key(), bridge._outbox._rows, client.append_event, []
+
+        class WaitsForTheLock:
+            def __init__(self, connection, clock) -> None:
+                self.connection, self.clock = connection, clock
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def execute(self, statement, *arguments):
+                if statement == "BEGIN IMMEDIATE":
+                    self.clock.advance(seconds=30)
+                return self.connection.execute(statement, *arguments)
+
+        @contextmanager
+        def waits():
+            with rows() as connection:
+                yield WaitsForTheLock(connection, self.clock)
+
+        def during_the_call(request):
+            row = bridge.outbox_record(*key)
+            seen.append(parse_utc(row["lease_until"]) - self.clock.now())
+            return append(request)
+
+        with patch.object(bridge._outbox, "_rows", side_effect=waits), \
+                patch.object(client, "append_event", side_effect=during_the_call):
+            self.assertEqual(bridge.recover(*key)["status"], "COMMITTED")
+        self.assertEqual(seen, [timedelta(seconds=120)])
+
+    def test_one_reading_far_ahead_does_not_lengthen_the_lease_past_the_permit(self) -> None:
+        """Wherever a single late reading falls, the row is free again soon after the permit has ended."""
+        class ReadsAheadOnce:
+            def __init__(self, clock) -> None:
+                self.clock, self.at, self.readings = clock, 0, 0
+
+            def now(self):
+                self.readings += 1
+                return self.clock.now() + timedelta(days=365 if self.readings == self.at else 0)
+
+        at, readings, leases = 0, 0, []
+        while at <= readings:  # the first round, with no late reading, counts them
+            with self.subTest(reading=at):
+                self.setUp()
+                _bridge, client, prepared = self._prepared_admission_row()
+                ends = parse_utc(self.engine.architect_permit(
+                    prepared["permit_hash"], actor_scope=ROLE_ARCHITECT)["permit_body"]["expires_at"])
+                clock = ReadsAheadOnce(self.clock)
+                worker, append = self.worker(client, clock), client.append_event
+                clock.at, clock.readings = at, 0
+
+                def during_the_call(request):
+                    leases.append(parse_utc(worker.outbox_record(*self.operation_key())["lease_until"]))
+                    self.assertLessEqual(leases[-1], ends + timedelta(seconds=120))
+                    return append(request)
+
+                with patch.object(client, "append_event", side_effect=during_the_call):
+                    try:
+                        worker.recover(*self.operation_key())
+                    except (ContractViolation, OTCSBridgeError):
+                        pass
+                readings = max(readings, clock.readings)
+            at += 1
+        # One of the late readings did form the lease, and it counted as the permit's end.
+        self.assertIn(ends + timedelta(seconds=120), leases)
+
+    # ---- the stored row, one field at a time, under a good MAC ------------------
+    def test_each_stored_field_is_bound_to_the_engine_that_wrote_it(self) -> None:
+        bridge, client, prepared = self._prepared_admission_row()
+
+        def in_request(*path, value):
+            def change(row):
+                target = row["request"]
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+            return change
+
+        nc25 = "nc25_permit"
+        cases = (
+            ("message type", in_request("message_type", value="other"), "OTCS_OUTBOX_ENGINE_BINDING", "message_type"),
+            ("bridge version", in_request("bridge_version", value="9.9.9"), "OTCS_OUTBOX_ENGINE_BINDING", "bridge_version"),
+            ("permit hash", in_request(nc25, "permit_hash", value="A" * 64), "OTCS_OUTBOX_ENGINE_BINDING", "permit_hash"),
+            ("binding", in_request(nc25, "binding", "declaration_id", value="other-declaration"),
+             "OTCS_OUTBOX_ENGINE_BINDING", "binding"),
+            ("profile hash", in_request(nc25, "profile_hash", value="A" * 64), "OTCS_OUTBOX_ENGINE_BINDING", "profile_hash"),
+            ("declaration hash", in_request(nc25, "declaration_hash", value="A" * 64),
+             "OTCS_OUTBOX_ENGINE_BINDING", "declaration_hash"),
+            ("connector", in_request(nc25, "connector_id", value="other-connector"),
+             "OTCS_OUTBOX_ENGINE_BINDING", "connector_id"),
+            ("operation hash", lambda row: row.update(operation_hash="A" * 64),
+             "OTCS_OUTBOX_ADMISSION", "submission identity"),
+            ("text no store keeps", in_request("operation", "target_system_id", value="\ud800"),
+             "OTCS_OUTBOX_ROW_TEXT", "request_json"),
+        )
+        def without_items(row):
+            admission = row["request"]["admission"]
+            admission["evidence_bundle"]["items"] = None
+            row["operation_hash"] = OTCSBridge._submission_hash(
+                OTCSAppendOperation.from_mapping(row["request"]["operation"]), admission["intent"],
+                admission["evidence_bundle"])
+
+        cases += (("evidence items that are no list", without_items, "OTCS_EVIDENCE_BINDING", "reserved operation evidence"),)
+        for label, change, code, detail in cases:
+            with self.subTest(field=label):
+                row = copy.deepcopy(prepared)
+                change(row)
+                self._store_admission_row(row)
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    bridge.recover(*self.operation_key())
+                self.assertEqual((raised.exception.code, raised.exception.detail), (code, detail))
+        self.assertEqual(client.calls, 0)
+        self._store_admission_row(prepared)
+        self.assertEqual(bridge.recover(*self.operation_key())["status"], "COMMITTED")
+
+    def test_the_row_a_transition_returns_is_bound_to_the_engine_again(self) -> None:
+        # transition() reads the row back, and another holder of the key may have written it meanwhile.
+        bridge, client, _prepared = self._prepared_admission_row()
+        honest = bridge._outbox.transition
+
+        def written_meanwhile(*arguments, **options):
+            row = honest(*arguments, **options)
+            row["request"]["nc25_permit"]["declaration_hash"] = "A" * 64
+            return row
+
+        with patch.object(bridge._outbox, "transition", side_effect=written_meanwhile):
+            with self.assertRaises(OTCSBridgeError) as raised:
+                bridge.recover(*self.operation_key())
+        self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_OUTBOX_ENGINE_BINDING", "declaration_hash"))
+        self.assertEqual(client.calls, 0)
+
+    def test_a_permit_view_that_is_not_live_stops_the_row_before_any_call(self) -> None:
+        """The views no path of the engine gives today, handed over by hand, and the two that one does."""
+        def view(**changed):
+            honest = self.engine.architect_permit
+
+            def architect_permit(permit_hash, *, actor_scope):
+                return {**honest(permit_hash, actor_scope=actor_scope), **changed}
+            return architect_permit
+
+        bridge, client, _row = self._prepared_admission_row()
+        with patch.object(self.engine, "architect_permit", side_effect=view(permit_hash="A" * 64)):
+            with self.assertRaises(OTCSBridgeError) as raised:
+                bridge.recover(*self.operation_key())
+        self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_OUTBOX_PERMIT_BINDING", "permit_hash"))
+        with patch.object(self.engine, "architect_permit", side_effect=view(reservation_active=False)):
+            result = bridge.recover(*self.operation_key())
+        self.assertEqual((result["status"], bridge.outbox_record(*self.operation_key())["rejection_code"], client.calls),
+                         ("NOT_EXECUTED", "RESERVATION_INACTIVE", 0))
+
+        self.setUp()
+        bridge, client, _row = self._prepared_admission_row()
+        self.clock.advance(seconds=(parse_utc(self.bundle["declaration"]["expires_at"]) - self.clock.now()).total_seconds())
+        result = bridge.recover(*self.operation_key())
+        self.assertEqual((result["status"], bridge.outbox_record(*self.operation_key())["rejection_code"], client.calls),
+                         ("NOT_EXECUTED", "DECLARATION_OUTSIDE_VALIDITY", 0))
+
+    def test_a_row_prepared_before_a_revision_is_not_sent_after_it(self) -> None:
+        self.engine = UniversalConnectionLedger(
+            self.bundle["profile"], self.bundle["declaration"], signing_key=b"synthetic-reference-signing-key",
+            clock=self.clock, state_path=self.temporary_root / "revised.sqlite", runtime_mode="demonstration",
+            lineage=DeclarationLineage(b"synthetic-lineage-key", self.temporary_root / "lineage.sqlite"),
+        )
+        self.engine.activate(self.bundle["declaration"]["governance"]["approval_owner_id"],
+                             "evidence://synthetic/otcs/declaration-activation", actor_scope=ROLE_GOVERNANCE)
+        self.engine.issue_grant(self.bundle["grant"], actor_scope=ROLE_GOVERNANCE)
+        bridge, client, _row = self._prepared_admission_row()
+        self.engine.close_for_revision("B" * 64, actor_scope=ROLE_GOVERNANCE)
+        result = bridge.recover(*self.operation_key())
+        self.assertEqual((result["status"], bridge.outbox_record(*self.operation_key())["rejection_code"], client.calls),
+                         ("NOT_EXECUTED", "DECLARATION_NOT_ACTIVE", 0))
+
+    def test_each_field_of_the_recorded_decision_is_held_to_the_row(self) -> None:
+        bridge, client, prepared = self._prepared_admission_row()
+        honest = self.engine.architect_decision
+        for changed in ({"disposition": "REFUSAL"}, {"request_hash": "A" * 64}, {"permit_hash": "A" * 64},
+                        {"intent_id": "another-intent"}):
+            def altered(request_hash, *, actor_scope, changed=changed):
+                return {**honest(request_hash, actor_scope=actor_scope), **changed}
+
+            with self.subTest(changed=changed), patch.object(self.engine, "architect_decision", side_effect=altered):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    bridge.recover(*self.operation_key())
+                self.assertEqual((raised.exception.code, raised.exception.detail),
+                                 ("OTCS_OUTBOX_ADMISSION", "decision binding"))
+        self.assertEqual((client.calls, bridge.outbox_record(*self.operation_key())), (0, prepared))
+
+    def test_a_refusal_of_the_decision_lookup_keeps_its_own_code(self) -> None:
+        bridge, client, prepared = self._prepared_admission_row()
+        with patch.object(self.engine, "architect_decision", side_effect=ContractViolation("SYNTHETIC_REFUSAL")):
+            with self.assertRaises(ContractViolation) as raised:
+                bridge.recover(*self.operation_key())
+        self.assertEqual((raised.exception.code, client.calls), ("SYNTHETIC_REFUSAL", 0))
+        self.assertEqual(bridge.outbox_record(*self.operation_key()), prepared)
+
+    # ---- what the port and the caller hand over ---------------------------------
+    def test_a_receipt_for_another_head_is_not_this_operations(self) -> None:
+        receipt = copy.deepcopy(self.bundle["downstream_receipt"])
+        receipt["previous_head"]["history_digest"]["digest"] = "E" * 64
+        client = FakeOTCSClient(receipt)
+        bridge = self.bridge(client)
+        with self.assertRaises(OTCSReconciliationRequired) as raised:
+            bridge.execute(*self.submission())
+        self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_RECEIPT_UNUSABLE", "OTCS_RECEIPT_MISMATCH"))
+        self.assertEqual(raised.exception.__cause__.detail, "previous_head")
+        self.assertEqual(bridge.outbox_record(*self.operation_key())["state"], "RECONCILIATION_REQUIRED")
+
+    def test_an_evidence_type_that_is_no_text_is_refused_before_the_engine(self) -> None:
+        for wrong in (7, None, ["evidence"]):
+            with self.subTest(evidence_type=wrong):
+                evidence = copy.deepcopy(self.bundle["evidence"])
+                evidence["items"][0]["evidence_type"] = wrong
+                events = len(self.engine.ledger.events_copy())
+                client = FakeOTCSClient(self.bundle["downstream_receipt"])
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    self.bridge(client).execute(self.bundle["bridge_operation"], self.bundle["intent"], evidence)
+                self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_EVIDENCE_BINDING", "evidence_type"))
+                self.assertEqual((client.calls, len(self.engine.ledger.events_copy())), (0, events))
+
+    def test_a_text_is_admitted_up_to_its_greatest_length(self) -> None:
+        for field, code in (("signature_ref", "OTCS_RECEIPT_SIGNATURE_REF"), ("inclusion_proof_ref", "OTCS_RECEIPT_PROOF_REF")):
+            with self.subTest(field=field):
+                receipt = dict(self.bundle["downstream_receipt"], **{field: "r" * 500})
+                self.assertEqual(getattr(OTCSReceiptRef.from_mapping(receipt), field), "r" * 500)
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    OTCSReceiptRef.from_mapping(dict(receipt, **{field: "r" * 501}))
+                self.assertEqual(raised.exception.code, code)
+
+    def test_a_copy_keeps_values_and_no_class_of_the_caller(self) -> None:
+        class Number(int):
+            pass
+
+        class Real(float):
+            pass
+
+        class Pair(tuple):
+            pass
+
+        class EqualsOnlyItself(str):
+            """Two keys of these characters stand side by side in one dict."""
+            __hash__ = object.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        copied = _plain_copy({"number": Number(3), "real": Real(1.5), "pair": Pair((Number(1), "two"))}, "OTCS_RECEIPT_FIELDS")
+        self.assertEqual(copied, {"number": 3, "real": 1.5, "pair": (1, "two")})
+        self.assertEqual([type(copied[name]) for name in ("number", "real", "pair")] + [type(copied["pair"][0])],
+                         [int, float, tuple, int])
+        with self.assertRaises(OTCSBridgeError) as raised:
+            _plain_copy({EqualsOnlyItself("kind"): 1, EqualsOnlyItself("kind"): 2}, "OTCS_RECEIPT_FIELDS")
+        self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_RECEIPT_FIELDS", "a key named twice"))
+
+    def test_a_reference_equals_only_a_reference(self) -> None:
+        operation = OTCSAppendOperation.from_mapping(self.bundle["bridge_operation"])
+        reference = operation.payload
+        self.assertIs(reference.__eq__("text"), NotImplemented)
+        self.assertNotEqual(reference, "text")
+        self.assertEqual(reference, copy.deepcopy(reference))
+        # Equal references hash alike, whatever case their digests came in.
+        lower, upper = replace(reference, digest="ab" * 32), replace(reference, digest="AB" * 32)
+        self.assertEqual((lower, len({lower, upper, reference})), (upper, 2))
+        kind, digest = operation.legal_evidence[0]
+        for pairs in (([kind, digest],), ((kind,),), ((kind, digest, digest),), ((7, digest),)):
+            with self.subTest(pairs=str(pairs)[:40]):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    replace(operation, legal_evidence=(*pairs, *operation.legal_evidence[1:]))
+                self.assertEqual((raised.exception.code, raised.exception.detail),
+                                 ("OTCS_LEGAL_EVIDENCE_FIELDS", "expected a tuple of pairs"))
+
+    def _own_references(self):
+        operation = OTCSAppendOperation.from_mapping(self.bundle["bridge_operation"])
+        receipt = OTCSReceiptRef.from_mapping(self.bundle["downstream_receipt"])
+        return operation, receipt
+
+    def test_each_reference_inside_another_is_one_of_this_module(self) -> None:
+        # An object that only looks like a reference compares by code of its own.
+        operation, receipt = self._own_references()
+        for holder, names, code in (
+            (operation, ("governing_object", "payload"), "OTCS_HASH_REF_FIELDS"),
+            (operation, ("expected_head",), "OTCS_HEAD_FIELDS"),
+            (operation.expected_head, ("governing_digest", "event_digest", "history_digest"), "OTCS_HASH_REF_FIELDS"),
+            (receipt, ("previous_head",), "OTCS_HEAD_FIELDS"),
+            (receipt, ("event_digest", "receipt_digest", "log_root"), "OTCS_HASH_REF_FIELDS"),
+        ):
+            for name in names:
+                lookalike = SimpleNamespace(**vars(getattr(holder, name)))
+                for label, value in (("nothing", None), ("a lookalike", lookalike)):
+                    with self.subTest(holder=type(holder).__name__, field=name, value=label):
+                        with self.assertRaises(OTCSBridgeError) as raised:
+                            replace(holder, **{name: value})
+                        self.assertEqual(raised.exception.code, code)
+
+    def test_a_text_is_kept_without_the_class_of_the_caller(self) -> None:
+        class Text(str):
+            pass
+
+        operation, receipt = self._own_references()
+        for holder in (operation.payload, operation.expected_head, operation, receipt):
+            for name, value in vars(holder).items():
+                if type(value) is str:
+                    with self.subTest(holder=type(holder).__name__, field=name):
+                        kept = getattr(replace(holder, **{name: Text(value)}), name)
+                        self.assertEqual((type(kept), kept), (str, value))
+        pairs = tuple((Text(kind), reference) for kind, reference in operation.legal_evidence)
+        kept = replace(operation, legal_evidence=pairs).legal_evidence
+        self.assertEqual(({type(kind) for kind, _ in kept}, kept), ({str}, operation.legal_evidence))
+
+    def test_a_crash_after_the_local_commit_is_recovered_to_the_same_end(self) -> None:
+        """The engine holds the execution, and the row does not say so yet.
+
+        The recovery makes the stored report again, the engine replays its receipt, and the row
+        reaches the end it would have had. Nothing is sent and nothing is recorded a second time.
+        """
+        def crash(point):
+            if point == "after_local_commit":
+                raise _SimulatedCrash("SYNTHETIC_CRASH_AFTER_COMMIT")
+
+        for reject_code, status, state in ((None, "COMMITTED", "LOCAL_COMMITTED"),
+                                           ("OTCS_STALE_HEAD", "DOWNSTREAM_REJECTED", "LOCAL_FAILED")):
+            with self.subTest(status=status):
+                self.setUp()
+                client = FakeOTCSClient(self.bundle["downstream_receipt"], reject_code=reject_code)
+                with self.assertRaises(_SimulatedCrash):
+                    self.bridge(client, fault_hook=crash).execute(*self.submission())
+                recorded = self.engine.ledger.head()
+                result = self.bridge(client).recover(*self.operation_key())
+                self.assertEqual((result["status"], result["rejection_code"]), (status, reject_code))
+                self.assertEqual(result["ledger_receipt"]["ledger_event_hash"], recorded["head_hash"])
+                self.assertEqual(self.bridge(client).outbox_record(*self.operation_key())["state"], state)
+                self.assertEqual((self.engine.ledger.head(), client.calls), (recorded, 1))
+
+    # ---- the outbox asked directly ----------------------------------------------
+    def _connections(self, made=None, *, factory=sqlite3.Connection, **changed):
+        """Every connection the module opens, kept in `made`, of this class and with these options."""
+        real = sqlite3.connect
+
+        def connect(path, **options):
+            connection = real(path, factory=factory, **{**options, **changed})
+            if made is not None:
+                made.append(connection)
+            return connection
+
+        return patch("nc25_otcs_bridge.sqlite3.connect", side_effect=connect)
+
+    def _other_writer(self, path) -> str:
+        """What another process hears that asks to write now and does not wait."""
+        with closing(sqlite3.connect(path, timeout=0)) as other:
+            try:
+                other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                return str(error)
+        return "let in"
+
+    def _empty_earlier_outbox(self, name):
+        """An outbox of the version before the row MAC, without a row."""
+        path = self.temporary_root / name
+        self._write_outbox_schema(path)
+        with closing(sqlite3.connect(path)) as connection:
+            for column in ("lease_owner", "lease_until"):
+                connection.execute("ALTER TABLE otcs_bridge_outbox ADD COLUMN " + column + " TEXT")
+        return path
+
+    def test_no_other_writer_comes_between_the_read_of_a_row_and_its_write(self) -> None:
+        # Two workers that both read PREPARED would otherwise both move the row into a call.
+        import nc25_otcs_bridge
+
+        bridge, _client, row = self._prepared_admission_row()
+        operation = OTCSAppendOperation.from_mapping(self.bundle["bridge_operation"])
+        honest, heard = nc25_otcs_bridge._row_mac, []
+
+        def mac(key, stored):
+            if type(stored) is dict:  # the row about to be written, and not one that was read
+                heard.append(self._other_writer(self.outbox_path))
+            return honest(key, stored)
+
+        with patch("nc25_otcs_bridge._row_mac", side_effect=mac):
+            bridge._outbox.transition(*self.operation_key(), {"PREPARED"}, "AMBIGUOUS")
+            bridge._outbox.prepare(
+                replace(operation, idempotency_key="synthetic-otcs-another-key"),
+                row["operation_hash"], row["permit_hash"], row["request"])
+        self.assertEqual(heard, ["database is locked"] * 2)
+
+    def test_what_a_row_does_not_hold_is_stored_as_null(self) -> None:
+        bridge, _client, _row = self._prepared_admission_row()
+        bridge._outbox.transition(*self.operation_key(), {"PREPARED"}, "AMBIGUOUS")
+        with closing(sqlite3.connect(self.outbox_path)) as connection:
+            stored = connection.execute(
+                "SELECT receipt_json, execution_request_json, local_receipt_json, rejection_code, lease_owner "
+                "FROM otcs_bridge_outbox").fetchone()
+        self.assertEqual(stored, (None,) * 5)
+
+    def test_a_row_another_hand_changed_is_no_conflict(self) -> None:
+        # The change has to be named as what it is, before the row is compared with a submission.
+        bridge, _client, row = self._prepared_admission_row()
+        with closing(sqlite3.connect(self.outbox_path)) as connection, connection:
+            connection.execute("UPDATE otcs_bridge_outbox SET operation_hash = ?", ("A" * 64,))
+        operation = OTCSAppendOperation.from_mapping(self.bundle["bridge_operation"])
+        with self.assertRaises(OTCSBridgeError) as raised:
+            bridge._outbox.prepare(operation, row["operation_hash"], row["permit_hash"], row["request"])
+        self.assertEqual(raised.exception.code, "OTCS_OUTBOX_ROW_MAC")
+
+    def test_an_outbox_is_created_with_the_folders_above_it(self) -> None:
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        path = self.temporary_root / "not" / "there" / "yet.sqlite"
+        self.assertEqual(OTCSBridge(self.engine, client, path).execute(*self.submission())["status"], "COMMITTED")
+
+    def test_an_outbox_of_this_version_opens_while_another_process_writes(self) -> None:
+        _bridge, client, row = self._prepared_admission_row()
+        with closing(sqlite3.connect(self.outbox_path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with self._connections(timeout=0):
+                self.assertEqual(self.bridge(client).outbox_record(*self.operation_key()), row)
+
+    def test_an_earlier_outbox_is_changed_under_the_write_lock(self) -> None:
+        import nc25_otcs_bridge
+
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        path = self._empty_earlier_outbox("earlier.sqlite")
+        honest, heard = nc25_otcs_bridge._outbox_schema_detail, []
+
+        def detail(connection, columns):
+            if connection.in_transaction or not heard:
+                heard.append(self._other_writer(path))
+            return honest(connection, columns)
+
+        with patch("nc25_otcs_bridge._outbox_schema_detail", side_effect=detail):
+            OTCSBridge(self.engine, client, path)
+        self.assertEqual(heard, ["database is locked"])
+
+    def test_two_processes_that_open_an_earlier_outbox_change_it_once(self) -> None:
+        # The second one looks again once it may write, and finds the columns and a row of the first.
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+        path = self._empty_earlier_outbox("raced.sqlite")
+        first = []
+
+        class Second(sqlite3.Connection):
+            def execute(self, statement, *parameters):
+                if statement == "BEGIN IMMEDIATE" and not first:
+                    first.append(None)
+                    first[0] = open_and_execute()
+                return super().execute(statement, *parameters)
+
+        def open_and_execute():
+            return OTCSBridge(self.engine, client, path).execute(*self.submission())
+
+        with self._connections(factory=Second):
+            second = OTCSBridge(self.engine, client, path)
+        self.assertEqual(first[0]["status"], "COMMITTED")
+        self.assertEqual(second.outbox_record(*self.operation_key())["state"], "LOCAL_COMMITTED")
+
+    def test_a_file_that_broke_after_it_was_opened_is_named_and_let_go(self) -> None:
+        client = FakeOTCSClient(self.bundle["downstream_receipt"])
+
+        def damage_the_schema(path):
+            raw = bytearray(path.read_bytes())
+            raw[100:512] = b"\xff" * 412
+            path.write_bytes(bytes(raw))
+
+        def drop_a_column(path):
+            with closing(sqlite3.connect(path)) as connection:
+                connection.execute("ALTER TABLE otcs_bridge_outbox DROP COLUMN last_error")
+
+        for label, breaks, detail in (
+            ("another file", lambda path: path.write_bytes(b"no database at all " * 40), "not a database"),
+            ("a damaged schema", damage_the_schema, "malformed database"),
+            ("a column gone", drop_a_column, "missing last_error"),
+        ):
+            with self.subTest(broken=label):
+                path = self.temporary_root / f"broken-{len(label)}.sqlite"
+                bridge = OTCSBridge(self.engine, client, path)
+                breaks(path)
+                made = []
+                with self._connections(made), self.assertRaises(OTCSBridgeError) as raised:
+                    bridge.outbox_record(*self.operation_key())
+                self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_OUTBOX_COLUMNS", detail))
+                self.assertEqual(len(made), 1)
+                # A connection left open keeps the file from being replaced on some systems.
+                with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                    made[0].execute("SELECT 1")
+
+    def test_a_file_whose_index_bears_the_name_of_the_outbox_is_refused_by_what_the_create_answers(self) -> None:
+        path = self.temporary_root / "index-of-the-name.sqlite"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("CREATE TABLE other (value TEXT)")
+            connection.execute("CREATE INDEX otcs_bridge_outbox ON other (value)")
+        with self.assertRaises(OTCSBridgeError) as raised:
+            SQLiteOTCSOutbox(path, row_key=self.row_key)
+        self.assertEqual((raised.exception.code, raised.exception.detail),
+                         ("OTCS_OUTBOX_COLUMNS", "unreadable: SQLITE_ERROR"))
+
+    def test_the_outbox_holds_its_own_callers_to_the_state_machine(self) -> None:
+        bridge, _client, row = self._prepared_admission_row()
+        outbox, key = bridge._outbox, self.operation_key()
+        operation = OTCSAppendOperation.from_mapping(self.bundle["bridge_operation"])
+        # Another submission, permit or request under a key the store already holds.
+        for label, arguments in (
+            ("submission", ("A" * 64, row["permit_hash"], row["request"])),
+            ("permit", (row["operation_hash"], "A" * 64, row["request"])),
+            ("request", (row["operation_hash"], row["permit_hash"], dict(row["request"], message_type="other"))),
+        ):
+            with self.subTest(other=label):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    outbox.prepare(operation, *arguments)
+                self.assertEqual(raised.exception.code, "OTCS_IDEMPOTENCY_CONFLICT")
+        self.assertEqual(outbox.prepare(operation, row["operation_hash"], row["permit_hash"], row["request"]), row)
+        for arguments, options, detail in (
+            (({"PREPARED"}, "UNKNOWN"), {}, ""),
+            (({"PREPARED", "UNKNOWN"}, "AMBIGUOUS"), {}, ""),
+            (({"PREPARED"}, "AMBIGUOUS"), {"lease": ("a" * 32, "2026-08-01T10:02:00Z")}, "a lease outside CALLING"),
+        ):
+            with self.subTest(transition=str(arguments), options=options):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    outbox.transition(*key, *arguments, **options)
+                self.assertEqual((raised.exception.code, raised.exception.detail), ("OTCS_OUTBOX_TRANSITION", detail))
+        self.assertEqual(outbox.get(*key), row)
+        # A row that another process deleted between the write and the read of it.
+        with patch.object(outbox, "get", return_value=None):
+            for call in (lambda: outbox.prepare(operation, row["operation_hash"], row["permit_hash"], row["request"]),
+                         lambda: outbox.transition(*key, {"PREPARED"}, "PREPARED")):
+                with self.assertRaises(OTCSBridgeError) as raised:
+                    call()
+                self.assertEqual(raised.exception.code, "OTCS_OUTBOX_MISSING")
+        # Every state of the machine is one a caller may name.
+        self.assertEqual(outbox.transition(*key, set(_OUTBOX_STATES), "AMBIGUOUS")["state"], "AMBIGUOUS")
+
+    def test_a_busy_outbox_keeps_the_type_that_tells_the_caller_to_retry(self) -> None:
+        """A locked database is no verdict on the file, whichever statement of the store meets it."""
+        bridge, client, _row = self._prepared_admission_row()
+        real, locked_at = sqlite3.connect, []
+
+        class Busy(sqlite3.Connection):
+            def execute(self, statement, *parameters):
+                if statement.lstrip().startswith(locked_at[-1]):
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+                return super().execute(statement, *parameters)
+
+        def read():
+            bridge.outbox_record(*self.operation_key())
+
+        def create():
+            OTCSBridge(self.engine, client, self.temporary_root / f"fresh-{len(locked_at)}.sqlite")
+
+        for statement, call in (
+            ("PRAGMA schema_version", read), ("PRAGMA table_xinfo", read), ("SELECT ", read), ("CREATE TABLE", create),
+        ):
+            with self.subTest(statement=statement):
+                locked_at.append(statement)
+                with patch("nc25_otcs_bridge.sqlite3.connect",
+                           side_effect=lambda path, **options: real(path, factory=Busy, **options)):
+                    with self.assertRaises(sqlite3.OperationalError) as raised:
+                        call()
+                self.assertEqual(str(raised.exception), "database is locked")
+        read()
 
 
 if __name__ == "__main__":

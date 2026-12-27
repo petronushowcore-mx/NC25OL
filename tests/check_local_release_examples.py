@@ -19,16 +19,18 @@ EXAMPLES = ROOT / "examples" / "local_release"
 TASK_HANDOFF_MUTATIONS = ("receive before commit", "return leaves the task open")
 HANDOFF_MUTATION_DRIVER = "examples/task_handoff/mutate_task_handoff.py"
 HANDOFF_RECEIPT = "TASK_HANDOFF_MUTATION_RECEIPT="
+# Paths under examples/. Each script takes --scratch and exits with an error when one of its mutations is missed.
 MUTATION_SCRIPTS = (
-    "mutate_scenario.py",
-    "mutate_document_session.py",
-    "mutate_document_release.py",
-    "mutate_exchange.py",
-    "mutate_quickstart.py",
+    "local_release/mutate_scenario.py",
+    "local_release/mutate_document_session.py",
+    "local_release/mutate_document_release.py",
+    "local_release/mutate_exchange.py",
+    "local_release/mutate_quickstart.py",
+    "wire_transfer/mutate_wire.py",
 )
 # The checks main() runs, in order. EXAMPLE_CHECKS counts the ones that completed against this list.
 EXAMPLE_CHECKS = ("unittest", "quickstart", *MUTATION_SCRIPTS,
-                  "task_handoff_tests", "task_handoff_quickstart", "task_handoff_mutations")
+                  "task_handoff_tests", "task_handoff_quickstart", "task_handoff_mutations", "wire_transfer_tests")
 COMPLETED = []
 
 
@@ -253,7 +255,7 @@ def main():
         raise SystemExit("EXAMPLE_SCRATCH_INSIDE_PACKAGE")
     with tempfile.TemporaryDirectory(prefix="nc25-local-release-", dir=temporary_root) as scratch:
         for name in MUTATION_SCRIPTS:
-            run(name, EXAMPLES / name, "--scratch", scratch)
+            run(name, ROOT / "examples" / name, "--scratch", scratch)
 
     handoff = ROOT / "examples" / "task_handoff"
     check_suite("task_handoff_tests", handoff, "TASK_HANDOFF_UNITTEST_INCOMPLETE")
@@ -265,6 +267,8 @@ def main():
     receipt = {"driver": HANDOFF_MUTATION_DRIVER, "returncode": mutations.returncode, "stdout": mutations.stdout,
                "stdout_text_sha256": hashlib.sha256(mutations.stdout.encode("utf-8")).hexdigest()}
     print(HANDOFF_RECEIPT + json.dumps(receipt, ensure_ascii=True, separators=(",", ":")), flush=True)
+
+    check_suite("wire_transfer_tests", ROOT / "examples" / "wire_transfer", "WIRE_TRANSFER_UNITTEST_INCOMPLETE")
 
     # A check that main() no longer runs, or runs out of order, is a failure, not a smaller total.
     if tuple(COMPLETED) != EXAMPLE_CHECKS:

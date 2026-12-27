@@ -20,6 +20,12 @@ IMAGE_SUFFIXES = (".gif", ".png", ".jpg", ".jpeg", ".webp")
 BINARY_IMAGE_PLACEHOLDER = (
     "[BINARY IMAGE OMITTED FROM TEXT BODY; SIZE AND SHA256 ABOVE ARE AUTHORITATIVE]"
 )
+# Model weights shipped by a profile are tensors, not text. The profile pins
+# them in its own SHA256SUMS and its tests check their bytes.
+MODEL_SUFFIXES = (".safetensors",)
+BINARY_MODEL_PLACEHOLDER = (
+    "[BINARY MODEL WEIGHTS OMITTED FROM TEXT BODY; SIZE AND SHA256 ABOVE ARE AUTHORITATIVE]"
+)
 
 
 def sha256_hex(data: bytes) -> str:
@@ -116,6 +122,8 @@ def build_artifact(root: Path, output_path: Path) -> dict[str, Any]:
             parts.append(BINARY_DOCX_PLACEHOLDER)
         elif suffix in IMAGE_SUFFIXES:
             parts.append(BINARY_IMAGE_PLACEHOLDER)
+        elif suffix in MODEL_SUFFIXES:
+            parts.append(BINARY_MODEL_PLACEHOLDER)
         else:
             parts.append(entry["payload"].decode("utf-8").rstrip("\n"))
         parts.append("")

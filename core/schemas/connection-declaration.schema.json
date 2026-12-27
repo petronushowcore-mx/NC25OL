@@ -141,7 +141,7 @@
     "revision": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The declaration's place in its connector's revision lineage. Consumed at activation against the lineage registry: a genesis (revision_index 0, no predecessor) opens the lineage and fixes revision_budget; a successor is admitted only as the next index after a closed head that names it, under the same budget, with at most the carried structural capacity.",
+      "description": "The declaration's place in its connector's revision lineage. Consumed at activation against the lineage registry. A genesis (revision_index 0, no predecessor) opens the lineage and fixes revision_budget; a successor is admitted only as the next index after a closed head that names it, under the same budget. It takes the escrow its predecessor carried whole, and the free structural capacity its predecessor carried up to what its own declared capacity leaves beside that escrow, so a smaller successor gives up free capacity only.",
       "required": [
         "revision_index",
         "predecessor_declaration_hash",
@@ -296,7 +296,7 @@
           "const": "3.0"
         },
         "doi": {
-          "const": "10.17605/OSF.IO/NHTC5"
+          "const": "10.17605/OSF.IO/69XJV"
         },
         "sha256": {
           "const": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"

@@ -60,7 +60,7 @@ MUTATIONS = (
      "result = self.engine.evaluate_intent(row['intent'], row['evidence'], actor_scope='nc25.operator')",
      "result = {'permit_hash': row['permit_hash'], 'disposition': 'ALLOW'}"),
     ('expired-permit-can-finalize', 7, SDK,
-     '        if now >= parse_utc(record.body["expires_at"]):\n            record.reservation_active = False\n            record.invalidated_reason = "PERMIT_EXPIRED"\n            raise ContractViolation("PERMIT_EXPIRED")',
+     '        if now >= parse_utc(record.body["expires_at"]):\n            record.reservation_active = False\n            record.invalidated_reason = "PERMIT_EXPIRED"\n            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)\n            raise ContractViolation("PERMIT_EXPIRED") from failure',
      '        # Regression: permit expiry no longer prevents finalization.'),
     ('consumed-replay-requires-live-permit', 8, SDK,
      '        if record is not None and record.consumed:\n            replay = self.execution_replays.get(permit_hash)',

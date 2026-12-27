@@ -1,6 +1,6 @@
 # Local preview release and declaration exchange
 
-This example composes three local components: an OTCS registration preview,
+This example composes three local components, an OTCS registration preview,
 a document-release gateway, and an exchange of declaration conditions and an
 attributed objection. It uses synthetic identities and a loopback HTTP target.
 It does not register a project with OTCS or connect a live witness.
@@ -37,7 +37,7 @@ against the same account and not a production network service.
 
 One target transaction stores the exact document bytes, receipt and head. The
 Ledger and outbox have separate SQLite databases. There is no shared transaction
-across these systems: an effect which cannot be finalized enters
+across these systems, so an effect which cannot be finalized enters
 `RECONCILIATION_REQUIRED`. Revocation is checked before the call, but a concurrent
 revocation after that check is not atomically coupled to the target transaction.
 The authenticated target and its receipt are trusted. The gateway serializes one
@@ -64,7 +64,7 @@ against slow input. The command is for local synthetic runs only.
 ## Run the Python checks
 
 From the Ledger package root, using Python 3.11, 3.12 or 3.14 with the package's pinned
-dependencies installed:
+dependencies installed, run this command.
 
 ```text
 python -B tests/check_local_release_examples.py
@@ -93,7 +93,7 @@ licence remain its own. Node 24.14.1 was used for this example.
 
 Set `OTCS_TEST_SCRATCH` to an existing absolute directory outside both packages.
 Set `OTCS_DEPENDENCIES` to the absolute `package.json` of that candidate's installed
-dependency environment, as required by the candidate's loader. Then run:
+dependency environment, as required by the candidate's loader. Then run these two commands.
 
 ```text
 node examples/local_release/export_preview.mjs --candidate /absolute/otcs-0.2 --output /absolute/scratch/preview.json
@@ -107,7 +107,7 @@ exchange, keeps `otcs_admitted: false` and `live_witnesses_connected: false`, an
 contains no credentials. Keys are not saved; the run directory alone cannot
 restore the session's authority.
 
-The optional producer checks require the same candidate and environment:
+The optional producer checks require the same candidate and environment.
 
 ```text
 node examples/local_release/test_export_preview.mjs --candidate /absolute/otcs-0.2
@@ -120,11 +120,11 @@ mutation checks run copies and preserve the candidate source.
 
 ## Files
 
-- `scenario.py`: generic document session, preview specialization and local report.
-- `document_release.py`: loopback target, authenticated client and durable outbox.
-- `exchange.py`: declaration projection and non-executable objection validation.
-- `export_preview.mjs`: synthetic preview producer using the OTCS candidate.
-- `test_*.py`, `mutate_*.py`, `test_export_preview.mjs`: executable checks.
+- `scenario.py` holds the generic document session, preview specialization and local report.
+- `document_release.py` holds the loopback target, authenticated client and durable outbox.
+- `exchange.py` holds the declaration projection and non-executable objection validation.
+- `export_preview.mjs` is the synthetic preview producer using the OTCS candidate.
+- `test_*.py`, `mutate_*.py` and `test_export_preview.mjs` are the executable checks.
 
 The package's MIT terms apply to this example directory. No NC2.5 core source,
 OTCS source, runtime database, credentials or generated preview is included here.

@@ -14,8 +14,8 @@ sys.path[:0] = [str(HERE), str(HERE.parents[1] / "sdk" / "python")]
 
 from unittest import mock
 
-from handoff import MemoryTransport, TaskHandoff
-from nc25_universal_ledger import ContractViolation, FixedClock, IntegrityViolation
+from handoff import TASK_ACTIONS, MemoryTransport, TaskHandoff
+from nc25_universal_ledger import ContractViolation, FixedClock, IntegrityViolation, utc_text
 
 
 TASK = "sample-task"
@@ -67,6 +67,22 @@ class StaleTransport(MemoryTransport):
         if self.stale is None:
             self.stale = super().send(destination, "ab" * 32, payload)
         return dict(self.stale)
+
+
+class InterruptedRows(list):
+    """The rows a reader holds for a slot, whose first append stops right before or right after it keeps the row."""
+
+    def __init__(self, moment):
+        super().__init__()
+        self.moment = moment
+
+    def append(self, row):
+        moment, self.moment = self.moment, None
+        if moment == "before":
+            raise InterruptedError(moment)
+        super().append(row)
+        if moment == "after":
+            raise InterruptedError(moment)
 
 
 class LostRowTransport(MemoryTransport):
@@ -155,6 +171,26 @@ class IncompleteRowTransport(MemoryTransport):
         return row
 
 
+class MalformedRowsTransport(MemoryTransport):
+    """Show, before the slot's real rows, rows that name no delivery."""
+
+    def show(self, slot):
+        return [{"slot": slot, "attempt": "no-payload", "key": "AB" * 32},
+                {"slot": slot, "attempt": "text-payload", "key": "AB" * 32, "payload": "not bytes"},
+                ["not", "a", "mapping"], *super().show(slot)]
+
+
+class LowerKeyTransport(MemoryTransport):
+    """Hand back every row with its key in lower case."""
+
+    def row(self, destination, attempt):
+        row = super().row(destination, attempt)
+        return None if row is None else dict(row, key=row["key"].lower())
+
+    def show(self, slot):
+        return [dict(row, key=row["key"].lower()) for row in super().show(slot)]
+
+
 class IncompleteAckTransport(MemoryTransport):
     """Store the envelope, then answer the first send with what the given function makes of the receipt."""
 
@@ -238,6 +274,29 @@ class LostExecutorCoordinatorOnceTransport(MemoryTransport):
 
 class Interruption(BaseException):
     """An interruption that is not an ordinary error."""
+
+
+class FreshAttemptTransport(MemoryTransport):
+    """Store every send as an attempt of its own, a repeated one included."""
+
+    def send(self, destination, key, payload):
+        attempt = f"attempt-{len(self.rows) + 1}"
+        self.rows[attempt] = {"slot": destination, "attempt": attempt, "key": key, "payload": payload}
+        self.inbox.setdefault(destination, []).append(self.rows[attempt])
+        return {"status": "STORED", "attempt_id": attempt, "payload_hash": hashlib.sha256(payload).hexdigest()}
+
+
+class InterruptedAfterAnswer(TaskHandoff):
+    """Stop the first delivery after its answer is confirmed, before the delivery record names the attempt."""
+
+    stopped = False
+
+    def classify(self, *arguments):
+        answer = super().classify(*arguments)
+        if not self.stopped:
+            self.stopped = True
+            raise Interruption("INTERRUPTED_AFTER_ANSWER")
+        return answer
 
 
 class InterruptedBeforeSend(TaskHandoff):
@@ -451,6 +510,16 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.family.commit(delegated["permit"])["outcome"], "REPLAY_REFUSED")
         self.assertEqual(self.family.tasks[TASK], closed, "SETTLED_DELIVERY_REAPPLIED")
 
+    def test_a_task_takes_two_delegations_and_no_third(self):
+        first = self.delegate()
+        child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=4)
+        second = self.family.handoff("TASK_DELEGATE", TASK, "coordinator", "executor", child)
+        self.assertEqual((second["outcome"], self.family.tasks[TASK]["depth"]), ("COMMITTED", 2))
+        deeper = capsule(second["receipt"], issuer="executor", parent=digest(child), horizon=2)
+        third = self.family.handoff("TASK_DELEGATE", TASK, "executor", "coordinator", deeper)
+        self.assertEqual((third["disposition"], third["permit"]), ("REFUSAL", None), "THIRD_DELEGATION_TAKEN")
+        self.assertIsNone(self.family.reasons.get(third["intent"]), "REFUSED_FOR_THE_CAPSULE_AND_NOT_THE_DEPTH")
+
     def test_nested_escalation_restores_parent_and_a_later_return_closes_task(self):
         first = self.delegate()
         child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=4)
@@ -470,6 +539,48 @@ class HandoffTest(unittest.TestCase):
                                        record("result_record", self.document))
         self.assertEqual(returned["outcome"], "COMMITTED")
         self.assertTrue(task["closed"])
+
+    def test_assignment_names_the_current_capsule_after_an_escalation_and_a_new_delegation(self):
+        family = self.family
+        self.assertIsNone(family.assignment("unknown-task", "root"), "UNKNOWN_TASK_ASSIGNED")
+        self.assertIsNone(family.assignment(TASK, "root"), "ASSIGNED_WITHOUT_A_DELEGATION")
+        first = self.delegate()
+        self.assertEqual(first["outcome"], "COMMITTED")
+        self.assertEqual(family.assignment(TASK, "coordinator"), digest(self.document), "ASSIGNED_BY_DELEGATION")
+        self.assertIsNone(family.assignment(TASK, "root"), "ONLY_THE_HOLDER")
+        self.assertIsNone(family.assignment(TASK, "executor"))
+        child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=4)
+        self.assertEqual(family.handoff("TASK_DELEGATE", TASK, "coordinator", "executor", child)["outcome"],
+                         "COMMITTED")
+        self.assertEqual(family.assignment(TASK, "executor"), digest(child), "ASSIGNED_AT_THE_TOP")
+        self.assertIsNone(family.assignment(TASK, "coordinator"))
+        back = family.handoff("TASK_ESCALATE", TASK, "executor", "coordinator", record("escalation_record", child))
+        self.assertEqual(back["outcome"], "COMMITTED")
+        self.assertEqual(family.assignment(TASK, "coordinator"), digest(self.document))
+        raised = family.handoff("TASK_ESCALATE", TASK, "coordinator", "root",
+                                record("escalation_record", self.document))
+        self.assertEqual(raised["outcome"], "COMMITTED")
+        self.assertIsNone(family.assignment(TASK, "coordinator"), "ESCALATED_IS_NOT_ASSIGNED")
+        # A new delegation to the same slot whose Ledger answer is lost: the Ledger records it, and until
+        # resume() settles it here the holder and stack still describe the escalation.
+        newer = capsule(raised["receipt"], revision=2)
+        again = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", newer, hold_before_commit=True)
+        commit = family.engine.commit_execution
+
+        def lose_answer(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise ConnectionError("LEDGER_RESPONSE_LOST")
+
+        with mock.patch.object(family.engine, "commit_execution", side_effect=lose_answer):
+            with self.assertRaisesRegex(ConnectionError, "LEDGER_RESPONSE_LOST"):
+                family.commit(again["permit"])
+        with self.assertRaisesRegex(ValueError, "^TASK_UNRECONCILED$", msg="UNSETTLED_HAS_NO_ASSIGNMENT"):
+            family.assignment(TASK, "coordinator")
+        self.assertEqual(family.resume()[again["permit"]]["outcome"], "COMMITTED")
+        # One call accepts both capsules of the slot; only the newer one is its current assignment.
+        accepted, _, _ = family.accept("coordinator")
+        self.assertLessEqual({digest(self.document), digest(newer)}, set(accepted))
+        self.assertEqual(family.assignment(TASK, "coordinator"), digest(newer), "ASSIGNED_AFTER_NEW_DELEGATION")
 
     def test_early_reader_waits_until_resume_and_replay_has_no_effect(self):
         pending = self.delegate(hold=True)
@@ -536,6 +647,9 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(winner["outcome"], "COMMITTED")
         stale = self.family.commit(older["permit"])
         self.assertEqual(stale, {"outcome": "REFUSED", "commit_code": "STATE_ANCHOR_CHANGED"})
+        with mock.patch.object(self.family.engine, "commit_execution",
+                               side_effect=AssertionError("REFUSED_PERMIT_REPORTED_AGAIN")):
+            self.assertEqual(self.family.commit(older["permit"]), stale)
         task = self.family.tasks[TASK]
         self.assertEqual((task["holder"], task["head"]), ("executor", winner["receipt"]))
         self.assertEqual(self.family.openings[TASK]["used"], 1)
@@ -745,6 +859,34 @@ class HandoffTest(unittest.TestCase):
                     ack.reset_mock()
                     self.assertEqual(family.accept(slot), ([], [other_blob] if read_first else [], []))
                     ack.assert_not_called()
+
+    def test_a_resend_that_meets_a_conflict_is_reported_by_resume(self):
+        """A resend in resume() that meets TRANSPORT_ATTEMPT_CONFLICT names it, and the delivery stays uncertain."""
+        family, slot = self.family, "coordinator"
+        self.assertEqual(family.handoff("TASK_DELEGATE", TASK, "root", slot, self.document)["outcome"], "COMMITTED")
+        transport = family.transport
+        attempt = transport.show(slot)[0]["attempt"]
+        other_head = family.open_task(dict(self.opening, task_id=OTHER))
+        other_document = dict(capsule(other_head), task_id=OTHER)
+        other_blob = digest(other_document)
+        # The first send of the second delivery loses its answer, so the delivery is left uncertain.
+        with mock.patch.object(transport, "send", return_value=None):
+            second = family.handoff("TASK_DELEGATE", OTHER, "root", slot, other_document)
+        self.assertEqual(second["outcome"], "PENDING")
+
+        def conflicting_delivery(destination, key, payload):
+            row = {"slot": destination, "attempt": attempt, "key": key, "payload": payload}
+            transport.inbox.setdefault(destination, []).append(row)
+            return {"status": "STORED", "attempt_id": attempt, "payload_hash": other_blob}
+
+        with (mock.patch.object(transport, "send", side_effect=conflicting_delivery),
+              mock.patch.object(transport, "row", side_effect=lambda dst, _: transport.show(dst)[-1])):
+            self.assertEqual(family.resume(), {
+                second["permit"]: {"outcome": "PENDING", "reason": "TRANSPORT_ATTEMPT_CONFLICT"}},
+                "RESEND_CONFLICT_REPORTED")
+        self.assertEqual(family.pending[second["permit"]]["state"], "uncertain")
+        self.assertFalse(any(family.executions(second["permit"])))
+        self.assertEqual(family.commit(second["permit"]), {"outcome": "PENDING"})
 
     def test_exact_row_waits_for_the_ledger_outcome(self):
         for first_reply in ("incomplete", "conflict"):
@@ -1111,7 +1253,7 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(engine.receipt_hashes, [])
             request = deepcopy(family.pending[permit]["request"])
             self.clock.advance(seconds=6)
-            with mock.patch.object(engine, "ledger_head", side_effect=OSError("RECEIPT_READ_UNAVAILABLE")):
+            with mock.patch.object(engine, "architect_execution", side_effect=OSError("RECEIPT_READ_UNAVAILABLE")):
                 with self.assertRaisesRegex(OSError, "RECEIPT_READ_UNAVAILABLE"):
                     family.commit(permit)
                 with mock.patch.object(family.transport, "ack") as acknowledge:
@@ -1212,17 +1354,17 @@ class HandoffTest(unittest.TestCase):
         waiting = self.delegate(hold=True)
         other = self.family.handoff("TASK_DELEGATE", TASK, "root", "executor", capsule(self.head, revision=2),
                                     hold_before_commit=True)
-        executions = self.family.executions
+        engine = self.family.engine
+        batch = engine.architect_executions
 
-        def other_read_fails(permit):
-            if permit == other["permit"]:
+        def other_read_fails(permits, **kwargs):
+            if other["permit"] in permits:
                 raise OSError("OTHER_PERMIT_READ_LOST")
-            return executions(permit)
+            return batch(permits, **kwargs)
 
-        self.family.executions = other_read_fails
-        with self.assertRaisesRegex(OSError, "^OTHER_PERMIT_READ_LOST$", msg="OTHER_READ_FAILURE_COMMITTED"):
-            self.family.commit(waiting["permit"])
-        del self.family.executions
+        with mock.patch.object(engine, "architect_executions", side_effect=other_read_fails):
+            with self.assertRaisesRegex(OSError, "^OTHER_PERMIT_READ_LOST$", msg="OTHER_READ_FAILURE_COMMITTED"):
+                self.family.commit(waiting["permit"])
         self.assertFalse(any(self.family.executions(waiting["permit"])), "OTHER_READ_FAILURE_RECORDED")
         self.assertEqual((self.family.tasks[TASK]["head"], self.family.openings[TASK]["used"]), (self.head, 0))
 
@@ -1368,11 +1510,12 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(done, {})
         self.assertEqual(self.delegate()["outcome"], "COMMITTED")
 
-    def test_expired_permit_at_recovery_is_staged_and_its_unsent_revision_freed(self):
-        # The permit has expired by this clock but the Ledger has not purged it: resume stages the delivery
-        # and the resend check refuses it, so nothing is sent. Once the capsule window closes, the commit of a
-        # failed delivery is refused and closes the delegation; it was never marked as sent, so it holds no
-        # revision and a new capsule at the highest revision commits at the same head.
+    def test_expired_permit_at_recovery_is_settled_by_the_ledger_and_its_unsent_revision_freed(self):
+        # The permit has expired by this clock but the Ledger has not purged it. Resume stages the delivery, the
+        # check before a send finds the permit expired, and the never-sent delivery is given up. Its commit lets
+        # the Ledger settle the permit. The Ledger refuses it as expired and records the invalidation, so the
+        # delegation closes as refused while its capsule window is still open. It was never marked as sent, so
+        # it holds no revision, and a new capsule at the highest revision commits at the same head.
         top = 2 ** 31  # the highest revision a capsule may carry
         self.document = capsule(self.head, revision=top, expires="2026-12-05T10:10:00Z")
         lost, decided = self.lose_next_evaluation_reply()
@@ -1383,15 +1526,59 @@ class HandoffTest(unittest.TestCase):
         with mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
             done = self.family.resume()
             sent.assert_not_called()
-        self.assertEqual(done, {permit: {"outcome": "PENDING", "reason": "PERMIT_EXPIRED"}},
-                         "EXPIRED_PERMIT_RELEASED_ON_LOCAL_CLOCK")
-        self.assertEqual(self.family.revisions[(TASK, None)], {top: digest(self.document)})
-        self.clock.advance(seconds=300)
-        closed = self.family.resume()
-        self.assertEqual((closed[permit]["outcome"], closed[permit]["commit_code"]), ("REFUSED", "PERMIT_EXPIRED"))
+        self.assertEqual(done, {permit: {"outcome": "REFUSED", "commit_code": "PERMIT_EXPIRED"}},
+                         "EXPIRED_UNSENT_LEFT_PENDING")
+        view = self.family.engine.architect_permit(permit, actor_scope="nc25.architect")
+        self.assertEqual((view["consumed"], view["reservation_active"], view["invalidated_reason"]),
+                         (False, False, "PERMIT_EXPIRED"), "SETTLED_WITHOUT_THE_LEDGER")
+        self.assertEqual((self.family.tasks[TASK]["holder"], self.family.tasks[TASK]["head"]), ("root", self.head))
         fresh = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", capsule(self.head, revision=top))
         self.assertEqual((fresh["disposition"], fresh.get("outcome")), ("ALLOW", "COMMITTED"),
                          "UNSENT_REVISION_NOT_FREED")
+
+    def test_a_permit_that_expires_after_the_check_and_before_the_send_gives_up_a_never_sent_delivery(self):
+        # The Ledger's check before the first send passes, and the permit expires after it and before the send. The
+        # reading right before the send finds it expired, nothing is sent, and the commit lets the Ledger settle the
+        # permit as refused.
+        check = self.family.retry_delivery_refusal
+
+        def slow_check(record):
+            refusal = check(record)
+            self.clock.advance(seconds=301)
+            return refusal
+
+        with mock.patch.object(self.family, "retry_delivery_refusal", side_effect=slow_check), \
+                mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
+            out = self.delegate()
+        self.assertEqual((out.get("transport"), out.get("outcome"), out.get("commit_code")),
+                         (None, "REFUSED", "PERMIT_EXPIRED"), "EXPIRED_AFTER_CHECK_BEFORE_SEND_LEFT_PENDING")
+        sent.assert_not_called()
+        self.assertFalse(self.family.pending[out["permit"]]["sent"])
+
+    def test_an_expired_unsent_delivery_waits_while_the_ledger_records_no_invalidation(self):
+        # The check before a send finds the permit expired and the never-sent delivery is given up, but the
+        # Ledger refuses its commit without recording an invalidation. The delivery stays undelivered and
+        # PENDING and keeps its revision, since this orchestrator frees nothing on its own reading of the
+        # clock. Once the Ledger records the invalidation, the next resume settles it as refused. If the give-up
+        # settled the delivery itself,
+        # test_a_refused_commit_whose_reply_was_lost_is_settled_by_resume_and_then_read_by_key would fail first,
+        # since it reads the delivery the commit left undelivered.
+        top = 2 ** 31  # the highest revision a capsule may carry
+        self.document = capsule(self.head, revision=top, expires="2026-12-05T10:30:00Z")
+        lost, decided = self.lose_next_evaluation_reply()
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.delegate()
+        permit = decided[0]["permit_hash"]
+        self.clock.advance(seconds=301)
+        unrecorded = ContractViolation("DECLARATION_OUTSIDE_VALIDITY")
+        with mock.patch.object(self.family.engine, "commit_execution", side_effect=unrecorded):
+            done = self.family.resume()
+        self.assertEqual(done, {permit: {"outcome": "PENDING", "commit_code": "DECLARATION_OUTSIDE_VALIDITY"}},
+                         "SETTLED_ON_THE_LOCAL_CLOCK")
+        self.assertEqual(self.family.pending[permit]["state"], "undelivered")
+        self.assertEqual(self.family.revisions[(TASK, None)], {top: digest(self.document)}, "REVISION_FREED_EARLY")
+        self.assertEqual(self.family.resume(), {permit: {"outcome": "REFUSED", "commit_code": "PERMIT_EXPIRED"}})
+        self.assertNotIn(top, self.family.revisions.get((TASK, None), {}))
 
     def late_evaluation(self, seconds):
         """The evaluation answers after the clock has moved on by the given number of seconds."""
@@ -1414,18 +1601,25 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual((out["disposition"], out.get("transport"), out.get("outcome")), ("ALLOW", None, "FAILED"),
                          "LATE_ALLOW_SENT")
         sent.assert_not_called()
-        self.assertEqual(self.family.tasks[TASK]["holder"], "root")
+        self.assertEqual((self.family.tasks[TASK]["holder"], self.family.tasks[TASK]["head"]), ("root", self.head),
+                         "LATE_ALLOW_MOVED_THE_HEAD")
 
-    def test_first_send_waits_when_the_permit_expired_before_it(self):
-        # The ALLOW arrives after the permit's lifetime. The Ledger's check before the send refuses the expired
-        # permit: the delivery stays unsent and PENDING, as a resend would leave it.
+    def test_first_send_gives_up_a_permit_that_expired_before_it(self):
+        # The ALLOW arrives after the permit's lifetime. The Ledger's check before the send finds the permit
+        # expired, nothing is sent, and the delivery is given up. Its commit lets the Ledger refuse the expired
+        # permit and record the invalidation, so the handoff returns REFUSED and the task takes the next one.
+        # Without the give-up, test_a_refused_commit_whose_reply_was_lost_is_settled_by_resume_and_then_read_by_key
+        # fails first, as it runs earlier and goes through the same give-up.
         with self.late_evaluation(301), mock.patch.object(
                 self.family.transport, "send", wraps=self.family.transport.send) as sent:
             out = self.delegate()
-        self.assertEqual((out.get("transport"), out.get("outcome"), out.get("reason")),
-                         (None, "PENDING", "PERMIT_EXPIRED"), "EXPIRED_PERMIT_SENT")
+        self.assertEqual((out.get("transport"), out.get("outcome"), out.get("commit_code")),
+                         (None, "REFUSED", "PERMIT_EXPIRED"), "EXPIRED_UNSENT_LEFT_PENDING")
         sent.assert_not_called()
-        self.assertFalse(self.family.pending[out["permit"]]["sent"])
+        record = self.family.pending[out["permit"]]
+        self.assertEqual((record["sent"], record["state"]), (False, "refused"))
+        self.assertEqual((self.family.tasks[TASK]["holder"], self.family.tasks[TASK]["head"]), ("root", self.head))
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED")
 
     def test_last_reading_before_a_send_observes_the_issue_time_bound(self):
         # The clock steps back after the Ledger's check and before the reading that precedes the send, to more
@@ -1475,8 +1669,8 @@ class HandoffTest(unittest.TestCase):
     def test_unsent_restage_keeps_the_revision_of_a_document_that_reached_the_transport(self):
         # The first delivery of a capsule reached the transport, which refused it; the commit recorded the
         # failure and the revision stays. The same capsule is staged again under a new permit whose reply
-        # is lost; that delivery never reaches the transport and a refused commit closes it after its window.
-        # The revision still stays, because a delivery of the same document was marked as sent.
+        # is lost; that delivery never reaches the transport, and once its permit expires a refused commit
+        # closes it. The revision still stays, because a delivery of the same document was marked as sent.
         self.family = TaskHandoff(self.work / "restaged", self.clock, transport=UnavailableTransport())
         head = self.family.open_task(self.opening)
         self.document = capsule(head, expires="2026-12-05T10:10:00Z")
@@ -1486,9 +1680,7 @@ class HandoffTest(unittest.TestCase):
             self.delegate()
         permit = decided[0]["permit_hash"]
         self.clock.advance(seconds=301)
-        self.assertEqual(self.family.resume()[permit], {"outcome": "PENDING", "reason": "PERMIT_EXPIRED"})
-        self.clock.advance(seconds=300)
-        self.assertEqual(self.family.resume()[permit]["outcome"], "REFUSED")
+        self.assertEqual(self.family.resume()[permit], {"outcome": "REFUSED", "commit_code": "PERMIT_EXPIRED"})
         self.assertFalse(self.family.pending[permit]["sent"])
         other = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", capsule(head))
         self.assertEqual((other["disposition"], self.family.reasons.get(other["intent"])),
@@ -1519,17 +1711,20 @@ class HandoffTest(unittest.TestCase):
                          "FINISHED_STAGE_REPINNED_REVISION")
 
     def test_unsent_delivery_settles_once_the_ledger_invalidates_its_permit(self):
-        # A lost evaluation reply leaves a highest-revision delegation staged and never sent after its permit
-        # expired by this clock. Once the Ledger itself invalidates the permit, resume settles the delivery as
-        # refused while the windows are still open, and a new capsule at that revision commits at the same head.
+        # A highest-revision delegation is staged and never sent, and its permit expires by this clock. Another
+        # evaluation lets the Ledger invalidate the permit, and resume settles the delivery as refused with the
+        # Ledger's reason while the windows are still open, without a commit, and a new capsule at that revision
+        # commits at the same head.
         top = 2 ** 31  # the highest revision a capsule may carry
         self.document = capsule(self.head, revision=top, expires="2026-12-05T10:30:00Z")
         lost, decided = self.lose_next_evaluation_reply()
         with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
             self.delegate()
         permit = decided[0]["permit_hash"]
+        # Staged first while another check refuses the send, so the delivery is queued and never sent.
+        with mock.patch.object(self.family, "retry_delivery_refusal", return_value="TASK_UNRECONCILED"):
+            self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "TASK_UNRECONCILED"}})
         self.clock.advance(seconds=301)
-        self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "PERMIT_EXPIRED"}})
         self.purge_expired_reservations()
         with mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
             settled = self.family.resume()
@@ -1549,8 +1744,10 @@ class HandoffTest(unittest.TestCase):
         with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
             self.delegate()
         permit = decided[0]["permit_hash"]
+        # Staged first while another check refuses the send, so the delivery is queued and never sent.
+        with mock.patch.object(self.family, "retry_delivery_refusal", return_value="TASK_UNRECONCILED"):
+            self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "TASK_UNRECONCILED"}})
         self.clock.advance(seconds=301)
-        self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "PERMIT_EXPIRED"}})
         self.purge_expired_reservations()
         with mock.patch.object(self.family.engine, "architect_permit",
                                side_effect=OSError("PERMIT_READ_UNAVAILABLE")):
@@ -1568,8 +1765,10 @@ class HandoffTest(unittest.TestCase):
         with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
             self.delegate()
         permit = decided[0]["permit_hash"]
+        # Staged first while another check refuses the send, so the delivery is queued and never sent.
+        with mock.patch.object(self.family, "retry_delivery_refusal", return_value="TASK_UNRECONCILED"):
+            self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "TASK_UNRECONCILED"}})
         self.clock.advance(seconds=301)
-        self.assertEqual(self.family.resume(), {permit: {"outcome": "PENDING", "reason": "PERMIT_EXPIRED"}})
         self.purge_expired_reservations()
         with mock.patch.object(self.family, "retry_delivery_refusal", return_value="DECLARATION_OUTSIDE_VALIDITY"):
             with mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
@@ -1644,6 +1843,57 @@ class HandoffTest(unittest.TestCase):
         fresh = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator",
                                     capsule(self.head, expires="2026-12-05T11:00:00Z"))
         self.assertEqual((fresh["disposition"], fresh.get("outcome")), ("ALLOW", "COMMITTED"))
+
+    def test_another_document_than_the_permit_approved_is_not_sent(self):
+        # The Ledger approved one document and its reply was lost. Other bytes, with a digest that
+        # matches them, stand in its place when resume reads the permit back.
+        lost, decided = self.lose_next_evaluation_reply()
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.delegate()
+        permit = decided[0]["permit_hash"]
+        entry = self.family._evaluating[TASK]
+        approved = dict(entry)
+        other = dict(self.document, goal="Send the sample elsewhere.")
+        data = json.dumps(other, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        entry.update(data=data, blob=digest(other))
+        with mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
+            try:
+                self.family.resume()
+            except IntegrityViolation as error:
+                self.assertEqual(error.code, "HANDOFF_PERMIT")
+            self.assertEqual(sent.call_count, 0, "UNAPPROVED_DOCUMENT_SENT")
+            self.assertNotIn(permit, self.family.pending, "UNAPPROVED_DOCUMENT_STAGED")
+            entry.update(approved)
+            self.assertEqual(self.family.resume()[permit]["outcome"], "COMMITTED", "APPROVED_DOCUMENT_NOT_SENT")
+
+    def test_a_resend_sends_only_the_document_the_permit_approved(self):
+        # The first send failed, so the delivery waits for a resend. Its stored bytes then
+        # change, once under the digest the queue entry names and once together with it.
+        for change in ("bytes", "bytes and digest", "digest", "no bytes"):
+            with self.subTest(change=change):
+                self.setUp()
+                with mock.patch.object(self.family.transport, "send", side_effect=ConnectionError("DOWN")):
+                    with self.assertRaisesRegex(ConnectionError, "^DOWN$"):
+                        self.delegate()
+                (permit, entry), = self.family.pending.items()
+                approved = entry["blob"]
+                kept = self.family.blobs[approved]
+                other = json.dumps(dict(self.document, goal="Send the sample elsewhere."), sort_keys=True,
+                                   separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                if change == "bytes and digest":
+                    entry["blob"] = hashlib.sha256(other).hexdigest()
+                elif change == "digest":  # The approved bytes, kept under a digest that is not theirs.
+                    entry["blob"], other = "9" * 64, kept
+                self.family.blobs[entry["blob"]] = other
+                if change == "no bytes":
+                    del self.family.blobs[approved]
+                with mock.patch.object(self.family.transport, "send", wraps=self.family.transport.send) as sent:
+                    answer = self.family.resume()[permit]
+                    self.assertEqual(sent.call_count, 0, "UNAPPROVED_DOCUMENT_RESENT")
+                    self.assertEqual((answer["outcome"], answer["reason"]), ("INTEGRITY_FAILURE", "HANDOFF_PERMIT"))
+                    entry["blob"] = approved
+                    self.family.blobs[approved] = kept
+                    self.assertEqual(self.family.resume()[permit]["outcome"], "COMMITTED", "APPROVED_DOCUMENT_NOT_RESENT")
 
     def test_consumed_permit_found_at_recovery_keeps_the_task_blocked(self):
         # This orchestrator never staged the permit, so a consumed one is an integrity failure:
@@ -1760,6 +2010,8 @@ class HandoffTest(unittest.TestCase):
             family.commit(recorded["permit"])
         self.assertEqual(family.unreconciled(TASK), [recorded["permit"]])
         waiting = next(permit for permit in family.pending if permit != recorded["permit"])
+        # The head here is still the one the waiting permit was issued for, so only this check stops a send.
+        self.assertEqual(family.retry_delivery_refusal(family.pending[waiting]), "TASK_UNRECONCILED")
         receipt = answers[0]["receipt_hash"].lower()
         with mock.patch.object(family.transport, "send") as send:
             self.assertEqual(family.resume(), {
@@ -1776,9 +2028,10 @@ class HandoffTest(unittest.TestCase):
         permit = self.delegate(hold=True)["permit"]
         blob = digest(self.document)
         engine = family.engine
-        with mock.patch.object(engine, "_verify_permit_signature", side_effect=IntegrityViolation("PERMIT_SIGNATURE_FAILURE")):
+        # A refusal of the commit that leaves the permit as it was, neither consumed nor invalidated.
+        with mock.patch.object(engine, "commit_execution", side_effect=ContractViolation("EXECUTION_BINDING_MISMATCH")):
             pending = family.commit(permit)
-        self.assertEqual(pending, {"outcome": "PENDING", "commit_code": "PERMIT_SIGNATURE_FAILURE"},
+        self.assertEqual(pending, {"outcome": "PENDING", "commit_code": "EXECUTION_BINDING_MISMATCH"},
                          "COMMIT_REFUSAL_REQUIRES_INVALIDATION")
         status = engine.architect_permit(permit, actor_scope="nc25.architect")
         self.assertEqual((status["consumed"], status["reservation_active"], status["invalidated_reason"]),
@@ -1786,7 +2039,7 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(family.accept("coordinator"), ([], [], [blob]))
 
         # A refusal code alone cannot establish that the permit expired.
-        with mock.patch.object(engine, "commit_execution", side_effect=IntegrityViolation("PERMIT_EXPIRED")):
+        with mock.patch.object(engine, "commit_execution", side_effect=ContractViolation("PERMIT_EXPIRED")):
             self.assertEqual(family.commit(permit), {"outcome": "PENDING", "commit_code": "PERMIT_EXPIRED"})
             with mock.patch.object(engine, "architect_permit", side_effect=OSError("snapshot unavailable")):
                 self.assertEqual(family.commit(permit), {"outcome": "PENDING", "commit_code": "PERMIT_EXPIRED"})
@@ -1795,6 +2048,54 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(family.accept("coordinator"), ([blob], [], []))
         self.assertEqual(family.accept("coordinator"), ([], [], []))
         self.assertEqual(family.openings[TASK]["used"], 1)
+
+    def test_an_integrity_failure_at_a_commit_is_its_own_outcome(self):
+        """The engine's integrity failure at a commit is INTEGRITY_FAILURE, and the delivery stays staged."""
+        family = self.family
+        engine = family.engine
+        permit = self.delegate(hold=True)["permit"]
+        blob = digest(self.document)
+        with mock.patch.object(engine, "_verify_permit_signature",
+                               side_effect=IntegrityViolation("PERMIT_SIGNATURE_FAILURE")):
+            self.assertEqual(family.commit(permit),
+                             {"outcome": "INTEGRITY_FAILURE", "commit_code": "PERMIT_SIGNATURE_FAILURE"},
+                             "COMMIT_INTEGRITY_FAILURE")
+            self.assertEqual(family.resume(), {permit: {"outcome": "INTEGRITY_FAILURE",
+                                                        "commit_code": "PERMIT_SIGNATURE_FAILURE"}})
+        status = engine.architect_permit(permit, actor_scope="nc25.architect")
+        self.assertEqual((status["consumed"], status["reservation_active"], status["invalidated_reason"]),
+                         (False, True, None))
+        self.assertEqual(family.pending[permit]["state"], "stored")
+        self.assertEqual(family.accept("coordinator"), ([], [], [blob]))
+        self.assertEqual(family.resume()[permit]["outcome"], "COMMITTED")
+        self.assertEqual(family.accept("coordinator"), ([blob], [], []))
+
+    def test_an_integrity_failure_at_the_authority_check_is_its_own_outcome(self):
+        """An integrity failure at the check before a send is INTEGRITY_FAILURE, and nothing is sent."""
+        answers = {"LEDGER_CHAIN_FAILURE": {"side_effect": IntegrityViolation("LEDGER_CHAIN_FAILURE")},
+                   # An answer that does not verify this permit.
+                   "RETRY_PERMIT_UNVERIFIED": {"return_value": {"permit_hash": "0" * 64, "verified": True}}}
+        for code, answer in answers.items():
+            with self.subTest(code=code):
+                family = TaskHandoff(self.work / code, FixedClock(datetime(2026, 12, 5, 10, tzinfo=timezone.utc)))
+                document = capsule(family.open_task(self.opening))
+                engine = family.engine
+                with (mock.patch.object(engine, "architect_permit_verification", **answer),
+                      mock.patch.object(family.transport, "send", wraps=family.transport.send) as send):
+                    first = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)
+                    self.assertEqual((first["outcome"], first["reason"]), ("INTEGRITY_FAILURE", code),
+                                     "SEND_INTEGRITY_FAILURE")
+                    permit = first["permit"]
+                    self.assertEqual(family.resume(), {permit: {"outcome": "INTEGRITY_FAILURE", "reason": code}},
+                                     "RESEND_INTEGRITY_FAILURE")
+                    send.assert_not_called()
+                record = family.pending[permit]
+                self.assertEqual((record["state"], record["sent"]), ("delivering", False))
+                status = engine.architect_permit(permit, actor_scope="nc25.architect")
+                self.assertEqual((status["consumed"], status["reservation_active"], status["invalidated_reason"]),
+                                 (False, True, None))
+                self.assertEqual(family.resume()[permit]["outcome"], "COMMITTED")
+                self.assertEqual(family.accept("coordinator"), ([digest(document)], [], []))
 
     def test_refused_read_back_keeps_the_recorded_transition_blocking(self):
         # The first commit is recorded but its response is lost, and the first read-back is refused.
@@ -1805,7 +2106,7 @@ class HandoffTest(unittest.TestCase):
         def lose_then_refuse(*args, **kwargs):
             if len(answers) == 1:
                 answers.append("refused")
-                raise IntegrityViolation("READ_BACK_HALTED")
+                raise ContractViolation("READ_BACK_REFUSED")
             done = commit(*args, **kwargs)
             if not answers:
                 answers.append(done)
@@ -1816,7 +2117,7 @@ class HandoffTest(unittest.TestCase):
         permit = self.delegate(hold=True)["permit"]
         with self.assertRaisesRegex(ConnectionError, "LEDGER_RESPONSE_LOST"):
             self.family.commit(permit)
-        self.assertEqual(self.family.commit(permit), {"outcome": "PENDING", "commit_code": "READ_BACK_HALTED"})
+        self.assertEqual(self.family.commit(permit), {"outcome": "PENDING", "commit_code": "READ_BACK_REFUSED"})
         self.assertEqual(self.family.unreconciled(TASK), [permit])
         with self.assertRaisesRegex(ValueError, "^TASK_UNRECONCILED$"):
             self.family.handoff("NO_EFFECT_FALLBACK", TASK, "root", "executor")
@@ -1994,16 +2295,16 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ConnectionError, "ACKNOWLEDGMENT_LOST"):
             family.handoff("TASK_DELEGATE", "second-task", "root", "coordinator", document)
         staged = family.handoff("TASK_DELEGATE", TASK, "root", "executor", self.document, hold_before_commit=True)
-        events_copy = family.engine.ledger.events_copy
+        read = family.engine.architect_execution
         lost = []
 
-        def lose_first_read():
+        def lose_first_read(*args, **kwargs):
             if not lost:
                 lost.append(True)
                 raise OSError("LEDGER_READ_LOST")
-            return events_copy()
+            return read(*args, **kwargs)
 
-        family.engine.ledger.events_copy = lose_first_read
+        family.engine.architect_execution = lose_first_read
         with self.assertRaisesRegex(OSError, "LEDGER_READ_LOST"):
             family.resume()
         self.assertEqual(family.tasks["second-task"]["holder"], "coordinator", "READ_ERROR_ISOLATED")
@@ -2232,6 +2533,996 @@ class HandoffTest(unittest.TestCase):
         task = family.tasks[TASK]
         self.assertEqual((task["holder"], task["closed"]), ("coordinator", False))
         self.assertEqual(family.accept("root"), ([], [digest(result)], []))
+
+    def test_unreconciled_reads_the_staged_permits_of_a_task_in_one_call(self):
+        # Two deliveries of one task are staged and the first one's execution is recorded with its reply lost.
+        # The scan of the task reads both permits in one batch read rather than one read each. With one read
+        # per permit, test_failed_read_of_another_staged_permit_holds_the_commit fails first, since its read
+        # failure is planted in the batch read.
+        first = self.delegate(hold=True)
+        second = self.family.handoff("TASK_DELEGATE", TASK, "root", "executor", capsule(self.head, revision=2),
+                                     hold_before_commit=True)
+        engine = self.family.engine
+        commit = engine.commit_execution
+
+        def lose_answer(*args, **kwargs):
+            commit(*args, **kwargs)
+            raise ConnectionError("LEDGER_RESPONSE_LOST")
+
+        with mock.patch.object(engine, "commit_execution", side_effect=lose_answer):
+            with self.assertRaisesRegex(ConnectionError, "^LEDGER_RESPONSE_LOST$"):
+                self.family.commit(first["permit"])
+        with mock.patch.object(engine, "architect_executions", wraps=engine.architect_executions) as batch, \
+                mock.patch.object(engine, "architect_execution", wraps=engine.architect_execution) as single:
+            self.assertEqual(self.family.unreconciled(TASK), [first["permit"]], "RECORDED_PERMIT_MISSED")
+            self.assertEqual(self.family.unreconciled(OTHER), [])
+        self.assertEqual((batch.call_count, single.call_count), (1, 0), "ONE_READ_PER_PERMIT")
+        self.assertEqual(sorted(batch.call_args.args[0]), sorted([first["permit"], second["permit"]]))
+
+    def test_a_caller_key_reads_a_handoff_whose_evaluation_reply_was_lost(self):
+        # The caller names the handoff with its own key and the reply of the evaluation is lost. The key reads
+        # the Ledger's decision and permit before recovery, and the committed outcome and receipt after it. If the
+        # key were registered only after the reply, the call operation("op-1") below would raise OPERATION_UNKNOWN.
+        lost, decided = self.lose_next_evaluation_reply()
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document, operation="op-1")
+        permit = decided[0]["permit_hash"]
+        status = self.family.operation("op-1")
+        self.assertEqual((status["intent"], status["disposition"], status["permit"], status["delivery"],
+                          status["outcome"]), ("intent:op-1", "ALLOW", permit, None, None), "LOST_REPLY_UNREAD")
+        done = self.family.resume()[permit]
+        status = self.family.operation("op-1")
+        self.assertEqual((status["delivery"], status["outcome"], status["receipt"]),
+                         ("committed", "COMMITTED", done["receipt"]), "RECOVERED_OPERATION_UNREAD")
+        self.assertEqual(status["receipt"], self.family.tasks[TASK]["head"])
+
+    def test_a_caller_key_is_checked_and_used_once_before_a_step(self):
+        step = self.family.step
+        for key in ("", "-leading-dash", "has space", "x" * 65, 7):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "^OPERATION_KEY$"):
+                self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document, operation=key)
+        self.assertEqual(self.family.step, step, "BAD_KEY_TOOK_A_STEP")
+        first = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document, operation="op-1")
+        self.assertEqual((first["outcome"], first["operation"], first["intent"]), ("COMMITTED", "op-1", "intent:op-1"))
+        step = self.family.step
+        with self.assertRaisesRegex(ValueError, "^OPERATION_EXISTS$"):
+            self.family.handoff("NO_EFFECT_FALLBACK", TASK, "coordinator", "coordinator", operation="op-1")
+        self.assertEqual(self.family.step, step, "REUSED_KEY_TOOK_A_STEP")
+        with self.assertRaisesRegex(ValueError, "^OPERATION_UNKNOWN$"):
+            self.family.operation("op-2")
+
+    def test_a_handoff_checks_its_task_and_action_before_a_step(self):
+        step = self.family.step
+        for code, action, task in (("TASK_ID", "TASK_DELEGATE", "Sample-Task"), ("TASK_ID", "TASK_DELEGATE", 7),
+                                   ("HANDOFF_ACTION", "TASK_CLOSE", TASK), ("HANDOFF_ACTION", None, TASK)):
+            with self.subTest(action=action, task=task), self.assertRaisesRegex(ValueError, f"^{code}$"):
+                self.family.handoff(action, task, "root", "coordinator", self.document)
+        self.assertEqual(self.family.step, step, "BAD_CALL_TOOK_A_STEP")
+
+    def test_a_folder_or_an_opening_that_cannot_start_a_task_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "^HANDOFF_STATE_EXISTS$"):
+            TaskHandoff(self.work, self.clock)  # Its Ledger file is already there.
+        for code, opening in (("TASK_ID", dict(self.opening, task_id="Sample")),
+                              ("TASK_SHAPE", dict(self.opening, task_id=OTHER, horizon=0))):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, f"^{code}$"):
+                self.family.open_task(opening)
+        self.assertEqual(set(self.family.tasks), {TASK})
+
+    def test_an_attempt_keeps_its_first_envelope(self):
+        transport = MemoryTransport()
+        first = transport.send("coordinator", "a" * 64, b"first")
+        self.assertEqual(transport.send("coordinator", "a" * 64, b"second"),
+                         {"status": "CONFLICT", "attempt_id": first["attempt_id"]})
+        self.assertEqual([row["payload"] for row in transport.show("coordinator")], [b"first"])
+
+    # ---- what the Ledger answers, one field at a time ----------------------------
+    def test_a_permit_is_taken_only_as_the_evaluation_asked_for_it(self):
+        permit = self.delegate(hold=True)["permit"]
+        engine = self.family.engine
+        view = engine.architect_permit(permit, actor_scope="nc25.architect")
+        body = view["permit_body"]
+        entry = {"intent_id": body["intent_id"], "action": "TASK_DELEGATE", "head": self.head,
+                 "blob": digest(self.document)}
+        self.assertEqual(self.family._permit_view(permit, entry), view)
+        for label, answer, asked in (
+            ("the view of another permit", dict(view, permit_hash="0" * 64), entry),
+            ("a body the hash does not seal", dict(view, permit_body=dict(body, expires_at="2027-01-01T00:00:00Z")), entry),
+            ("another intent", view, dict(entry, intent_id="intent-other")),
+            ("another action", view, dict(entry, action="RESULT_RETURN")),
+            ("another head", view, dict(entry, head="9" * 64)),
+            ("another document", view, dict(entry, blob="9" * 64)),
+        ):
+            with self.subTest(view=label), mock.patch.object(engine, "architect_permit", return_value=answer):
+                with self.assertRaisesRegex(IntegrityViolation, "^HANDOFF_PERMIT"):
+                    self.family._permit_view(permit, asked)
+
+    def test_a_handoff_goes_on_only_with_an_allowed_decision(self):
+        evaluate = self.family.engine.evaluate_intent
+        with mock.patch.object(self.family.engine, "evaluate_intent",
+                               side_effect=lambda *args: dict(evaluate(*args), disposition="PENDING")):
+            with self.assertRaisesRegex(IntegrityViolation, "^HANDOFF_DECISION"):
+                self.delegate()
+        self.assertEqual((self.family.pending, list(self.family._evaluating)), ({}, [TASK]))
+        (done,) = self.family.resume().values()
+        self.assertEqual(done["outcome"], "COMMITTED")
+
+    def test_recovery_takes_only_the_decision_of_the_lost_request(self):
+        lost, decided = self.lose_next_evaluation_reply()
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.delegate()
+        engine = self.family.engine
+        decision = engine.architect_decision(decided[0]["request_hash"], actor_scope="nc25.architect")
+        for changed in ({"request_hash": "0" * 64}, {"intent_id": "intent-other"}, {"disposition": "PENDING"}):
+            with self.subTest(changed=changed), \
+                    mock.patch.object(engine, "architect_decision", return_value=dict(decision, **changed)):
+                with self.assertRaisesRegex(IntegrityViolation, "^HANDOFF_DECISION"):
+                    self.family.resume()
+        for error in (ContractViolation("ACTOR_SCOPE"), IntegrityViolation("DECISION_UNKNOWN")):
+            with self.subTest(error=repr(error)), mock.patch.object(engine, "architect_decision", side_effect=error):
+                with self.assertRaises(ContractViolation) as raised:
+                    self.family.resume()
+                self.assertIs(raised.exception, error)
+        self.assertEqual((self.family.pending, list(self.family._evaluating)), ({}, [TASK]), "TASK_RELEASED")
+        entry, kept = self.family._evaluating[TASK], dict(self.family.blobs)
+        body = engine.architect_permit(decided[0]["permit_hash"], actor_scope="nc25.architect")["permit_body"]
+        for data in (None, b"other bytes"):
+            with self.subTest(data=data), mock.patch.dict(entry, data=data):
+                with self.assertRaisesRegex(IntegrityViolation, "^HANDOFF_PAYLOAD"):
+                    self.family._stage(TASK, decided[0]["permit_hash"], body)
+        self.assertEqual((self.family.pending, self.family.blobs), ({}, kept), "OTHER_BYTES_STAGED")
+        self.assertEqual(self.family.resume()[decided[0]["permit_hash"]]["outcome"], "COMMITTED")
+
+    def test_an_operation_reads_only_the_decision_and_execution_of_its_own_request(self):
+        done = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document, operation="op-1")
+        engine = self.family.engine
+        decision = engine.architect_decision(done["request_hash"], actor_scope="nc25.architect")
+        for changed in ({"request_hash": "0" * 64}, {"intent_id": "intent-other"}):
+            with self.subTest(changed=changed), \
+                    mock.patch.object(engine, "architect_decision", return_value=dict(decision, **changed)):
+                with self.assertRaisesRegex(IntegrityViolation, "^OPERATION_DECISION"):
+                    self.family.operation("op-1")
+        for read, unknown in (("architect_decision", "DECISION_UNKNOWN"), ("architect_execution", "EXECUTION_UNKNOWN")):
+            for error in (ContractViolation("ACTOR_SCOPE"), IntegrityViolation(unknown)):
+                with self.subTest(read=read, error=repr(error)), mock.patch.object(engine, read, side_effect=error):
+                    with self.assertRaises(ContractViolation) as raised:
+                        self.family.operation("op-1")
+                    self.assertIs(raised.exception, error)
+        self.assertEqual(self.family.operation("op-1")["outcome"], "COMMITTED")
+
+    def test_the_bytes_under_evaluation_answer_only_for_their_intent_and_digest(self):
+        family, named = self.family, digest(self.document)
+        family.intent_task.update({"intent-a": TASK, "intent-b": TASK})
+        entry = {"intent_id": "intent-a", "blob": named, "data": json.dumps(self.document).encode("utf-8")}
+        with mock.patch.dict(family._evaluating, {TASK: entry}):
+            self.assertEqual(family._document("intent-a", named), self.document)
+            self.assertIsNone(family._document("intent-b", named), "ANOTHER_INTENT_ANSWERED")
+            self.assertIsNone(family._document("intent-a", "9" * 64), "ANOTHER_DIGEST_ANSWERED")
+            entry["data"] = None
+            self.assertIsNone(family._document("intent-a", named))
+        self.assertIsNone(family._document("intent-a", named), "NOTHING_UNDER_EVALUATION")
+
+    def test_an_execution_recorded_for_another_caller_waits_for_its_request(self):
+        permit = self.delegate(hold=True)["permit"]
+        family = self.family
+        family.engine.commit_execution({
+            "message_type": "execution_request", "permit_hash": permit, "connector_id": family.grant["connector_id"],
+            "binding": family.grant["binding"], "state_anchor_hash": self.head, "outcome": "COMMITTED",
+            "downstream_receipt_hash": family.pending[permit]["downstream"], "committed_at": utc_text(self.clock.now()),
+        }, "nc25.executor", route_permit_hash=permit)
+        self.assertEqual(family.commit(permit), {"outcome": "PENDING", "reason": "EXECUTION_REQUEST_UNAVAILABLE"})
+        self.assertEqual((family.tasks[TASK]["holder"], family.pending[permit]["state"]), ("root", "stored"))
+
+    def test_a_send_needs_a_task_head_and_a_whole_answer_about_its_permit(self):
+        with mock.patch.object(self.family.transport, "send", side_effect=ConnectionError("DOWN")):
+            with self.assertRaisesRegex(ConnectionError, "^DOWN$"):
+                self.delegate()
+        (permit, staged), = self.family.pending.items()
+        self.assertEqual(self.family.retry_delivery_refusal(staged), "")
+        for head in (None, 7, "", "9" * 63, "g" * 64):
+            # Asked with no head at all, the Ledger would answer for the permit's seal alone.
+            with self.subTest(head=head), mock.patch.dict(self.family.tasks[TASK], head=head):
+                self.assertEqual(self.family.retry_delivery_refusal(staged), "EXECUTION_STATE_ANCHOR")
+        proof = {"permit_hash": permit, "verified": False, "reason": "PERMIT_EXPIRED"}
+        with mock.patch.object(self.family.engine, "architect_permit_verification", return_value=proof):
+            self.assertEqual(self.family.retry_delivery_refusal(staged), "PERMIT_EXPIRED")
+            for changed in ({"verified": None}, {"reason": None}, {"reason": ""}, {"reason": 7}):
+                with self.subTest(changed=changed), mock.patch.dict(proof, changed):
+                    with self.assertRaisesRegex(IntegrityViolation, "^RETRY_PERMIT_UNVERIFIED"):
+                        self.family.retry_delivery_refusal(staged)
+
+    def test_only_a_whole_report_of_an_invalidation_gives_up_a_never_sent_delivery(self):
+        staged = {"permit": "A" * 64, "sent": False}
+        report = {"permit_hash": "A" * 64, "consumed": False, "reservation_active": False,
+                  "invalidated_reason": "PERMIT_EXPIRED"}
+        with mock.patch.object(self.family.engine, "architect_permit", return_value=report):
+            self.assertEqual(self.family.unsent_permit_invalidation(staged), "PERMIT_EXPIRED")
+            for changed in ({"permit_hash": "B" * 64}, {"consumed": True}, {"consumed": None}, {"reservation_active": True},
+                            {"invalidated_reason": None}, {"invalidated_reason": ""}, {"invalidated_reason": 7}):
+                with self.subTest(changed=changed), mock.patch.dict(report, changed):
+                    self.assertIsNone(self.family.unsent_permit_invalidation(staged), "GIVEN_UP_ON_A_PART_OF_A_REPORT")
+
+    def test_a_recorded_refusal_whose_reply_was_lost_is_read_by_key_and_leaves_nothing_to_resume(self):
+        # The Ledger records a refusal and its reply is lost. The caller's key reads the refusal, resume has
+        # nothing to settle, and the next operation of the task goes ahead.
+        lost, decided = self.lose_next_evaluation_reply()
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", operation="op-refused")
+        status = self.family.operation("op-refused")
+        self.assertEqual((status["disposition"], status["permit"], status["delivery"], status["outcome"]),
+                         ("REFUSAL", None, None, None), "RECORDED_REFUSAL_UNREAD")
+        self.assertEqual(decided[0]["disposition"], "REFUSAL")
+        self.assertEqual(self.family.resume(), {})
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED", "REFUSED_OPERATION_HOLDS_THE_TASK")
+
+    def test_a_refused_commit_whose_reply_was_lost_is_settled_by_resume_and_then_read_by_key(self):
+        # The permit expires before the first send. The Ledger refuses the commit of the given-up delivery and
+        # records the invalidation, and that reply is lost. The key reads the undelivered delivery with no
+        # execution, resume settles it as refused, the key then reads the refusal, and the task takes the next
+        # handoff.
+        commit = self.family.engine.commit_execution
+
+        def lose_refusal(*args, **kwargs):
+            try:
+                return commit(*args, **kwargs)
+            except ContractViolation:
+                raise ConnectionError("LEDGER_RESPONSE_LOST") from None
+
+        with self.late_evaluation(301), mock.patch.object(self.family.engine, "commit_execution",
+                                                          side_effect=lose_refusal):
+            with self.assertRaisesRegex(ConnectionError, "^LEDGER_RESPONSE_LOST$"):
+                self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document,
+                                    operation="op-late")
+        status = self.family.operation("op-late")
+        self.assertEqual((status["disposition"], status["delivery"], status["outcome"], status["commit_code"]),
+                         ("ALLOW", "undelivered", None, None), "LOST_REFUSAL_MISREAD")
+        self.assertEqual(self.family.resume(),
+                         {status["permit"]: {"outcome": "REFUSED", "commit_code": "PERMIT_EXPIRED"}})
+        status = self.family.operation("op-late")
+        self.assertEqual((status["delivery"], status["commit_code"], status["outcome"]),
+                         ("refused", "PERMIT_EXPIRED", None), "SETTLED_REFUSAL_UNREAD")
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED")
+
+    def test_an_incomplete_row_does_not_stop_the_other_rows_of_its_slot(self):
+        transport = MalformedRowsTransport()
+        self.family = TaskHandoff(self.work / "malformed", self.clock, transport=transport)
+        self.head = self.family.open_task(self.opening)
+        self.document = capsule(self.head)
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED")
+        with mock.patch.object(transport, "ack", wraps=transport.ack) as acknowledged:
+            report = self.family.accept_report("coordinator")
+        self.assertEqual((report["accepted"], report["rejected"], report["held"]), ([digest(self.document)], [], []),
+                         "INCOMPLETE_ROW_STOPPED_ITS_NEIGHBOURS")
+        self.assertEqual(report["malformed"], [{"attempt": "no-payload", "reason": "TRANSPORT_ROW_INCOMPLETE"},
+                                               {"attempt": "text-payload", "reason": "TRANSPORT_ROW_INCOMPLETE"},
+                                               {"attempt": None, "reason": "TRANSPORT_ROW_INCOMPLETE"}],
+                         "INCOMPLETE_ROW_NOT_NAMED")
+        self.assertNotIn("no-payload", acknowledged.call_args.args[1], "INCOMPLETE_ROW_ACKNOWLEDGED")
+        self.assertEqual(self.family.accept("coordinator"), ([], [], []))
+
+    def test_a_row_key_in_lower_case_names_the_same_permit(self):
+        self.family = TaskHandoff(self.work / "lower-key", self.clock, transport=LowerKeyTransport())
+        self.head = self.family.open_task(self.opening)
+        self.document = capsule(self.head)
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED", "LOWER_CASE_KEY_FAILED_THE_DELIVERY")
+        self.assertEqual(self.family.accept("coordinator"), ([digest(self.document)], [], []),
+                         "LOWER_CASE_KEY_NOT_ACCEPTED")
+
+    def intake_family(self, name):
+        family = TaskHandoff(self.work / name, self.clock, intake=True)
+        return family, family.open_task(self.opening)
+
+    def test_intake_mode_commits_with_the_receivers_receipt(self):
+        family, head = self.intake_family("intake")
+        document = capsule(head)
+        out = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)
+        self.assertEqual((out["transport"], out["outcome"], out.get("reason")),
+                         ("STORED", "PENDING", "INTAKE_PENDING"), "COMMITTED_BEFORE_INTAKE")
+        self.assertEqual(family.accept("coordinator"), ([], [], [digest(document)]))
+        attempt = family.pending[out["permit"]]["attempt"]
+        expected = hashlib.sha256(json.dumps(["coordinator", attempt, out["permit"], digest(document)],
+                                             separators=(",", ":")).encode("utf-8")).hexdigest()
+        self.assertEqual(family.take_in("coordinator"), {out["permit"]: expected})
+        self.assertEqual(family.commit(out["permit"])["outcome"], "COMMITTED")
+        view = family.engine.architect_execution(out["permit"], actor_scope="nc25.architect")
+        self.assertEqual(view["event"]["payload"]["receipt_seed"]["downstream_receipt_hash"].lower(), expected,
+                         "TRANSPORT_RECEIPT_RECORDED_IN_INTAKE_MODE")
+        self.assertEqual(family.accept("coordinator"), ([digest(document)], [], []), "INTAKE_DELIVERY_NOT_ACCEPTED")
+        self.assertEqual(family.assignment(TASK, "coordinator"), digest(document))
+
+    def test_intake_mode_keeps_an_envelope_taken_only_from_the_queue(self):
+        # The receiver confirms an envelope that only the transport's queue shows, and then the transport loses its
+        # rows. The intake receipt says that the receiver holds that envelope, so the reader still holds it, a
+        # second intake keeps one copy of it, and accept() accepts it after the commit.
+        family, head = self.intake_family("intake-queue")
+        document = capsule(head)
+        out = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)
+        permit = out["permit"]
+        self.assertEqual((out["transport"], out["outcome"], out.get("reason")), ("STORED", "PENDING", "INTAKE_PENDING"))
+        self.assertNotIn("coordinator", family.held)
+        receipt = family.take_in("coordinator")[permit]
+        family.transport.inbox.clear()
+        family.transport.rows.clear()
+        kept = [(row["attempt"], row["key"], hashlib.sha256(row["payload"]).hexdigest())
+                for row in family.held.get("coordinator", [])]
+        self.assertEqual(kept, [(family.pending[permit]["attempt"], permit, digest(document))],
+                         "INTAKE_ENVELOPE_NOT_KEPT")
+        self.assertEqual(family.take_in("coordinator"), {permit: receipt})
+        self.assertEqual(len(family.held["coordinator"]), 1, "INTAKE_ENVELOPE_KEPT_TWICE")
+        self.assertEqual(family.commit(permit)["outcome"], "COMMITTED")
+        self.assertEqual(family.accept("coordinator"), ([digest(document)], [], []))
+
+    def test_intake_mode_keeps_one_copy_of_an_envelope_the_queue_lists_twice(self):
+        # A transport that lists a queued row twice shows the reader the same envelope twice in one call, and
+        # the reader keeps one copy of it.
+        family = TaskHandoff(self.work / "intake-repeating-show", self.clock, transport=RepeatingShowTransport(),
+                             intake=True)
+        document = capsule(family.open_task(self.opening))
+        out = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)
+        self.assertEqual((out["transport"], out["outcome"], out.get("reason")), ("STORED", "PENDING", "INTAKE_PENDING"))
+        self.assertIn(out["permit"], family.take_in("coordinator"))
+        self.assertEqual(len(family.held["coordinator"]), 1, "INTAKE_ENVELOPE_KEPT_TWICE_IN_ONE_CALL")
+
+    def test_an_interrupted_intake_leaves_no_receipt_without_its_envelope(self):
+        # The intake stops right before or right after the reader keeps the row. Neither stop leaves a receipt, so
+        # the commit waits, and a second intake gives one kept copy, the receipt and an ordinary commit.
+        for moment, copies in (("before", 0), ("after", 1)):
+            with self.subTest(moment=moment):
+                family, head = self.intake_family("intake-stopped-" + moment)
+                document = capsule(head)
+                permit = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)["permit"]
+                family.held["coordinator"] = InterruptedRows(moment)
+                with self.assertRaises(InterruptedError):
+                    family.take_in("coordinator")
+                self.assertEqual(len(family.held["coordinator"]), copies)
+                self.assertEqual(family.intakes, {}, "RECEIPT_BEFORE_THE_ENVELOPE_IS_KEPT")
+                self.assertEqual(family.commit(permit), {"outcome": "PENDING", "reason": "INTAKE_PENDING"})
+                attempt = family.pending[permit]["attempt"]
+                expected = hashlib.sha256(json.dumps(["coordinator", attempt, permit, digest(document)],
+                                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+                self.assertEqual(family.take_in("coordinator"), {permit: expected})
+                self.assertEqual(len(family.held["coordinator"]), 1, "RETRIED_INTAKE_KEEPS_ONE_COPY")
+                self.assertEqual(family.commit(permit)["outcome"], "COMMITTED")
+                self.assertEqual(family.accept("coordinator"), ([digest(document)], [], []))
+
+    def test_intake_mode_fails_a_delivery_whose_window_closed_before_intake(self):
+        family, head = self.intake_family("intake-window")
+        document = capsule(head, expires="2026-12-05T10:01:00Z")
+        out = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)
+        self.assertEqual(out["outcome"], "PENDING")
+        self.clock.advance(seconds=120)
+        self.assertEqual(family.commit(out["permit"])["outcome"], "FAILED", "CLOSED_WINDOW_WAITS_FOR_INTAKE")
+        self.assertEqual(family.tasks[TASK]["holder"], "root")
+
+    def test_take_in_belongs_to_intake_mode(self):
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED")
+        with self.assertRaisesRegex(ValueError, "^INTAKE_MODE$"):
+            self.family.take_in("coordinator")
+
+    # ---- one fact at a time ------------------------------------------------------
+    def nested(self):
+        """Delegate the task to the coordinator and from there to the executor; return the receipts and the child."""
+        first = self.delegate()
+        child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=4)
+        second = self.family.handoff("TASK_DELEGATE", TASK, "coordinator", "executor", child)
+        self.assertEqual((first["outcome"], second["outcome"]), ("COMMITTED", "COMMITTED"))
+        return first["receipt"], second["receipt"], child
+
+    def test_a_first_start_creates_the_folder_of_its_journal(self):
+        family = TaskHandoff(self.work / "not" / "there", self.clock)
+        self.assertTrue((family.workdir / "ledger.sqlite").is_file())
+
+    def test_a_stored_row_is_read_only_under_its_own_slot(self):
+        transport = MemoryTransport()
+        attempt = transport.send("coordinator", "a" * 64, b"sample")["attempt_id"]
+        self.assertEqual(transport.row("coordinator", attempt),
+                         {"slot": "coordinator", "attempt": attempt, "key": "a" * 64, "payload": b"sample"})
+        self.assertIsNone(transport.row("executor", attempt))
+        self.assertIsNone(transport.row("coordinator", "unknown"))
+
+    def test_the_store_answers_a_digest_only_with_its_own_bytes(self):
+        self.assertEqual(self.family.get(self.head), self.opening)
+        self.assertIsNone(self.family.get("9" * 64))
+        self.family.blobs[self.head] = b"{}"
+        self.assertIsNone(self.family.get(self.head))
+
+    def test_a_task_without_an_opening_or_a_delegation_is_refused_with_the_reason(self):
+        for task_id, action, kind, reason in (
+            ("nobody", "TASK_DELEGATE", None, "CAPSULE_STALE_HEAD"),
+            ("nobody", "RESULT_RETURN", "result_record", "RECORD_CAPSULE"),
+            ("nobody", "TASK_ESCALATE", "escalation_record", "RECORD_CAPSULE"),
+            (TASK, "RESULT_RETURN", "result_record", "RECORD_CAPSULE"),
+            (TASK, "TASK_ESCALATE", "escalation_record", "RECORD_CAPSULE"),
+        ):
+            with self.subTest(task_id=task_id, action=action):
+                payload = record(kind, self.document) if kind else self.document
+                done = self.family.handoff(action, task_id, "root", "coordinator", payload)
+                self.assertEqual((done["disposition"], done["permit"]), ("REFUSAL", None))
+                self.assertEqual(self.family.reasons[done["intent"]], reason)
+                # The Ledger records a decision on the evidence, not a control that could not be read.
+                decision = self.family.engine.architect_decision(done["request_hash"], actor_scope="nc25.architect")
+                self.assertEqual(decision["message_code"], "EVIDENCE_INVALID")
+        self.assertEqual((self.family.pending, self.family._evaluating, self.family.transport.rows), ({}, {}, {}))
+
+    def test_a_malformed_record_is_named_before_the_closed_window(self):
+        self.delegate()
+        self.clock.advance(seconds=24 * 3600)
+        good = record("result_record", self.document)
+        for payload, reason in ((dict(good, body=""), "RECORD_SHAPE"), (good, "TASK_WINDOW")):
+            with self.subTest(reason=reason):
+                done = self.family.handoff("RESULT_RETURN", TASK, "coordinator", "root", payload)
+                self.assertEqual(done["disposition"], "REFUSAL")
+                self.assertEqual(self.family.reasons[done["intent"]], reason)
+
+    def test_a_child_capsule_fits_what_the_handoffs_before_it_left(self):
+        # The delegation used one of the six units of the parent, and the child's own takes another.
+        first = self.delegate()
+        for horizon, disposition, reason in ((5, "REFUSAL", "CAPSULE_WIDENS"), (4, "ALLOW", None)):
+            with self.subTest(horizon=horizon):
+                child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=horizon)
+                done = self.family.handoff("TASK_DELEGATE", TASK, "coordinator", "executor", child)
+                self.assertEqual((done["disposition"], self.family.reasons.get(done["intent"])), (disposition, reason))
+
+    def test_a_failed_capsule_is_delegated_again_while_another_one_is_in_flight(self):
+        family = self.family
+        with mock.patch.object(family.transport, "send", return_value={"status": "REFUSED"}):
+            self.assertEqual(self.delegate()["outcome"], "FAILED")
+        other = family.handoff("TASK_DELEGATE", TASK, "root", "executor", capsule(self.head, revision=2),
+                               hold_before_commit=True)
+        self.assertEqual(family.pending[other["permit"]]["state"], "stored")
+        again = self.delegate(hold=True)
+        self.assertEqual(again["disposition"], "ALLOW")
+        twice = self.delegate()
+        self.assertEqual((twice["disposition"], family.reasons[twice["intent"]]), ("REFUSAL", "CAPSULE_REVISION"))
+        # Two deliveries of one task are in flight; the first commit takes the task and the other one is refused.
+        self.assertEqual(family.commit(again["permit"])["outcome"], "COMMITTED")
+        self.assertEqual(family.commit(other["permit"]), {"outcome": "REFUSED", "commit_code": "STATE_ANCHOR_CHANGED"})
+        self.assertEqual((family.tasks[TASK]["holder"], family.openings[TASK]["used"]), ("coordinator", 1))
+        self.assertEqual(family.accept("executor"), ([], [digest(capsule(self.head, revision=2))], []))
+
+    def test_only_the_holder_moves_the_task_and_only_back_to_its_delegator(self):
+        first = self.delegate()
+        self.assertEqual(self.family.reasons, {})
+        child = capsule(first["receipt"], issuer="coordinator", parent=digest(self.document), horizon=4)
+        result, escalation = record("result_record", self.document), record("escalation_record", self.document)
+        before = deepcopy(self.family.tasks)
+        for action, src, dst, payload in (
+            ("RESULT_RETURN", "executor", "root", result), ("RESULT_RETURN", "coordinator", "executor", result),
+            ("TASK_ESCALATE", "executor", "root", escalation), ("TASK_ESCALATE", "coordinator", "executor", escalation),
+            ("TASK_DELEGATE", "root", "executor", child), ("TASK_DELEGATE", "coordinator", "coordinator", child),
+        ):
+            with self.subTest(action=action, src=src, dst=dst):
+                done = self.family.handoff(action, TASK, src, dst, payload)
+                self.assertEqual((done["disposition"], done["permit"]), ("REFUSAL", None))
+                # The document itself is in order, so nothing but the two slots refuses the handoff.
+                self.assertNotIn(done["intent"], self.family.reasons)
+        evaluate, task = self.family.engine.evaluate_intent, self.family.tasks[TASK]
+
+        def head_moves_first(*arguments):
+            with mock.patch.dict(task, head="9" * 64):
+                return evaluate(*arguments)
+
+        with mock.patch.object(self.family.engine, "evaluate_intent", side_effect=head_moves_first):
+            done = self.family.handoff("RESULT_RETURN", TASK, "coordinator", "root", result)
+        self.assertEqual((done["disposition"], done["permit"]), ("REFUSAL", None), "MOVED_HEAD_ALLOWED")
+        self.assertEqual(self.family.tasks, before)
+        self.assertEqual(self.family.handoff("TASK_DELEGATE", TASK, "coordinator", "executor", child)["outcome"],
+                         "COMMITTED")
+
+    def test_a_nested_return_leaves_the_task_open_and_registers_no_capsule(self):
+        _, _, child = self.nested()
+        done = self.family.handoff("RESULT_RETURN", TASK, "executor", "coordinator", record("result_record", child))
+        self.assertEqual(done["outcome"], "COMMITTED")
+        task = self.family.tasks[TASK]
+        self.assertEqual((task["holder"], len(task["stack"]), task["closed"]), ("coordinator", 1, False))
+        self.assertEqual(set(self.family.capsules), {digest(self.document), digest(child)})
+        done = self.family.handoff("RESULT_RETURN", TASK, "coordinator", "root", record("result_record", self.document))
+        self.assertEqual((done["outcome"], task["holder"], task["closed"]), ("COMMITTED", "root", True))
+        fallback = self.family.handoff("NO_EFFECT_FALLBACK", TASK, "root", "executor")
+        self.assertEqual(fallback["disposition"], "ALLOW", "FALLBACK_OF_A_CLOSED_TASK_REFUSED")
+
+    def test_evidence_is_valid_only_for_the_current_facts_of_the_task(self):
+        family = self.family
+        first, second, child = self.nested()
+        parent, top, unknown = digest(self.document), digest(child), "9" * 64
+        declared = family.engine.declaration_hash.lower()
+        family.intent_task["intent-known"] = TASK
+        for intent_id, action, payload, kind, named, status in (
+            ("intent-known", "RESULT_RETURN", parent, "RESULT_RECORD", parent, "VALID"),
+            ("intent-known", "RESULT_RETURN", parent, "RESULT_RECORD", top, "INVALID"),
+            ("intent-known", "RESULT_RETURN", unknown, "RESULT_RECORD", unknown, None),  # No bytes, no evidence.
+            ("intent-known", "TASK_DELEGATE", parent, "TASK_CAPSULE", parent, "VALID"),
+            ("intent-known", "TASK_ESCALATE", parent, "TASK_CAPSULE", top, "VALID"),
+            ("intent-known", "TASK_ESCALATE", parent, "TASK_CAPSULE", parent, "INVALID"),
+            ("intent-known", "TASK_ESCALATE", parent, "RESULT_RECORD", parent, "VALID"),
+            ("intent-known", "TASK_DELEGATE", parent, "HOLDER_RECEIPT", second, "VALID"),
+            ("intent-known", "TASK_DELEGATE", parent, "HOLDER_RECEIPT", first, "INVALID"),
+            ("intent-known", "RESULT_RETURN", parent, "DELEGATION_RECEIPT", second, "VALID"),
+            ("intent-known", "RESULT_RETURN", parent, "DELEGATION_RECEIPT", first, "INVALID"),
+            ("intent-known", "NO_EFFECT_FALLBACK", parent, "DECLARATION_BINDING", declared, "VALID"),
+            ("intent-known", "NO_EFFECT_FALLBACK", parent, "DECLARATION_BINDING", unknown, "INVALID"),
+            ("intent-known", "NO_EFFECT_FALLBACK", parent, "SOMETHING_ELSE", declared, "INVALID"),
+            ("intent-unknown", "TASK_ESCALATE", parent, "TASK_CAPSULE", top, "INVALID"),
+            ("intent-unknown", "TASK_DELEGATE", parent, "HOLDER_RECEIPT", second, "INVALID"),
+            ("intent-unknown", "RESULT_RETURN", parent, "DELEGATION_RECEIPT", second, "INVALID"),
+        ):
+            with self.subTest(intent=intent_id, action=action, kind=kind, named=named):
+                item = {"evidence_type": kind, "ref": "evidence://synthetic/one", "sha256": named.upper(),
+                        "status": "VALID"}
+                answer = TaskHandoff.resolve_evidence(
+                    family, {"intent_id": intent_id, "action_id": action, "payload_hash": payload.upper()},
+                    {"items": [item]}, self.clock.now())
+                self.assertEqual(answer, {"items": [dict(item, status=status)] if status else []})
+
+    def test_a_ledger_refusal_to_read_an_execution_is_not_an_absent_execution(self):
+        permit = self.delegate(hold=True)["permit"]
+        with mock.patch.object(self.family.engine, "architect_execution", side_effect=ContractViolation("ACTOR_SCOPE")):
+            with self.assertRaisesRegex(ContractViolation, "^ACTOR_SCOPE"):
+                self.family.commit(permit)
+        self.assertNotIn("request", self.family.pending[permit])
+        self.assertEqual(self.family.commit(permit)["outcome"], "COMMITTED")
+
+    def test_a_failed_execution_records_no_delivery(self):
+        self.document = capsule(self.head, expires="2026-12-05T10:00:30Z")
+        permit = self.delegate(hold=True)["permit"]
+        self.clock.advance(seconds=30)
+        self.assertEqual(self.family.commit(permit)["outcome"], "FAILED")
+        for downstream in (self.family.pending[permit]["downstream"], None, ""):
+            self.assertIs(self.family.recorded(permit, downstream), False)
+
+    def test_a_malformed_row_is_named_by_its_attempt_only_when_that_is_text(self):
+        rows = [{"attempt": "named"}, {"attempt": ""}, {"attempt": 7}, {}]
+        with mock.patch.object(self.family.transport, "show", return_value=rows):
+            report = self.family.accept_report("coordinator")
+        self.assertEqual([row["attempt"] for row in report["malformed"]], ["named", None, None, None])
+
+    def test_a_row_for_another_slot_or_with_other_bytes_is_rejected_while_the_delivery_waits(self):
+        with mock.patch.object(self.family.transport, "row", side_effect=ConnectionError("DOWN")):
+            with self.assertRaisesRegex(ConnectionError, "^DOWN$"):
+                self.delegate()
+        row, = self.family.transport.show("coordinator")
+        for changed in (dict(row, slot="executor"), dict(row, payload=b"other bytes")):
+            with self.subTest(changed=changed["slot"]), \
+                    mock.patch.object(self.family.transport, "show", return_value=[changed]):
+                self.assertEqual(self.family.accept("coordinator"),
+                                 ([], [hashlib.sha256(changed["payload"]).hexdigest()], []))
+        self.assertEqual(self.family.accept("coordinator"), ([], [], [digest(self.document)]))
+
+    def test_a_delivery_the_transport_stored_as_two_attempts_is_accepted_once(self):
+        # The first answer is confirmed and the delivery stops before its record names the attempt. The resend is
+        # stored as a second attempt, so two exact envelopes of one permit reach the reader.
+        blob = digest(self.document)
+        for read_first in (False, True):
+            with self.subTest(read_first=read_first):
+                family = InterruptedAfterAnswer(self.work / f"two-attempts-{read_first}", self.clock,
+                                                transport=FreshAttemptTransport())
+                family.open_task(self.opening)
+                with self.assertRaisesRegex(Interruption, "INTERRUPTED_AFTER_ANSWER"):
+                    family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", self.document)
+                if read_first:
+                    self.assertEqual(family.accept("coordinator"), ([], [], [blob]))
+                (done,) = family.resume().values()
+                self.assertEqual((done["outcome"], len(family.transport.rows)), ("COMMITTED", 2))
+                with mock.patch.object(family.transport, "ack", wraps=family.transport.ack) as acknowledged:
+                    self.assertEqual(family.accept("coordinator"), ([blob], [blob], []), "ACCEPTED_TWICE")
+                acknowledged.assert_called_once_with("coordinator", ["attempt-2"])
+                self.assertEqual(family.accept("coordinator")[0], [])
+                self.assertEqual(family.openings[TASK]["used"], 1)
+
+    def test_a_reader_asks_the_ledger_only_where_its_record_can_decide(self):
+        # No commit was tried for the stored delivery, and the failed one is settled here, so neither needs a read.
+        self.document = capsule(self.head, expires="2026-12-05T10:00:30Z")
+        blob = digest(self.document)
+        permit = self.delegate(hold=True)["permit"]
+        unavailable = mock.patch.object(self.family.engine, "architect_execution", side_effect=OSError("LEDGER_DOWN"))
+        with unavailable:
+            self.assertEqual(self.family.accept("coordinator"), ([], [], [blob]))
+        self.clock.advance(seconds=30)
+        self.assertEqual(self.family.commit(permit)["outcome"], "FAILED")
+        with unavailable:
+            self.assertEqual(self.family.accept("coordinator"), ([], [blob], []))
+
+    def test_an_intake_confirms_only_the_exact_envelope_of_a_stored_delivery(self):
+        family, head = self.intake_family("intake-exact")
+        document = capsule(head)
+        permit = family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document)["permit"]
+        row, = family.transport.show("coordinator")
+        unkeyed = {field: row[field] for field in ("slot", "attempt", "payload")}
+        for slot, shown in (
+            ("coordinator", "no row"), ("coordinator", unkeyed), ("coordinator", dict(row, slot="executor")),
+            ("coordinator", dict(row, key="f" * 64)), ("coordinator", dict(row, attempt="another")),
+            ("coordinator", dict(row, payload=b"other bytes")), ("executor", dict(row, slot="executor")),
+        ):
+            with self.subTest(slot=slot, shown=shown), \
+                    mock.patch.object(family.transport, "show", return_value=[shown]):
+                self.assertEqual((family.take_in(slot), family.intakes, family.held), ({}, {}, {}))
+        self.assertEqual(family.commit(permit), {"outcome": "PENDING", "reason": "INTAKE_PENDING"})
+        self.assertEqual(list(family.take_in("coordinator")), [permit])
+        self.assertEqual(family.commit(permit)["outcome"], "COMMITTED")
+        self.assertEqual(family.take_in("coordinator"), {}, "SETTLED_DELIVERY_CONFIRMED")
+
+    def test_a_handoff_without_a_document_names_none(self):
+        evaluate, hashes = self.family.engine.evaluate_intent, []
+
+        def observed(intent, *arguments):
+            hashes.append(intent["payload_hash"])
+            return evaluate(intent, *arguments)
+
+        with mock.patch.object(self.family.engine, "evaluate_intent", side_effect=observed):
+            missing = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator")
+            self.assertEqual(missing["disposition"], "REFUSAL")
+            for payload in (self.document, {"not": object()}):
+                done = self.family.handoff("NO_EFFECT_FALLBACK", TASK, "root", "coordinator", payload)
+                self.assertEqual(done["disposition"], "ALLOW")
+        self.assertEqual(hashes, ["0" * 64] * 3)
+
+    def test_a_payload_without_a_json_form_is_refused_before_a_step(self):
+        looped, deep = [], []
+        looped.append(looped)
+        # How deep a value the encoder can write depends on the interpreter and on its stack. This is past any in use.
+        for _ in range(1000000):
+            deep = [deep]
+        for label, payload in (("no JSON type", {"goal": {1, 2}}), ("mixed names", {"goal": 1, 2: 3}),
+                               ("a loop", looped), ("too deep", deep), ("no number", {"goal": float("nan")}),
+                               ("no end", {"goal": float("-inf")})):
+            with self.subTest(payload=label), self.assertRaisesRegex(ValueError, "^DOCUMENT_ENCODING$"):
+                self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", payload, operation="op-1")
+        self.assertEqual((self.family.step, self.family.operations, self.family._evaluating), (0, {}, {}))
+
+    def test_a_name_of_another_type_is_an_unknown_name(self):
+        with self.assertRaisesRegex(ValueError, "^HANDOFF_ACTION$"):
+            self.family.handoff(["TASK_DELEGATE"], TASK, "root", "coordinator", self.document)
+        self.assertEqual(self.family.step, 0)
+        self.assertEqual((self.delegate(hold=True)["operation"], self.family.operations), (None, {}))
+        for key in (None, ["op-1"]):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "^OPERATION_UNKNOWN$"):
+                self.family.operation(key)
+        for task in (None, [TASK], {TASK: 1}):
+            with self.subTest(task=task):
+                self.assertIsNone(self.family.assignment(task, "coordinator"))
+        # The upper case of this ligature is two letters, so half as many of them would spell a permit hash.
+        (staged,) = self.family.pending.values()
+        with mock.patch.dict(self.family.pending, {"F" * 64: staged}):
+            for permit in (None, 7, ["F" * 64], "\ufb00" * 32):
+                with self.subTest(permit=permit):
+                    self.assertEqual(self.family.commit(permit), {"outcome": "NOT_STAGED"})
+        self.assertEqual(staged["state"], "stored")
+
+    def test_an_evaluation_that_ended_leaves_no_intent_behind(self):
+        self.delegate()
+        lost, _ = self.lose_next_evaluation_reply(decide=False)
+        with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+            self.family.handoff("RESULT_RETURN", TASK, "coordinator", "root", record("result_record", self.document))
+        self.assertEqual(self.family.intent_task, {})
+
+    def test_recovery_stages_no_permit_the_ledger_reports_unusable(self):
+        engine = self.family.engine
+        read = engine.architect_permit
+        for changed in ({"reservation_active": False}, {"invalidated_reason": "PERMIT_EXPIRED"}):
+            with self.subTest(changed=changed):
+                lost, _ = self.lose_next_evaluation_reply()
+                with lost, self.assertRaisesRegex(ConnectionError, "^EVALUATION_REPLY_LOST$"):
+                    self.delegate()
+                with mock.patch.object(engine, "architect_permit",
+                                       side_effect=lambda *a, **k: dict(read(*a, **k), **changed)):
+                    self.assertEqual(self.family.resume(), {})
+                self.assertEqual((self.family.pending, self.family._evaluating, self.family.transport.rows),
+                                 ({}, {}, {}))
+        self.assertEqual(self.delegate()["outcome"], "COMMITTED")
+
+    def test_an_answer_counts_only_when_every_part_names_this_delivery(self):
+        permit, blob = "A" * 64, digest(self.document)
+        payload = json.dumps(self.document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        row = {"slot": "coordinator", "attempt": "one", "key": permit, "payload": payload}
+        whole = {"status": "STORED", "attempt_id": "one", "payload_hash": blob}
+        for state, answer, kept in (
+            ("uncertain", {"attempt_id": ""}, {}), ("uncertain", {"attempt_id": 7}, {}),
+            ("uncertain", {"attempt_id": None}, {}), ("uncertain", {"payload_hash": None}, {}),
+            ("undelivered", {"payload_hash": "9" * 64}, {}), ("undelivered", {}, {"slot": "executor"}),
+            ("undelivered", {}, {"attempt": "two"}), ("undelivered", {}, {"key": "B" * 64}),
+            ("undelivered", {}, {"payload": b"other bytes"}), ("stored", {}, {}),
+        ):
+            with self.subTest(answer=answer, row=kept), \
+                    mock.patch.object(self.family.transport, "row", return_value=dict(row, **kept)):
+                self.assertEqual(self.family.attempt_bindings, {})
+                self.assertEqual(self.family.classify(dict(whole, **answer), permit, "coordinator", blob)[0], state)
+        self.assertEqual(self.family.attempt_bindings, {("coordinator", "one"): (permit, blob)})
+
+    def test_a_refused_commit_is_final_only_under_a_whole_report_of_its_invalidation(self):
+        permit = self.delegate(hold=True)["permit"]
+        engine = self.family.engine
+        report = {"permit_hash": permit, "consumed": False, "reservation_active": False,
+                  "invalidated_reason": "PERMIT_EXPIRED"}
+        with (mock.patch.object(engine, "commit_execution", side_effect=ContractViolation("PERMIT_EXPIRED")),
+              mock.patch.object(engine, "architect_permit", return_value=report)):
+            for changed in ({"permit_hash": "B" * 64}, {"consumed": True}, {"reservation_active": True},
+                            {"invalidated_reason": "AUTHORITY_REVOKED"}):
+                with self.subTest(changed=changed), mock.patch.dict(report, changed):
+                    self.assertEqual(self.family.commit(permit),
+                                     {"outcome": "PENDING", "commit_code": "PERMIT_EXPIRED"})
+                    self.assertEqual(self.family.pending[permit]["state"], "stored")
+            self.assertEqual(self.family.commit(permit), {"outcome": "REFUSED", "commit_code": "PERMIT_EXPIRED"})
+
+    def test_an_authority_answer_that_is_no_mapping_sends_nothing(self):
+        with mock.patch.object(self.family.transport, "send", side_effect=ConnectionError("DOWN")):
+            with self.assertRaisesRegex(ConnectionError, "^DOWN$"):
+                self.delegate()
+        (permit,) = self.family.pending
+        for answer in (None, [], "verified"):
+            with self.subTest(answer=answer), \
+                    mock.patch.object(self.family.engine, "architect_permit_verification", return_value=answer):
+                self.assertEqual(self.family.resume(), {
+                    permit: {"outcome": "INTEGRITY_FAILURE", "reason": "RETRY_PERMIT_UNVERIFIED"}})
+        self.assertEqual(self.family.transport.rows, {})
+
+    def test_a_resume_reads_a_recorded_execution_back_once(self):
+        commit, calls = self.family.engine.commit_execution, []
+
+        def reply_lost(*arguments, **options):
+            calls.append(commit(*arguments, **options))
+            raise ConnectionError("LEDGER_RESPONSE_LOST")
+
+        permit = self.delegate(hold=True)["permit"]
+        with mock.patch.object(self.family.engine, "commit_execution", side_effect=reply_lost):
+            for attempt in (self.family.commit, lambda _: self.family.resume()):
+                with self.assertRaisesRegex(ConnectionError, "^LEDGER_RESPONSE_LOST$"):
+                    attempt(permit)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.family.resume()[permit]["outcome"], "COMMITTED")
+        self.assertEqual(self.family.openings[TASK]["used"], 1)
+
+
+# Request hashes of the quickstart flow (delegation, return, fallback). A change to the bytes the Ledger writes for
+# this flow moves them on purpose; they are then taken again and the commit that took them is named here. These were
+# taken on the commit after the core anchor took the DOI of the core 3.0 deposit, which moves the profile and
+# declaration hashes in every binding, and after the permit body sealed the payload hash, which moves every hash that
+# follows a permit, under the task-handoff profile 1.1.0. That an empty extra_evidence adds nothing to a request does
+# not rest on these values, see test_without_extra_evidence_a_request_carries_only_the_builtin_items.
+QUICKSTART_REQUEST_HASHES = {
+    "delegate": "EA4B5243B56C06C099493AA3BD23985CB591DCDF9C378CC4F8790AF750FCEA74",
+    "return": "D7EA659AED603FA09936F58BDA3DB5FC07F06DB99CE67B08BF422BDBF1D9E788",
+    "fallback": "28B2ED774E99DC0E0DB31C6DF7CB159338504E5CC3F923D7555A233B13A55B38",
+}
+
+
+
+class RecoveryStopModelTest(unittest.TestCase):
+    """One delegation stopped at each of the five points in STOPS between the Ledger's decision and the local application.
+
+    After recovery, with and without a failed Ledger read in the first resume, the copies of the envelope, the
+    transport calls, the executions the Ledger records, the local debits, the holder and current assignment,
+    what the caller reads by its key and what the receiver accepts are observed separately. Each of these is
+    also held, stop by stop, by a targeted test of HandoffTest, which runs and reddens first under a break of
+    one stop. The claim of this test is that all of them hold together at each of these five stops, with and without
+    the failed read, the overlap of an interrupted stage and a failed decision read among them.
+    """
+
+    STOPS = ("decision recorded, reply lost", "queued, evaluation not forgotten", "stored, acknowledgment lost",
+             "execution recorded, reply lost", "application interrupted")
+    READS = ("architect_decision", "architect_execution", "architect_executions")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.opening = {
+            "kind": "task_opening", "schema": 1, "task_id": TASK, "horizon": 12,
+            "issued_at": "2026-12-05T09:00:00Z", "expires_at": "2026-12-06T09:00:00Z",
+            "body": "Review a report",
+        }
+
+    def stopped(self, number, stop):
+        """A family whose first delegation stops at the given point, and the patch that stops it."""
+        clock = FixedClock(datetime(2026, 12, 5, 10, tzinfo=timezone.utc))
+        transport = LostAckTransport() if stop == "stored, acknowledgment lost" else MemoryTransport()
+        kind = InterruptedApply if stop == "application interrupted" else TaskHandoff
+        family = kind(self.work / f"stop-{number}", clock, transport=transport)
+        if stop == "queued, evaluation not forgotten":
+            family.pending = InterruptedStage()
+        engine = family.engine
+        if stop == "decision recorded, reply lost":
+            evaluate = engine.evaluate_intent
+
+            def reply_lost(*args, **kwargs):
+                evaluate(*args, **kwargs)
+                raise ConnectionError("EVALUATION_REPLY_LOST")
+
+            return family, mock.patch.object(engine, "evaluate_intent", side_effect=reply_lost)
+        if stop == "execution recorded, reply lost":
+            commit = engine.commit_execution
+
+            def answer_lost(*args, **kwargs):
+                commit(*args, **kwargs)
+                raise ConnectionError("LEDGER_RESPONSE_LOST")
+
+            return family, mock.patch.object(engine, "commit_execution", side_effect=answer_lost)
+        return family, mock.patch.object(engine, "ledger", engine.ledger)  # nothing to patch
+
+    def test_each_stop_recovers_to_one_delivery_one_execution_and_one_debit(self):
+        number = 0
+        for stop in self.STOPS:
+            for failed_read in (False, True):
+                number += 1
+                with self.subTest(stop=stop, failed_read=failed_read):
+                    family, stopping = self.stopped(number, stop)
+                    head = family.open_task(self.opening)
+                    document = capsule(head)
+                    transport = family.transport
+                    with mock.patch.object(transport, "send", wraps=transport.send) as sends:
+                        with stopping, self.assertRaises((ConnectionError, RuntimeError)):
+                            family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", document,
+                                           operation="op-model")
+                        if failed_read:
+                            lost = OSError("LEDGER_READ_LOST")
+                            with mock.patch.multiple(family.engine, **{name: mock.DEFAULT for name in self.READS}) \
+                                    as reads:
+                                for read in reads.values():
+                                    read.side_effect = lost
+                                with self.assertRaisesRegex(OSError, "^LEDGER_READ_LOST$"):
+                                    family.resume()
+                        family.resume()
+                        self.assertEqual(family.resume(), {}, "RECOVERY_NOT_SETTLED")
+                    status = family.operation("op-model")
+                    permit = status["permit"]
+                    observed = {
+                        "copies stored": len([row for row in transport.rows.values() if row["key"] == permit]),
+                        "copies queued": len([row for row in transport.show("coordinator") if row["key"] == permit]),
+                        "transport calls": sends.call_count,
+                        "executions recorded": len([
+                            event for event in family.engine.ledger.events_copy()
+                            if event["event_type"] == "EXECUTION_RECORDED"
+                            and event["payload"]["receipt_seed"]["permit_hash"].upper() == permit]),
+                        "opening debits": family.openings[TASK]["used"],
+                        "capsule debits": family.capsules[digest(document)]["used"],
+                        "holder": family.tasks[TASK]["holder"],
+                        "assignment": family.assignment(TASK, "coordinator"),
+                        "caller reads": (status["disposition"], status["delivery"], status["outcome"],
+                                         status["receipt"] == family.tasks[TASK]["head"]),
+                        "receiver accepts": family.accept("coordinator"),
+                    }
+                    self.assertEqual(observed, {
+                        "copies stored": 1, "copies queued": 1,
+                        "transport calls": 2 if stop == "stored, acknowledgment lost" else 1,
+                        "executions recorded": 1, "opening debits": 1, "capsule debits": 1,
+                        "holder": "coordinator", "assignment": digest(document),
+                        "caller reads": ("ALLOW", "committed", "COMMITTED", True),
+                        "receiver accepts": ([digest(document)], [], []),
+                    }, "STOP_MODEL_DIVERGED")
+
+
+class SeenEvidence(TaskHandoff):
+    """Record the intents and evidence bundles the Ledger asks this orchestrator to resolve, and their statuses."""
+
+    def __init__(self, *args, **kwargs):
+        self.seen = []
+        self.intents = []
+        super().__init__(*args, **kwargs)
+
+    def resolve_evidence(self, intent, evidence, now):
+        resolved = super().resolve_evidence(intent, evidence, now)
+        self.seen.append((deepcopy(evidence), deepcopy(resolved)))
+        self.intents.append(deepcopy(intent))
+        return resolved
+
+
+class ExtraEvidenceTest(unittest.TestCase):
+    START, END = "2026-12-06T12:00:00Z", "2026-12-06T13:00:00Z"
+
+    def setUp(self):
+        self.flow, self.head = self.open_flow()
+        self.capsule = {
+            "kind": "task_capsule", "schema": 1, "task_id": "sample-task", "revision": 1,
+            "goal": "Summarize the sample in one sentence.",
+            "bounds": {"horizon": 4, "issued_at": self.START, "expires_at": self.END},
+            "acceptance": [{"id": "sample-digest", "kind": "file_digest", "spec": "Synthetic criterion"}],
+            "state_ref": {"head": self.head}, "provenance": {"issuer": "root", "parent": None},
+        }
+
+    def open_flow(self):
+        """A flow over a fresh directory with the sample task opened; the flow and the task's head."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        flow = SeenEvidence(Path(directory.name) / "flow", FixedClock(datetime(2026, 12, 6, 12, tzinfo=timezone.utc)))
+        head = flow.open_task({"kind": "task_opening", "schema": 1, "task_id": "sample-task", "horizon": 8,
+                               "issued_at": self.START, "expires_at": self.END, "body": "Summarize a sample."})
+        return flow, head
+
+    def item(self, kind="MODEL_PROPOSAL", fill="a"):
+        return {"evidence_type": kind, "ref": "evidence://synthetic/extra/" + kind.lower(), "sha256": fill * 64}
+
+    def quickstart(self, flow, after=lambda action: None):
+        """The quickstart flow (delegation, return, fallback) on FLOW; the three request hashes.
+
+        AFTER is called with the action of each handoff as soon as that handoff returns.
+        """
+        allowed = flow.handoff("TASK_DELEGATE", "sample-task", "root", "executor", self.capsule,
+                               hold_before_commit=True)
+        after("TASK_DELEGATE")
+        flow.accept("executor")
+        flow.commit(allowed["permit"])
+        flow.accept("executor")
+        result = {"kind": "result_record", "schema": 1, "task_id": "sample-task", "capsule": digest(self.capsule),
+                  "body": "The sample contains one entry."}
+        returned = flow.handoff("RESULT_RETURN", "sample-task", "executor", "root", result)
+        after("RESULT_RETURN")
+        fallback = flow.handoff("NO_EFFECT_FALLBACK", "sample-task", "root", "root")
+        after("NO_EFFECT_FALLBACK")
+        return {"delegate": allowed["request_hash"], "return": returned["request_hash"],
+                "fallback": fallback["request_hash"]}
+
+    def test_the_quickstart_request_hashes_are_the_pinned_ones(self):
+        self.assertEqual(self.quickstart(self.flow), QUICKSTART_REQUEST_HASHES)
+
+    def test_without_extra_evidence_a_request_carries_only_the_builtin_items(self):
+        # Each bundle the handoff submits without extra_evidence holds the built-in items of its action and no
+        # other. A second flow that adds one item to the same delegation submits the same intent and the same items
+        # with that item last. So the empty parameter leaves a request as the built-in items alone make it, whatever
+        # bytes the Ledger writes; the values of the quickstart hashes are pinned apart.
+        def only_builtin(action):
+            self.assertEqual(self.flow.intents[-1]["action_id"], action)
+            builtin = TASK_ACTIONS[action][2] if action in TASK_ACTIONS else ("DECLARATION_BINDING",)
+            self.assertEqual([i["evidence_type"] for i in self.flow.seen[-1][0]["items"]], list(builtin), action)
+
+        self.quickstart(self.flow, only_builtin)
+        other, head = self.open_flow()
+        self.assertEqual(head, self.head)
+        other.handoff("TASK_DELEGATE", "sample-task", "root", "executor", self.capsule, hold_before_commit=True,
+                      extra_evidence=[self.item()])
+        self.assertEqual(other.intents[0], self.flow.intents[0])
+        self.assertEqual(other.seen[0][0]["items"],
+                         self.flow.seen[0][0]["items"] + [dict(self.item(), sha256="A" * 64, status="VALID")])
+
+    def test_an_extra_item_of_an_unknown_type_is_invalid_and_refused_without_commit(self):
+        out = self.flow.handoff("TASK_DELEGATE", "sample-task", "root", "executor", self.capsule,
+                                extra_evidence=[self.item()])
+        self.assertNotEqual(out["disposition"], "ALLOW")
+        self.assertNotIn("outcome", out)
+        task = self.flow.tasks["sample-task"]
+        self.assertEqual((task["holder"], task["stack"], task["head"]), ("root", [], self.head))
+        resolved = {i["evidence_type"]: i["status"] for i in self.flow.seen[-1][1]["items"]}
+        self.assertEqual(resolved["MODEL_PROPOSAL"], "INVALID")
+
+    def test_extra_items_follow_the_builtin_items_in_the_given_order(self):
+        self.flow.handoff("TASK_DELEGATE", "sample-task", "root", "executor", self.capsule,
+                          extra_evidence=[self.item("SECOND_KIND", "b"), self.item("FIRST_KIND", "c")])
+        submitted = self.flow.seen[-1][0]["items"]
+        self.assertEqual([i["evidence_type"] for i in submitted],
+                         ["TASK_CAPSULE", "HOLDER_RECEIPT", "SECOND_KIND", "FIRST_KIND"])
+        self.assertEqual(submitted[2], dict(self.item("SECOND_KIND", "b"), sha256="B" * 64, status="VALID"))
+
+    def refused_before_a_step(self, action, src, dst, payload, items):
+        step, head = self.flow.step, self.flow.engine.ledger.head()
+        with self.assertRaisesRegex(ValueError, "^EXTRA_EVIDENCE$"):
+            self.flow.handoff(action, "sample-task", src, dst, payload, extra_evidence=items)
+        self.assertEqual((self.flow.step, self.flow.engine.ledger.head(), self.flow.seen), (step, head, []))
+
+    def test_a_repeated_builtin_type_is_refused_before_a_step(self):
+        for kind in ("TASK_CAPSULE", "HOLDER_RECEIPT"):
+            with self.subTest(kind=kind):
+                self.refused_before_a_step("TASK_DELEGATE", "root", "executor", self.capsule, [self.item(kind)])
+
+    def test_the_fallback_with_extra_evidence_is_refused_before_a_step(self):
+        self.refused_before_a_step("NO_EFFECT_FALLBACK", "root", "root", None, [self.item()])
+
+    def test_malformed_extra_items_are_refused_before_a_step(self):
+        good = self.item()
+        cases = {
+            "missing key": [{k: v for k, v in good.items() if k != "ref"}],
+            "extra key": [dict(good, status="VALID")],
+            "short digest": [dict(good, sha256="a" * 63)],
+            "non-hex digest": [dict(good, sha256="g" * 64)],
+            "empty type": [dict(good, evidence_type="")],
+            "non-string type": [dict(good, evidence_type=7)],
+            "not a mapping": [("MODEL_PROPOSAL", good["ref"], good["sha256"])],
+            "the key names alone": [list(good)],
+            "empty reference": [dict(good, ref="")],
+            "non-string reference": [dict(good, ref=7)],
+            "non-string digest": [dict(good, sha256=7)],
+            "a type twice": [good, dict(good, sha256="b" * 64)],
+            "not iterable": 5,
+        }
+        for name, items in cases.items():
+            with self.subTest(name=name):
+                self.refused_before_a_step("TASK_DELEGATE", "root", "executor", self.capsule, items)
 
 
 if __name__ == "__main__":

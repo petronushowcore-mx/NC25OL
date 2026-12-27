@@ -1,0 +1,24 @@
+{
+  "nc25ol": {
+    "tag": "v01.13.03",
+    "modules": {
+      "nc25_universal_ledger": {
+        "file": "sdk/python/nc25_universal_ledger.py",
+        "sha256": "3194365843bc9df6b4fe7b812386b9809cf41fc4da54b4469f1e0cb4137ff31d"
+      },
+      "nc25_state_witness": {
+        "file": "sdk/python/nc25_state_witness.py",
+        "sha256": "c8960851c03404a48eafbebf280d6551ea0136276f6f46eba7be33da208d1bcd"
+      },
+      "nc25ol_reader": {
+        "file": "sdk/python/nc25ol_reader.py",
+        "sha256": "131471462d3de04bd5bf2414529578abfa28d74a993318d46bfdcd87d8254ed7"
+      }
+    }
+  },
+  "coura": {
+    "commit": "f14fa8b028b31ddfddca7707d6370143c84799b6",
+    "file": "courier.py",
+    "sha256": "191a1e46af7a6e77ac000df848621ee2fb672bbdaa43147202b442d1fa1245ab"
+  }
+}

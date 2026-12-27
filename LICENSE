@@ -1,15 +1,20 @@
 NC25OL - Navigational Cybernetics 2.5 Open Ledger
 Copyright (c) 2026 Maksim Barziankou (MxBv), The Urgrund Laboratheory
 
-This package is released under two licences, split by material.
+Each file of this package except this one is released under one of four licences, split
+by material. The Ledger itself is under the first two. The optional profile in
+profiles/weights-propose/, which holds a trained model, permits no commercial use, and
+the Ledger runs without it.
 
 1. DOCUMENTATION AND SPECIFICATION — CC BY 4.0
    SPDX-License-Identifier: CC-BY-4.0
 
    Applies to: README.md, UNIVERSAL-CONNECTION-RUNBOOK.md, ACCEPTANCE-REPORT.md,
    READING.md, DECLARATION-FIELDS.md, STATE-WITNESS.md,
-   ADOPTERS.md, CHANGELOG.md, SECURITY.md, DOCX-AUDIT-PROJECTION.md,
-   profiles/PROFILE-AUTHORING-CHECKLIST.md, the poster assets/NC25OL-poster.gif,
+   ADOPTERS.md, CONTRIBUTORS.md, CHANGELOG.md, SECURITY.md, DOCX-AUDIT-PROJECTION.md,
+   profiles/PROFILE-AUTHORING-CHECKLIST.md, Markdown documentation under profiles/lineage/,
+   Markdown documentation under rust/nc25ol-verify/,
+   the poster assets/NC25OL-poster.gif,
    and the specification document NC25OL Specification v01.13.docx.
 
    You may share and adapt this material for any purpose, including
@@ -18,19 +23,21 @@ This package is released under two licences, split by material.
    https://creativecommons.org/licenses/by/4.0/legalcode
 
    Attribution: Maksim Barziankou (MxBv), The Urgrund Laboratheory,
-   NC25OL - Navigational Cybernetics 2.5 Open Ledger, core anchor DOI 10.17605/OSF.IO/NHTC5.
+   NC25OL - Navigational Cybernetics 2.5 Open Ledger, core anchor DOI 10.17605/OSF.IO/69XJV.
+   The deposit under that DOI does not hold the bound file, which SOURCE-MANIFEST.json
+   identifies by its length and SHA-256.
 
 2. CODE, SCHEMAS, AND MACHINE-READABLE ARTEFACTS — MIT
    SPDX-License-Identifier: MIT
 
    Applies to: sdk/, tests/, tools/, core/schemas/, core/nc25-core-crosswalk.json,
-   protocol/, profiles/ JSON, examples/, SOURCE-MANIFEST.json,
+   protocol/, profiles/banking/, profiles/document-release/, profiles/otcs/,
+   profiles/task-handoff/, profiles/wire-transfer/,
+   JSON, code and package metadata under profiles/lineage/,
+   code, vectors and package metadata under rust/nc25ol-verify/,
+   examples/, SOURCE-MANIFEST.json,
    PACKAGE-MANIFEST.json, CITATION.cff, requirements-lock.txt,
    .github/workflows/ci.yml, .gitattributes, and .gitignore.
-
-   This file, LICENSE, states the terms and is not itself licensed under
-   either of them. Between the two lists above and this sentence, every file
-   the package ships is accounted for.
 
    MIT License
 
@@ -52,12 +59,42 @@ This package is released under two licences, split by material.
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
 
-NOT COVERED BY EITHER LICENCE
+3. THE WEIGHTS-PROPOSE PROFILE — NONCOMMERCIAL USE ONLY
+
+   The licences of sections 1 and 2 do not extend to the material listed here.
+
+   3.1 CODE — PolyForm Noncommercial License 1.0.0
+   SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+   Applies to: code and package metadata under profiles/weights-propose/.
+
+   The full licence text is at
+   https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Required Notice: Copyright 2026 Maksim Barziankou (MxBv)
+
+   3.2 MODEL WEIGHTS, DATA AND DOCUMENTATION — CC BY-NC 4.0
+   SPDX-License-Identifier: CC-BY-NC-4.0
+
+   Applies to: Markdown documentation, JSON and model weights under
+   profiles/weights-propose/.
+
+   You may share and adapt this material for noncommercial purposes, provided you
+   give appropriate credit, link to the licence, and indicate whether changes were
+   made. The full licence text is at
+   https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+   The attribution is the one of section 1.
+
+This file, LICENSE, states the terms and is itself licensed under none of them. Between
+the four lists above and this sentence, every file the package ships is accounted for.
+
+NOT COVERED BY ANY OF THESE LICENCES
 
    The Navigational Cybernetics 2.5 core itself is a separate work under its own
-   terms, identified here only by DOI 10.17605/OSF.IO/NHTC5 and SHA-256. It is
+   terms, identified here only by DOI 10.17605/OSF.IO/69XJV and SHA-256. It is
    not distributed with this package.
 
-   Neither licence grants any right in the names Navigational Cybernetics 2.5,
+   None of these licences grants any right in the names Navigational Cybernetics 2.5,
    NC2.5, PETRONUS, or The Urgrund Laboratheory beyond the attribution required
    above.

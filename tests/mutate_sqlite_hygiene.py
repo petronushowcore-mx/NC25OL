@@ -29,7 +29,7 @@ def run_guard(tree: Path, label: str, observations: list) -> dict:
     env["NC25_HYGIENE_ROOT"] = str(tree)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     result = subprocess.run(
-        [sys.executable, "-B", str(TEST)],
+        [sys.executable, "-B", str(TEST), "SQLiteConnectionHygiene"],
         cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True,
         text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
     )

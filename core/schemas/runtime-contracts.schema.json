@@ -488,6 +488,7 @@
         "effect_class_id",
         "target_system_id",
         "state_anchor_hash",
+        "payload_hash",
         "structural_cost",
         "resource_claims",
         "reservation_id",
@@ -511,6 +512,10 @@
         "effect_class_id": {"$ref": "#/$defs/identifier"},
         "target_system_id": {"$ref": "#/$defs/identifier"},
         "state_anchor_hash": {"$ref": "#/$defs/sha256"},
+        "payload_hash": {
+          "$ref": "#/$defs/sha256",
+          "description": "The payload hash of the intent this permit approves, in upper case. A permit issued before 01.13.03 and kept in a state holds no payload_hash, and this schema describes the body issued since."
+        },
         "structural_cost": {"type": "integer", "minimum": 0},
         "resource_claims": {"type": "object", "propertyNames": {"$ref": "#/$defs/identifier"}, "additionalProperties": {"type": "integer", "minimum": 0}},
         "reservation_id": {"$ref": "#/$defs/identifier"},
@@ -523,7 +528,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 900,
-          "description": "The permit's effective lifetime in whole seconds: the configured TTL capped by the authority-grant and declaration expiries, rounded up and never below one, so issued_at + ttl_seconds can exceed expires_at by less than one second; expires_at is the exact cutoff."
+          "description": "The permit's effective lifetime in whole seconds, which is the configured TTL capped by the authority-grant and declaration expiries, rounded up and never below one, so issued_at + ttl_seconds can exceed expires_at by less than one second; expires_at is the exact cutoff."
         },
         "expires_at": {"type": "string", "format": "date-time"}
       }

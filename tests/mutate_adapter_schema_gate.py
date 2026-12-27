@@ -63,7 +63,7 @@ def main() -> None:
         errors="replace", check=False,
     )
     sys.stdout.write(baseline.stdout + baseline.stderr)
-    if baseline.returncode != 0 or not re.search(r"Ran 5 tests in ", baseline.stderr):
+    if baseline.returncode != 0 or not re.search(r"Ran 22 tests in ", baseline.stderr):
         raise SystemExit("ADAPTER_SCHEMA_BASELINE_FAILED")
     executed: list[str] = []
     with tempfile.TemporaryDirectory(prefix="adapter-schema-mutations-") as folder:

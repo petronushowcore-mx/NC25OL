@@ -8,6 +8,7 @@ where the old block relied on commit-on-exit) or close in a finally.
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -21,6 +22,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # match and is the required style.
 OFFENDER = re.compile(r"with\s+sqlite3\.connect\s*\(")
 ENV_OVERRIDE = "NC25_HYGIENE_ROOT"
+# Every store of the package waits this long for a lock another process holds. The driver's own five seconds
+# would answer "database is locked" to a caller whose neighbour is only slow.
+LOCK_WAIT = 30
+# Places that open a store no other process works on, or whose caller gives up sooner than the store would.
+OWN_WAIT = {
+    "sdk/python/nc25_state_witness.py": 4,  # the witness's own store, whose client has a deadline of its own, and a new file
+    "examples/local_release/scenario.py": 1,  # a snapshot for the scenario's own comparison
+    "profiles/lineage/lineage_switch_demo.py": 3,  # a store of the first layout, made and damaged by the scenario
+}
 
 
 def scanned_python_files():
@@ -60,6 +70,32 @@ class SQLiteConnectionHygiene(unittest.TestCase):
             "sqlite3.connect() used directly as a context manager (never closes; "
             "use contextlib.closing and an explicit commit): " + "; ".join(offenders),
         )
+
+
+def waits_of(source):
+    """The lock wait of every sqlite3.connect call of a source text, None where it takes the driver's own."""
+    waits = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "sqlite3.connect":
+            given = [word.value for word in node.keywords if word.arg == "timeout"]
+            waits.append(ast.literal_eval(given[0]) if given else None)
+    return waits
+
+
+class LockWait(unittest.TestCase):
+    def test_every_store_waits_as_long_as_the_others_for_its_lock(self):
+        self.assertEqual(waits_of("sqlite3.connect(p)\nsqlite3.connect(p, timeout=5)\nother.connect(p)"), [None, 5])
+        files, root = scanned_python_files()
+        seen = 0
+        for path in files:
+            name = path.relative_to(root).as_posix()
+            if name.startswith("tests/") or path.name.startswith(("test_", "mutate_")):
+                continue
+            waits = waits_of(path.read_text(encoding="utf-8"))
+            seen += len(waits)
+            with self.subTest(file=name):
+                self.assertEqual([wait for wait in waits if wait != LOCK_WAIT], [None] * OWN_WAIT.get(name, 0))
+        self.assertGreater(seen, len(OWN_WAIT))
 
 
 class OffenderFormatTests(unittest.TestCase):

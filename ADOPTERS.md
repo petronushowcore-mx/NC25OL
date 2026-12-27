@@ -1,7 +1,7 @@
 # Adopters
 
 This is an opt-in registry. Listing here is voluntary and collects nothing
-automatically: the package has no telemetry and never phones home. If you use
+automatically, since the package has no telemetry and never phones home. If you use
 the NC25OL and want to be listed, add yourself with
 a pull request that appends one row to the table below.
 
@@ -21,5 +21,5 @@ private deployment detail.
 3. Open a pull request. The continuous-integration checks run automatically;
    the row is merged once reviewed.
 
-Removal is the same process in reverse: open a pull request deleting your row,
+Removal is the same process in reverse. Open a pull request deleting your row,
 and it will be removed.

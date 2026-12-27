@@ -1,0 +1,177 @@
+[
+ {
+  "canonical_hex": "6e756c6c",
+  "error": null,
+  "input": "null",
+  "name": "null",
+  "sha256": "74234E98AFE7498FB5DAF1F36AC2D78ACC339464F950703B8C019892F982B90B"
+ },
+ {
+  "canonical_hex": "5b747275652c66616c73655d",
+  "error": null,
+  "input": "[true, false]",
+  "name": "booleans",
+  "sha256": "153C9DBCC7025ECD7E50CE6D83F1995233DFC636BC869098E3A8D84288FD938A"
+ },
+ {
+  "canonical_hex": "7b2261223a5b5d2c2262223a7b7d7d",
+  "error": null,
+  "input": "{\"a\": [], \"b\": {}}",
+  "name": "empty containers",
+  "sha256": "9959F7EA5FF37E0CF81634A894845A335EB6E26FBAD0877944E9BC009B4F0644"
+ },
+ {
+  "canonical_hex": "7b225a223a342c2261223a322c226161223a352c2262223a312c22c3a9223a332c22f09f9880223a367d",
+  "error": null,
+  "input": "{\"b\": 1, \"a\": 2, \"\\u00e9\": 3, \"Z\": 4, \"aa\": 5, \"\\ud83d\\ude00\": 6}",
+  "name": "keys sorted by code point",
+  "sha256": "835A195D69ED423A800EF47882CFA29E8D14CCD2DB9F745E0B35463BC9D66E63"
+ },
+ {
+  "canonical_hex": "7b226b223a327d",
+  "error": null,
+  "input": "{\"k\": 1, \"k\": 2}",
+  "name": "duplicate key keeps the last value",
+  "sha256": "1DDCA3D1F7A33CE87C75DE54E2B6A7EE0E52CF11CB8B8041E102B8477D5B1A23"
+ },
+ {
+  "canonical_hex": "5b302c302c372c2d372c31323334353637383930313233343536373839303132332c2d39383736353433323130393837363534333231305d",
+  "error": null,
+  "input": "[0, -0, 7, -7, 12345678901234567890123, -98765432109876543210]",
+  "name": "integers",
+  "sha256": "B39C946AED8A080C87495ADAE8CD4A27CB42CEF530D180AE53D2983C36D0F4CD"
+ },
+ {
+  "canonical_hex": "5b312e302c2d322e352c302e303030312c3132332e3435362c313030303030303030303030303030302e302c3130302e302c322e355d",
+  "error": null,
+  "input": "[1.0, -2.5, 0.0001, 123.456, 1e15, 1E2, 2.50]",
+  "name": "floats in fixed notation",
+  "sha256": "4EEDEC09AA4C3A6A79CF69F02B9DF45D3B71BD64422E8D448B160C35B0CBCD51"
+ },
+ {
+  "canonical_hex": "5b31652b31362c312e35652b31362c31652d30352c312e35652d30372c35652d3332342c312e37393736393331333438363233313537652b3330385d",
+  "error": null,
+  "input": "[1e16, 1.5e16, 0.00001, 1.5e-7, 5e-324, 1.7976931348623157e308]",
+  "name": "floats in exponent notation",
+  "sha256": "5EB258E4BA03492A4CA1B5A527290D5CC2CC393FDF3EA40F5F7318F512869C49"
+ },
+ {
+  "canonical_hex": "2d302e30",
+  "error": null,
+  "input": "-0.0",
+  "name": "negative zero float",
+  "sha256": "C26617C7CCBCAA6631B45D851B8CF56E21D2CA624BDB1193AFDBD4B560702CEC"
+ },
+ {
+  "canonical_hex": "5b302e312c302e322c302e33303030303030303030303030303030342c312e305d",
+  "error": null,
+  "input": "[0.1, 0.2, 0.30000000000000004, 1.00000000000000011102230246251565]",
+  "name": "float rounding",
+  "sha256": "D8DE9E50259E06F73596EA26514F6DE1355D6649F6B82417EA910578763523B3"
+ },
+ {
+  "canonical_hex": "5b3631383931343231383032333532342e322c3631383931343231383032333532342e382c2d32383637303036353236383332302e3036322c323432313331373235373030382e373831325d",
+  "error": null,
+  "input": "[618914218023524.25, 618914218023524.75, -28670065268320.0625, 2421317257008.78125]",
+  "name": "floats halfway between two shortest texts",
+  "sha256": "67493F21E9BE10CEF00A395D73495B8B1010254E040E7CBF98DFF7580C2B31A0"
+ },
+ {
+  "canonical_hex": "2271756f7465205c22206261636b736c617368205c5c20736c617368202f206e6c205c6e206372205c7220746162205c74206273205c62206666205c6622",
+  "error": null,
+  "input": "\"quote \\\" backslash \\\\ slash \\/ nl \\n cr \\r tab \\t bs \\b ff \\f\"",
+  "name": "escapes",
+  "sha256": "90B8F0C0B1F8D6EFB5EF0C23E0DE6BE896884F45652C4B218D9161A2363E8AD1"
+ },
+ {
+  "canonical_hex": "225c75303030305c75303030315c75303031667f22",
+  "error": null,
+  "input": "\"\\u0000\\u0001\\u001f\\u007f\"",
+  "name": "control characters",
+  "sha256": "3A5F25746DE9E33A0A1D8D04F3BB8E3CC03C04B69FBE67FDBC4091E2B3C48FA8"
+ },
+ {
+  "canonical_hex": "224c656467657220e2809420d0b620e4b8ad20e280a820f09f98802072617720c3bc22",
+  "error": null,
+  "input": "\"Ledger \\u2014 \\u0436 \\u4e2d \\u2028 \\ud83d\\ude00 raw \u00fc\"",
+  "name": "non-ascii kept as UTF-8",
+  "sha256": "B121B12E7F8FB94A9260E585E45143BCE2A40716B6E6619A0C0B44B5DF1555B8"
+ },
+ {
+  "canonical_hex": "7b2261223a5b312c325d2c2262223a6e756c6c7d",
+  "error": null,
+  "input": " { \"a\" : [ 1 , 2 ] , \"b\" : null } ",
+  "name": "whitespace between tokens",
+  "sha256": "F25109C4111335E4A32D49373585E7A788FF5B10E70023F7004B170E7F84716A"
+ },
+ {
+  "canonical_hex": "7b226f75746572223a7b226c697374223a5b7b2278223a317d2c7b2279223a5b747275652c6e756c6c2c2273225d7d5d2c226e223a2d332e32357d7d",
+  "error": null,
+  "input": "{\"outer\": {\"list\": [{\"x\": 1}, {\"y\": [true, null, \"s\"]}], \"n\": -3.25}}",
+  "name": "nested structure",
+  "sha256": "F4E6282C8FF82B3FB2CE4AE16407DCC55577F203C88CB3059E5DDCF981177E67"
+ },
+ {
+  "canonical_hex": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+  "error": null,
+  "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+  "name": "depth 64 container",
+  "sha256": "D3EE90DFD8C7AE285B99965BC228314571A3A09DEB168B69AA871A2D5BCEF236"
+ },
+ {
+  "canonical_hex": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b315d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+  "error": null,
+  "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+  "name": "depth 64 scalar",
+  "sha256": "36127FD491FB6253BCA865D070B1C735ABAF9D9B4D8A225EA3392E9C36AD193A"
+ },
+ {
+  "canonical_hex": null,
+  "error": "NESTING_DEPTH_EXCEEDED",
+  "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+  "name": "depth 65 scalar",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "NaN",
+  "name": "NaN",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "[Infinity]",
+  "name": "Infinity",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "{\"a\": -Infinity}",
+  "name": "minus Infinity",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "1e400",
+  "name": "float overflow",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "\"\\ud800\"",
+  "name": "lone high surrogate",
+  "sha256": null
+ },
+ {
+  "canonical_hex": null,
+  "error": "CANONICAL_JSON_INVALID",
+  "input": "\"x\\udc00y\"",
+  "name": "lone low surrogate",
+  "sha256": null
+ }
+]

@@ -58,7 +58,11 @@
           "const": "3.0"
         },
         "doi": {
-          "const": "10.17605/OSF.IO/NHTC5"
+          "description": "The DOI the declaration names. The second one is that of releases before 01.13.03, for a state one of them activated.",
+          "enum": [
+            "10.17605/OSF.IO/69XJV",
+            "10.17605/OSF.IO/NHTC5"
+          ]
         },
         "sha256": {
           "const": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"

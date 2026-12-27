@@ -14,7 +14,7 @@ MUTATIONS = (
     ("receive before commit", 'next(self.executions(permit), None)\n                held.append(message)',
      'next(self.executions(permit), None)\n                accepted.append(digest)',
      "DELEGATION_WAS_NOT_HELD"),
-    ("return leaves the task open", 'closed = record["action"] == "RESULT_RETURN" and not stack and record["dst"] == "root"',
+    ("return leaves the task open", 'closed = record["action"] == "RESULT_RETURN" and not stack',
      'closed = False', "TASK_NOT_CLOSED"),
 )
 

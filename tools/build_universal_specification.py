@@ -78,7 +78,7 @@ def _core_anchor() -> dict:
 
 CORE_ANCHOR = _core_anchor()
 SPEC_VERSION_MAJOR_MINOR = ".".join(SPEC_VERSION.split(".")[:2])
-SPEC_DATE_TEXT = "6 December 2026"
+SPEC_DATE_TEXT = "26 December 2026"
 
 CONFORMANCE_CHECK_COUNT = literal_collection_size(ROOT / "tests" / "test_contract_conformance.py", "EXPECTED_CONFORMANCE_IDS")
 # The two sets are counted apart, because the acceptance report names them
@@ -358,6 +358,7 @@ def add_code_block(doc: Document, lines: Sequence[str]) -> None:
         run.font.size = Pt(8.5)
         run.font.color.rgb = RGBColor.from_string("263238")
     set_cell_margins(cell, 140, 180, 140, 180)
+    prevent_row_split(table.rows[0])
     doc.add_paragraph().paragraph_format.space_after = Pt(0)
 
 
@@ -529,7 +530,7 @@ def add_title_page(doc: Document) -> None:
             ("Date", SPEC_DATE_TEXT),
             ("Author", "Maksim Barziankou (MxBv)"),
             ("Affiliation", "The Urgrund Laboratheory"),
-            ("Licence", "CC BY 4.0 (specification) • MIT (code and schemas)"),
+            ("Licence", "CC BY 4.0 (specification) • MIT (code) • noncommercial (weights-propose)"),
             ("Status", "Reference and conformance package"),
             ("Core anchor", f"NC2.5 v{CORE_ANCHOR['core_version']} • DOI {CORE_ANCHOR['doi']}"),
             ("Core SHA-256", CORE_ANCHOR["sha256"]),
@@ -579,7 +580,7 @@ def add_document_map(doc: Document) -> None:
         ("6", "Runtime state machine", "Preflight, binary gate, reservation, commit"),
         ("7", "Integrity and revision", "Hashes, idempotency, revocation, append-only state"),
         ("8", "Registry projection", "Local full evidence and shared closed record"),
-        ("9", "Reference profiles", "Banking, document-release, and OTCS registry mappings"),
+        ("9", "Reference profiles", "Banking, document-release, OTCS registry, Lineage, weights-propose, and outgoing-wire mappings"),
         ("10", "API contract", "Role-separated routes and security requirements"),
         ("11", "Failure matrix", "Deterministic non-executable outcomes"),
         ("12", "Production substitutions", "Controls required beyond the reference engine"),
@@ -599,7 +600,7 @@ def add_document_map(doc: Document) -> None:
 def add_executive_decision(doc: Document) -> None:
     doc.add_heading("1. Executive decision", level=1)
     doc.add_paragraph(
-        "A universal connection ledger is feasible when universality is confined to the protocol boundary and the domain is expressible by the declared contract. The same lifecycle, hashes, roles, state machine, refusal posture, reservation semantics, and receipt chain can serve such domains. The domain selector cannot be universalized by assumption: every domain must declare how its actions map to effects, resources, controls, evidence, and a mapping witness."
+        "A universal connection ledger is feasible when universality is confined to the protocol boundary and the domain is expressible by the declared contract. The same lifecycle, hashes, roles, state machine, refusal posture, reservation semantics, and receipt chain can serve such domains. The domain selector cannot be universalized by assumption, and every domain must declare how its actions map to effects, resources, controls, evidence, and a mapping witness."
     )
     add_table(
         doc,
@@ -627,7 +628,7 @@ def add_executive_decision(doc: Document) -> None:
             "a domain-neutral connection contract;",
             "a strict schema envelope for profile, declaration, and runtime messages;",
             "a reference state machine implementing fail-closed behavior;",
-            "banking, document-release, and OTCS registry profiles sharing one admission and receipt contract;",
+            "banking, document-release, OTCS registry, task-handoff, Lineage, weights-propose, and outgoing-wire profiles sharing one admission and receipt contract;",
             "a local SDK example and profile for task delegation, result return and escalation;",
             "a local verification set for positive, contradictory, and deliberately broken cases.",
         ],
@@ -703,10 +704,11 @@ def add_nc25_relationship(doc: Document, crosswalk: dict) -> None:
     add_bullets(
         doc,
         [
-            "The hash-chained event ledger is an immutable append-only record of the declared event types: genealogy, not load. Permit-state changes that append no event (reservation expiry; grant-validity invalidation at commit or evaluation replay; state-anchor and window-limit invalidation at commit; invalidation by permit signing-key revocation) are visible in permit state only. Key custody itself appends no event: the revoked key set is held in engine state, and signer rotation is process-local runtime configuration reflected only in the key_id of later permit signatures.",
+            "The hash-chained event ledger is an immutable append-only record of the declared event types, genealogy and not load. Permit-state changes that append no event (reservation expiry; grant-validity invalidation at evaluation replay; invalidation by permit signing-key revocation) are visible in permit state only. A commit that refuses an execution report of a known permit that is not consumed and is invalidated, or that it invalidates for its grant, its expiry, its state anchor or its resource windows, appends EXECUTION_REPORT_REFUSED with the permit hash, the request hash, the reported outcome and downstream receipt hash, and the refusal code. It does so for the first such report of each outcome of the permit that names the permit's own connector and binding, so an invalidation whose report named another connection, or whose event could not be appended, stays in permit state only until a later refused report of the permit is recorded. A report that arrives after the end of the declaration is recorded in the same way, under the reason its permit already carries or else PERMIT_EXPIRED. Permit key custody appends no event. The revoked key set is held in engine state, and permit signer rotation is process-local runtime configuration reflected only in the key_id of later permit signatures. An event signer rotation is an event, EVENT_SIGNER_ROTATED.",
             "The structural budget is a monotone committed-action counter read by the gate. It debits committed actions only; standing pressure, refusals, and failed commits are not accounted, so it is narrower than the core's structural-pressure accounting.",
+            "A profile may let an action that opens an obligation hold an amount of the budget in the declaration's escrow (structural_escrow) and let the action that discharges it draw on that escrow (draws_on_escrow). Holding and drawing actions mutate external state, the safe fallback does neither, and the profile, and again a declaration over the actions it selects, has holders if and only if it has drawers, all at one amount. The free budget and the escrow together fall by each committed action's cost and never grow. While each obligation has at most one discharge in flight and one committed, the escrow covers the discharge of every open obligation at the structural gate; resource windows, controls and grant validity still apply, and the escrow of an obligation never discharged stays locked. The cover holds across a revision, because close_for_revision carries the escrow whole or is refused, with REVISION_ESCROW_IN_FLIGHT while a permit of a drawing action is live and with REVISION_ESCROW_NOT_COVERED unless the successor declares a structural capacity of at least the escrow carried and selects a drawing action at a cost no higher than its predecessor's; open obligations therefore delay a revision to a successor that could not discharge them until enough of them are discharged. The escrow of a live holding permit is carried too, because that permit may still commit in the predecessor, and if it ends without a commit its amount stays locked in the successor. A discharge that costs less in the successor leaves the rest of its hold locked in the same way, and every later close has to carry a locked amount to a successor that meets the same conditions. These are conditions of close_for_revision. The registry takes the figures and the successor of a close from its caller, so a process that calls it itself can close for a successor that meets none of them.",
             "Resource limits are sliding windows; committed amounts age out, so they are rate boundaries, not burden.",
-            "Revisions are counted and do not replenish the structural budget. Each declaration carries its revision index, its predecessor's hash and the lineage's revision budget; with the lineage registry, a successor activates only after its predecessor was closed for it, as the next index within the budget, with at most the capacity the predecessor carried (its remaining capacity less active reservations). This holds the core's separation of execution and revision budgets for one connector (core v2.1, Theorem 59). Working mode requires one protected bundle containing the lineage and all declaration states, confirmed by an independent monotonic witness; it refuses a missing, empty or stale local registry. Explicit demonstration mode retains the optional registry and does not provide this rollback guarantee. Resource windows are rate boundaries and start empty in a successor.",
+            "Revisions are counted and do not replenish the structural budget. Each declaration carries its revision index, its predecessor's hash and the lineage's revision budget; with the lineage registry, a successor activates only after its predecessor was closed for it, as the next index within the budget, with at most the capacity the predecessor carried (its free budget less what its live permits hold) and, apart from it, the predecessor's whole escrow with what its live holding permits would add, which never becomes free budget; the engine's close hands escrow only to a successor whose declared capacity holds it, so after it a successor declared smaller than the carried total gives up only free budget. A close by a direct call of the registry checks no successor document, and the successor then takes that escrow only up to its declared capacity. A close is final, so a successor document it is given must hash to the named successor, come with its profile when that is not the predecessor's, name the current core anchor, satisfy the declaration contract, be the next revision of the connector and end in the future; a successor that is not activated before that end cannot be activated later, and no other can take its place, so no declaration is then left that could discharge the obligations still open. This holds the core's separation of execution and revision budgets for one connector (core v2.1, Theorem 59). Working mode requires one protected bundle containing the lineage and all declaration states, confirmed by an independent monotonic witness; it refuses a missing, empty or stale local registry. Explicit demonstration mode retains the optional registry and does not provide this rollback guarantee. A revision does not empty the resource windows. Per resource the predecessor limits, it carries its commitments at their instants, the usage it took from its own predecessor and the claims of its live permits at their expiry, at most 64 entries, for which the entries of one instant are added together before older ones merge into the next later one, and the successor counts them in its own windows. A resource the successor does not limit is left behind.",
             "The declaration enforces a non-negative capacity but does not encode its empirical origin. Any calibration or load-model evidence belongs to an external governance record; this package does not bind it.",
         ],
     )
@@ -768,10 +770,10 @@ def add_roles(doc: Document) -> None:
         doc,
         ["Role", "OAuth scope", "May do", "Must not do"],
         [
-            ("Governance", "nc25.governance", "Activate declarations; issue and revoke grants; rotate and revoke permit signing keys", "Submit operator intent; consume permit; override a live refusal"),
+            ("Governance", "nc25.governance", "Activate declarations and close them for a named successor; issue and revoke grants; rotate and revoke permit signing keys; rotate the event signing key", "Submit operator intent; consume permit; override a live refusal"),
             ("Operator", "nc25.operator", "Submit bound intent and evidence; receive minimal result", "Read gate internals; write profile, declaration, or architect trace"),
             ("Executor", "nc25.executor", "Consume one valid permit against the same binding and state", "Execute without permit; reuse permit; change action or target"),
-            ("Architect", "nc25.architect", "Read post-event decisions, permits, chain head, and registry projection", "Feed trace data into action selection or alter the live gate"),
+            ("Architect", "nc25.architect", "Read post-event decisions, permits, recorded executions, chain head, and registry projection", "Feed trace data into action selection or alter the live gate"),
             ("Observer", "No authority principal", "Read normalized channel, message code, event time, and subject reference", "Activate, evaluate, consume, or access architect evidence"),
         ],
         [1250, 1750, 3150, 3210],
@@ -792,7 +794,7 @@ def add_contract_objects(doc: Document) -> None:
         ["Field group", "Required content", "Why it is load-bearing"],
         [
             ("Core anchor", "File, version, DOI, SHA-256", "Prevents silent rebinding to another source"),
-            ("Action alphabet", "Action ID, description, effect class, structural cost, resources", "Closes the candidate type"),
+            ("Action alphabet", "Action ID, description, effect class, structural cost, resources, and optionally the escrow it holds or whether it draws on the escrow", "Closes the candidate type"),
             ("Effect classes", "Effect ID and external-mutation flag", "Separates action from effect"),
             ("Resource catalog", "Unit, claim rule, reservation requirement", "Makes domain capacity explicit"),
             ("Controls", "Prerequisites, hard blocks, review flags, safe fallback", "Separates gate logic from workflow routing"),
@@ -812,7 +814,7 @@ def add_contract_objects(doc: Document) -> None:
             "identifies one connector; runtime workload identity and permitted environments require external identity and transport enforcement;",
             "narrows actions, effects, targets, explicit action-target bindings, and scope values;",
             "declares a non-negative structural capacity independently from domain resource limits; capacity provenance is outside this schema;",
-            "states its place in the connector's revision lineage: revision index, predecessor hash and revision budget, checked at activation against the lineage registry;",
+            "states its place in the connector's revision lineage, namely its revision index, predecessor hash and revision budget, checked at activation against the lineage registry, which working mode requires; explicit demonstration mode without a registry activates only a genesis;",
             "declares resource limits per intent and per time window;",
             "names approval and authority issuers, revision authorities, a no-live-override constraint, and off-limits systems; other ownership and service-separation facts require external governance;",
             "binds the mapping witness; declaration-level approval-evidence references are outside this schema.",
@@ -858,8 +860,8 @@ def add_state_machine(doc: Document) -> None:
         [
             ("DRAFT", "Profile and declaration validate but are not activated", "ACTIVE after governance approval of exact hashes"),
             ("ACTIVE", "Reference status is ACTIVE, current time is valid, and the chain is intact", "SUPERSEDED by close_for_revision for one named successor"),
-            ("SUPERSEDED", "The lineage registry closed this declaration for a successor", "None; permits issued before may still commit, new grants and evaluations are refused"),
-            ("OUTSIDE VALIDITY (guard)", "Current time is before effective_from or at/after expires_at", "Execution is blocked; use a new approved version or a production governance transition"),
+            ("SUPERSEDED", "The lineage registry closed this declaration for a successor", "None; permits issued before may still commit, new grants and evaluations are refused, and the OTCS bridge makes no further call"),
+            ("OUTSIDE VALIDITY (guard)", "Current time is before effective_from or at/after expires_at", "Execution is blocked; use a new approved version or a production governance transition. A clock that reads before effective_from does not end a permit already issued. The five-second bounds on committed_at refuse its commit while the clock is further behind, and the commit can be made once the clock is right"),
         ],
         [1200, 4710, 3450],
         font_size=8,
@@ -877,9 +879,9 @@ def add_state_machine(doc: Document) -> None:
             "Resolve idempotency from the canonical connector-submitted request and reject a changed request under the same key.",
             "Verify declaration binding, connector, grant, subject, time, explicit action-target binding, scope, and revocation.",
             "Resolve authoritative evidence, verify provenance and hashes, and independently derive control results.",
-            "Compute the current structural-capacity input after active reservations without emitting a verdict.",
+            "Compute the current structural-capacity input from the free budget and the escrow after active reservations without emitting a verdict.",
             "Compute the domain-resource and window input without emitting a verdict.",
-            "Engage the binary conjunction: the structural branch decides capacity and the effect branch decides resource admissibility.",
+            "Engage the binary conjunction, in which the structural branch decides capacity and the effect branch decides resource admissibility.",
             "Issue a short-lived reservation and permit only for one-and-one.",
         ],
     )
@@ -914,6 +916,9 @@ def add_state_machine(doc: Document) -> None:
         "The disposition alphabet is exactly these three values, and every one is producible by the reference engine. Integrity failures and availability faults halt as transport-level errors (HTTP 503 or 400); they are never surfaced as operator results, so there is no declared disposition the executable reference cannot emit."
     )
     doc.add_paragraph(
+        "The architect's decision of a refusal taken at the gate records one reason as its message_code, the first failing check in the gate's order, while the operator result carries EXECUTION_DENIED (see 6.4). The architect's decision also lists every check that failed, each with the resource it concerns (failed_checks), the structural gate first when it failed. A claim set that differs from the action's resources stops the reading, a claim that breaks its resource's claim rule ends that resource's checks, and the window of a resource whose per-intent limit failed is read with the most that limit admits. The operator result does not carry the list, and a refusal recorded before this release carries none."
+    )
+    doc.add_paragraph(
         "The effect gate checks the claimed resources in ascending resource_id order, each by its claim rule, per-intent limit and window in turn, so when several fail, the first failure in that order is the recorded reason."
     )
 
@@ -933,10 +938,10 @@ def add_state_machine(doc: Document) -> None:
         ],
     )
     doc.add_paragraph(
-        "The operator message code is fixed by disposition: ALLOW maps to EXECUTION_AUTHORIZED, REFUSAL to EXECUTION_DENIED, and MANUAL_REVIEW to HUMAN_REVIEW_REQUIRED. It never identifies the failed gate, threshold, margin, or limit. Detailed reason codes remain architect-only."
+        "The operator message code is fixed by disposition. ALLOW maps to EXECUTION_AUTHORIZED, REFUSAL to EXECUTION_DENIED, and MANUAL_REVIEW to HUMAN_REVIEW_REQUIRED. It never identifies the failed gate, threshold, margin, or limit. Detailed reason codes remain architect-only."
     )
     doc.add_paragraph(
-        "Whether a request is executable is an unavoidable one-bit decision channel; the disposition itself takes three values. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Read across time, the answers tell more than whether each request was executable: debits against the structural budget are never restored within a declaration while resource windows age out, so, other conditions unchanged, one new request after window_seconds can tell a window refusal from a refusal by the debited structural budget. Active reservations also count at the structural gate and are freed when their permits expire or are invalidated, so a structural refusal that they caused can give the same picture. An exact replay of a refused request returns its original refusal without a new evaluation once it passes the checks made before the idempotency lookup (an active declaration, a valid request and submission times at most five seconds ahead among them); a replay that fails one of them gets that check's error instead. So after a refusal only a new request obtains a fresh evaluation; an exact replay of an allowed request can still show the lifecycle state of its permit. The rate limit and the alerting therefore cover resubmissions as well as distinct probes, and window parameters must be treated as known to the connector."
+        "Whether a request is executable is an unavoidable one-bit decision channel; the disposition itself takes three values. A production adapter MUST rate-limit distinct probes per connector and alert on systematic boundary-seeking sequences. Read across time, the answers tell more than whether each request was executable. Debits against the structural budget are never restored within a declaration while resource windows age out, so, other conditions unchanged, one new request after window_seconds can tell a window refusal from a refusal by the debited structural budget. Active reservations also count at the structural gate and are freed when their permits expire or are invalidated, so a structural refusal that they caused can give the same picture. An exact replay of a refused request returns its original refusal without a new evaluation once it passes the checks made before the idempotency lookup (an active declaration, a valid request and submission times at most five seconds ahead among them); a replay that fails one of them gets that check's error instead. So after a refusal only a new request obtains a fresh evaluation; an exact replay of an allowed request can still show the lifecycle state of its permit. The rate limit and the alerting therefore cover resubmissions as well as distinct probes, and window parameters must be treated as known to the connector."
     )
 
 
@@ -946,30 +951,31 @@ def add_integrity_revision(doc: Document) -> None:
     add_bullets(
         doc,
         [
-            "An ALLOW always reserves the structural cost, and reserves each domain resource claim whose resource declares reservation_required.",
-            "The permit seals its effective lifetime as ttl_seconds: the configured TTL, at most 900 seconds, capped by the authority-grant and declaration expiries, rounded up to whole seconds and never below one. expires_at is the exact cutoff.",
-            "Trusted-time causality permits at most five seconds of forward skew for intent receipt, evidence collection, revocation, and execution commit; execution may not precede permit issuance by more than five seconds.",
-            "A resource declared with reservation_required false holds nothing while a permit is outstanding; only committed amounts count against its window limit.",
+            "An ALLOW always reserves the structural cost, and reserves each domain resource claim whose resource declares reservation_required. An action that holds escrow reserves its cost and that escrow from the free budget; an action that draws on the escrow reserves its cost from the escrow first and from the free budget for the rest.",
+            "The permit body seals the payload hash of its intent as payload_hash, in upper case, so an executor that holds the permit compares it with the document it is about to send. The engine never sees that document. A permit issued before 01.13.03 seals no payload hash and stays valid under its own hash.",
+            "The permit seals its effective lifetime as ttl_seconds, the configured TTL of at most 900 seconds, capped by the authority-grant and declaration expiries, rounded up to whole seconds and never below one. expires_at is the exact cutoff.",
+            "Trusted-time causality permits at most five seconds of forward skew for intent receipt, evidence collection, revocation, and execution commit; execution may not precede permit issuance by more than five seconds. Of the periods of the declaration and the grant, a commit asks only for the ends, since both had begun when its permit was issued, so a clock that reads before their start does not end the permit. A revoked grant still ends it.",
+            "A resource declared with reservation_required false holds nothing while a permit of the declaration is outstanding, and of the declaration's own usage only committed amounts count against its window limit. A successor also counts the usage carried from its predecessor, in which the claims of the predecessor's live permits stand at their expiry whatever reservation_required says and whether or not they commit (see 2.2).",
             "Active reservations count against later evaluations and prevent over-issue.",
             "Immediately before COMMITTED, the engine recomputes committed usage for every claimed resource against the trusted current window. When unreserved permits race, the first admissible commit wins and a later permit is invalidated with RESOURCE_WINDOW_LIMIT.",
-            "The committed window is closed at its lower bound: a debit timestamped exactly at now minus window_seconds still counts and ages out only after that boundary.",
-            "COMMITTED records the declared debits and consumes the permit.",
+            "The committed window is closed at its lower bound, so a debit timestamped exactly at now minus window_seconds still counts and ages out only after that boundary.",
+            "COMMITTED records the declared debits and consumes the permit. The receipt's structural debit is the action's cost; a holding action also moves its escrow from the free budget into the escrow, and a drawing action takes its cost from the escrow first.",
             "FAILED or ABORTED consumes the permit but releases the reservation without debit.",
             "The executor must present the same connector, profile hash, declaration hash, and state anchor.",
-            "The engine compares the state anchor the executor presents with the anchor sealed in the permit. It has no view of the downstream state and never retires an anchor after a commit: two permits issued for one anchor can both commit, and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. Apart from the task-handoff example, the shipped integrations derive both sides from one value, so STATE_ANCHOR_CHANGED cannot arise in them. A commit that reaches this comparison with a different anchor is refused with STATE_ANCHOR_CHANGED; an earlier check, such as permit expiry, can refuse it first with its own code. The task-handoff example presents its current task head when it builds a commit request, so a request it builds after another committed handoff has replaced that head is refused, with STATE_ANCHOR_CHANGED when the commit reaches the comparison.",
-            "The executor's committed_at is checked against the trusted clock but not stored: the receipt and the event carry the trusted commit time, and the submitted time survives only inside the execution-request hash.",
-            "An expired, changed, revoked, or tampered permit blocks a new commit. A state-anchor mismatch invalidates the permit and releases its reservation; restoring the old anchor cannot revive it. After a successful commit, an exact canonical retry returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work.",
+            "The engine compares the state anchor the executor presents with the anchor sealed in the permit. It has no view of the downstream state and never retires an anchor after a commit, so two permits issued for one anchor can both commit, and a state that returns to an earlier anchor passes. The anchor must therefore be a value that never recurs, such as the head of a hash chain, and the downstream compare-and-swap on that value is the load-bearing state check. Apart from the task-handoff example, the shipped integrations derive both sides from one value, so STATE_ANCHOR_CHANGED cannot arise in them. A commit that reaches this comparison with a different anchor is refused with STATE_ANCHOR_CHANGED; an earlier check, such as permit expiry, can refuse it first with its own code. The task-handoff example presents its current task head when it builds a commit request, so a request it builds after another committed handoff has replaced that head is refused, with STATE_ANCHOR_CHANGED when the commit reaches the comparison.",
+            "The executor's committed_at is checked against the trusted clock but not stored, since the receipt and the event carry the trusted commit time, and the submitted time survives only inside the execution-request hash.",
+            "An expired, changed, revoked, or tampered permit blocks a new commit. A state-anchor mismatch invalidates the permit and releases its reservation; restoring the old anchor cannot revive it. After a recorded execution, whatever its outcome, an exact canonical retry returns the stored receipt without another event or debit, including after permit, grant, or declaration expiry or revocation; a changed retry conflicts. This read-only replay cannot authorize new work.",
         ],
     )
 
     doc.add_heading("7.2 Idempotency", level=2)
     doc.add_paragraph(
-        "The idempotency key binds a canonical hash of the connector-submitted intent and evidence bundle before external resolution. An exact evaluation replay therefore returns an active permit or the original non-executable result without calling the resolver again; the separately computed permit request hash binds the authoritative resolved bundle used by the gate. Replay of a consumed, expired, revoked, or otherwise invalidated permit fails closed and never reissues ALLOW. Policy invalidations return the ordinary coarse REFUSAL/EXECUTION_DENIED operator result without a second decision or event; detailed reasons remain in architect permit state. Documented consumed and expired permit lifecycle errors remain distinct, while integrity faults remain transport-level halts. A different submitted request under the same key is a conflict and produces no second decision or permit. Executor replay is separate: an exact canonical retry after a successful commit returns the stored receipt without a second event or debit, including after permit, grant, or declaration expiry or revocation, while a changed retry conflicts. This read-only replay cannot authorize new work. In the HTTP adapter, the Idempotency-Key header must exactly equal intent.idempotency_key; a mismatch is rejected before evaluation."
+        "The idempotency key binds a canonical hash of the connector-submitted intent and evidence bundle before external resolution. An exact evaluation replay therefore returns an active permit or the original non-executable result without calling the resolver again; the separately computed permit request hash binds the authoritative resolved bundle used by the gate. Replay of a consumed, expired, revoked, or otherwise invalidated permit fails closed and never reissues ALLOW. Policy invalidations return the ordinary coarse REFUSAL/EXECUTION_DENIED operator result without a second decision or event; detailed reasons remain in architect permit state. Documented consumed and expired permit lifecycle errors remain distinct, while integrity faults remain transport-level halts. A different submitted request under the same key is a conflict and produces no second decision or permit. Executor replay is separate. An exact canonical retry of a recorded execution, whatever its outcome, returns the stored receipt without a second event or debit, including after permit, grant, or declaration expiry or revocation, while a changed retry conflicts. This read-only replay cannot authorize new work. In the HTTP adapter, the Idempotency-Key header must exactly equal intent.idempotency_key; a mismatch is rejected before evaluation."
     )
 
     doc.add_heading("7.3 Revocation", level=2)
     doc.add_paragraph(
-        "A grant revocation recorded before commit invalidates every outstanding permit and releases its reservation. A later grant cannot revive an old permit. Grant revocation evidence is appended to the local chain. A caller-supplied revoked_at may be at most five seconds ahead of the trusted processing clock. Permit signing-key revocation appends no event."
+        "A grant revocation recorded before commit invalidates every outstanding permit issued under that grant and releases its reservation. A later grant cannot revive an old permit. Grant revocation evidence is appended to the local chain. A caller-supplied revoked_at may be at most five seconds ahead of the trusted processing clock. Permit signing-key revocation appends no event."
     )
 
     doc.add_heading("7.4 Append-only local evidence", level=2)
@@ -977,10 +983,10 @@ def add_integrity_revision(doc: Document) -> None:
         doc,
         [
             "Every event carries an index, UTC time, event type, role, subject reference, payload, previous-event hash, event hash, and signature.",
-            "Event times and the receipt field recorded_at have one grammar: YYYY-MM-DDTHH:MM:SSZ when the microsecond is zero, otherwise YYYY-MM-DDTHH:MM:SS.ffffffZ with exactly six fraction digits. Both forms are UTC; compare parsed instants, not text.",
+            "Event times and the receipt field recorded_at have one grammar, YYYY-MM-DDTHH:MM:SSZ when the microsecond is zero, otherwise YYYY-MM-DDTHH:MM:SS.ffffffZ with exactly six fraction digits. Both forms are UTC; compare parsed instants, not text.",
             "A profile-seal, declaration-seal, or event-chain mismatch blocks every later operation while the damage remains. A permit-hash or permit-signature mismatch refuses only the call that meets it; later calls proceed and the chain records nothing (see 12.1).",
-            "The event chain verifies under one event key_id from genesis. There is no rotation for the event signer: replacing the event key starts a new chain, and therefore a new state, so a compromised event key cannot be retired inside an existing history.",
-            "Raw secrets and reusable credentials must not enter even the local reference ledger, and keeping them out is the integrator's obligation: the engine refuses a mapping key that reads as a credential field name but does not inspect values, and three free-text references reach signed events after only a non-empty and length check: approval_evidence_ref on declaration activation and on an authority grant, and evidence_ref on a revocation.",
+            "The event chain is signed by a history of keys that configuration fixes in order, the first key signing from genesis. An EVENT_SIGNER_ROTATED event, signed by the key in force, names the next key of the history, which signs the events after it up to and including the next rotation; the key that signs is read from the chain on every restore. A rotation refuses a new key that does not verify its own probe signature or whose signature another key the engine holds accepts, one held only for verifying included. With a lineage registry the retired key_id is recorded for the connector, and no later declaration starts its chain under it or rotates to it. A key that can no longer sign cannot be rotated away from, and retirement holds for a verifier that pinned a chain head from after the rotation, since a chain cut off before the rotation still verifies and whoever holds the earlier key can extend it. The reference HMAC default signs permits, events and stored state with one key, so rotating the event signer alone retires nothing there, and retirement needs a separate event key.",
+            "Raw secrets and reusable credentials must not enter even the local reference ledger, and keeping them out is the integrator's obligation, because the engine refuses a mapping key that reads as a credential field name but does not inspect values, and three free-text references reach signed events after only a non-empty check, namely approval_evidence_ref on declaration activation and on an authority grant, and evidence_ref on a revocation. The length of a reference is the schemas' check and not the engine's. They hold each of the three to between 1 and 500 characters.",
             "Production storage must provide transactional append-only or WORM behavior and independent restore evidence.",
         ],
     )
@@ -1099,7 +1105,7 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
 
     doc.add_heading("9.5 OTCS registry bridge", level=2)
     doc.add_paragraph(
-        "The OTCS bridge is built inside this ledger. The active NC2.5 profile and declaration define the admissibility atmosphere, and the NC2.5 evaluator alone issues ALLOW, REFUSAL, or MANUAL_REVIEW. OTCS does not supply an admissibility verdict: it supplies typed rights, consent, operating-grant, mark-permission, and expected-head facts, then performs a compare-and-swap append only under a live NC2.5 permit."
+        "The OTCS bridge is built inside this ledger. The active NC2.5 profile and declaration define the admissibility atmosphere, and the NC2.5 evaluator alone issues ALLOW, REFUSAL, or MANUAL_REVIEW. OTCS does not supply an admissibility verdict. It supplies typed rights, consent, operating-grant, mark-permission, and expected-head facts, then performs a compare-and-swap append only under a live NC2.5 permit."
     )
     add_table(
         doc,
@@ -1108,8 +1114,8 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
             ("Admissibility", "NC2.5 ledger", "Only the active profile/declaration and local evaluator can issue an executable permit"),
             ("Domain facts", "OTCS", "RFC 8785 digests and the expected project head are treated as typed, opaque evidence"),
             ("External mutation", "OTCS", "One project-scoped idempotent compare-and-swap append under the supplied permit"),
-            ("Execution receipt", "NC2.5 ledger", "The OTCS receipt digest is sealed into the EXECUTION_RECORDED event in the engine's canonical uppercase form; the bridge keeps it exactly as OTCS returned it"),
-            ("Crash recovery", "Local SQLite outbox", "A dead PREPARED permit stops before OTCS. A consumed permit gives RECONCILIATION_REQUIRED. Other dead PREPARED permits give NOT_EXECUTED. CALLING or AMBIGUOUS replays only with a live permit. A dead permit or definitive rejection on retry gives RECONCILIATION_REQUIRED. Committed effects are never re-authorized."),
+            ("Execution receipt", "NC2.5 ledger", "The OTCS receipt digest is sealed in the engine's canonical uppercase form into the EXECUTION_RECORDED event, or into EXECUTION_REPORT_REFUSED when the ledger refuses the finalization and records that refusal; the bridge keeps it exactly as OTCS returned it"),
+            ("Crash recovery", "Local SQLite outbox", "A dead PREPARED permit stops before OTCS. A consumed permit gives RECONCILIATION_REQUIRED. Other dead PREPARED permits give NOT_EXECUTED. CALLING or AMBIGUOUS replays only with a live permit. A permit of a closed declaration counts as dead here. A dead permit or definitive rejection on retry gives RECONCILIATION_REQUIRED. Committed effects are never re-authorized."),
         ],
         [2100, 1900, 5360],
         font_size=8,
@@ -1122,7 +1128,7 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
             "Bind the complete append operation into the evidence submitted for local evaluation.",
             "Evaluate locally; only on ALLOW persist the permitted request with its original intent/evidence snapshot. Otherwise stop without contacting OTCS.",
             "Before execution or recovery, verify that snapshot and operation against the durable engine's authenticated submitted decision and recheck their agreement under the bridge's intent and evidence rules. Recheck every transition snapshot; exclude local admission data from the OTCS request.",
-            "Before calling OTCS, revalidate the PREPARED row's profile, declaration and permit. A consumed permit gives RECONCILIATION_REQUIRED because an earlier call may have taken effect. Any other dead permit in PREPARED gives NOT_EXECUTED. Neither outcome issues a new OTCS call.",
+            "Before calling OTCS, revalidate the PREPARED row's profile, declaration and permit. A consumed permit gives RECONCILIATION_REQUIRED because an earlier call may have taken effect. Any other dead permit in PREPARED gives NOT_EXECUTED. Neither outcome issues a new OTCS call. The bridge asks about the permit again after the row has moved into CALLING and before the call; a moment between that last look and the append remains.",
             "Ask OTCS to compare-and-swap the expected head. The production port verifies the receipt signature and inclusion proof before returning it.",
             "After an ambiguous CALLING state, replay the exact request only with a live permit. For CALLING or AMBIGUOUS with a dead permit, stop in RECONCILIATION_REQUIRED without another OTCS call.",
             "Bind the OTCS receipt digest into the local execution event; route a late local-finalization failure to reconciliation instead of inventing a new authorization.",
@@ -1131,10 +1137,48 @@ def add_banking_profile(doc: Document, questionnaire_crosswalk: dict) -> None:
     add_callout(
         doc,
         "AUTHORITY BOUNDARY",
-        "Legacy outbox rows without an admission snapshot are refused with OTCS_OUTBOX_ADMISSION and require operator reconciliation. The binding trusts the durable engine and its authentication keys; it is not a MAC over all outbox state or a downstream receipt seal. A stale OTCS head is an execution failure against changed state, not a new OTCS admission decision. A retry must obtain a fresh state anchor and pass NC2.5 evaluation again. These guarantees require a port that answers a known project-scoped idempotency key with its original receipt before any head comparison; the public otcs-registry governance log provides neither idempotency nor a head compare-and-swap. A downstream call holds its outbox row under a lease of call_lease_seconds, default 120 and at most 900; recover refuses a row whose lease is live with OTCS_CALL_IN_FLIGHT, and a worker whose lease was taken over writes nothing and raises OTCS_LEASE_LOST. The lease must exceed the port's call timeout, because a call still running when its lease expires can be re-driven; expiry is judged by each worker's own clock; no MAC covers the lease; and a CALLING row written by an earlier version has no lease and counts as expired. Receipt-signature and inclusion-proof verification must complete within the permit lifetime of at most 900 seconds; anchoring that takes hours cannot, and a report finalized after expiry is not debited.",
+        "An outbox that holds rows an earlier version wrote carries no row MAC for them, so opening it is refused with OTCS_OUTBOX_ROW_MAC and leaves it unchanged for the version that wrote them; a signed row without an admission snapshot is refused with OTCS_OUTBOX_ADMISSION; both require operator reconciliation. The binding trusts the durable engine and its authentication keys. Every outbox row carries a MAC over its columns under a key the engine derives for the outbox alone; the MAC is not a downstream receipt seal and does not detect a file restored to an earlier row of its own. After an outbox was restored, deleted or recreated, NOT_EXECUTED and a rejection of a first call do not prove that nothing was appended. A stale OTCS head on a row's first call is an execution failure against changed state, not a new OTCS admission decision. Another attempt after it is a new intent, which must obtain a fresh state anchor and pass NC2.5 evaluation again. These guarantees require a port that answers a known project-scoped idempotency key with its original receipt before any head comparison; the public otcs-registry governance log provides neither idempotency nor a head compare-and-swap. A downstream call holds its outbox row under a lease of call_lease_seconds, default 120 and at most 900, counted from the clock's reading under the outbox's write lock or from the end of the permit, whichever is earlier; recover refuses a row whose lease is live with OTCS_CALL_IN_FLIGHT, and a worker whose lease was taken over writes nothing and raises OTCS_LEASE_LOST. The lease must exceed the port's call timeout, because a call still running when its lease expires can be re-driven; expiry is judged by each worker's own clock; a stored report whose stamp lies more than five seconds ahead of a worker's clock is refused with EXECUTION_TIME_IN_FUTURE and waits until the clock is within five seconds of that stamp or the permit ends; and the row MAC covers the lease, so a writer of the outbox file without the derived key cannot forge or clear it. Receipt-signature and inclusion-proof verification must complete within the permit lifetime of at most 900 seconds; anchoring that takes hours cannot, and a report finalized after expiry is not debited.",
         fill=AMBER,
         label_color="7F6000",
     )
+    doc.add_heading("9.6 Lineage task profile", level=2)
+    doc.add_paragraph(
+        "The Lineage reference connection records a synthetic assignment to a named executor. "
+        "The grant, intent and evidence bind an exact attempt and its recipient. Schema conformance checks "
+        "the profile, declaration, grant, intent and evidence. The shared state-machine matrix uses the "
+        "banking, document-release and OTCS fixtures."
+    )
+    doc.add_heading("9.7 Weights-propose task profile", level=2)
+    doc.add_paragraph(
+        "The weights-propose connection is the task-handoff connection with a model proposal required for every "
+        "delegation, return and escalation. A small trained model chooses one pair from the menu the orchestrator "
+        "builds from the declaration, the grant and the task's state; a value that is not an index into that menu "
+        "never reaches the Ledger. The proposal record names the pinned weights and travels as evidence, so the "
+        "request hash covers it, and the Ledger decides the handoff. Schema conformance checks the profile, "
+        "declaration, grant, intent and evidence; the profile's own tests and source mutations cover the rest. "
+        "The Ledger runs without this profile, whose commercial use is not permitted."
+    )
+    doc.add_heading("9.8 Outgoing-wire profile", level=2)
+    doc.add_paragraph(
+        "The wire-transfer connection is derived from the banking profile and has one effectful action, the release of "
+        "one approved outgoing wire. Its example puts a simulated payment rail behind the Ledger and withdraws the "
+        "grant of one of two equal wires around the release. The point of irrevocability is the decision after which "
+        "a withdrawal no longer stops the release, and it belongs to the receiver. In "
+        "the fenced mode it is the rail's own read of the ledger head, the permit and the registry record inside its "
+        "acceptance transaction. In the staged mode the rail binds itself to complete the release of a staged wire "
+        "once the Ledger holds the recorded execution of its permit with the staging receipt, so that event is the "
+        "point, and the rail's later release entry carries it out. The declaration is compared when the wire is "
+        "accepted or staged, and a staged wire completes under a permit issued before the declaration was closed. A "
+        "mode in which the rail reads nothing shows the window that stays open between the last check and "
+        "the release. A receiver that does not take part cannot be fenced by the Ledger."
+    )
+    doc.add_paragraph(
+        "A separate checker judges each run from the registered documents, the event chain, the rail's own log and the "
+        "transcript, and shares no code with the engine or the example. It counts a wire as prevented only when the "
+        "rail's own entry names the withdrawal and a ledger head that holds it. The Ledger's EXECUTION_REPORT_REFUSED "
+        "event is evidence about a report and is never counted as prevention."
+    )
+
 
 
 def add_api(doc: Document) -> None:
@@ -1145,10 +1189,11 @@ def add_api(doc: Document) -> None:
         [
             ("POST /v1/declarations:activate", "nc25.governance", "Activate exact profile and declaration hashes"),
             ("POST /v1/authority-grants", "nc25.governance", "Issue a scoped workload grant"),
-            ("POST /v1/authority-revocations", "nc25.governance", "Revoke a grant and outstanding permits"),
+            ("POST /v1/authority-revocations", "nc25.governance", "Revoke a grant and its outstanding permits"),
             ("POST /v1/operator/intents:evaluate", "nc25.operator", "Evaluate intent and return minimal result"),
             ("POST /v1/executor/permits/{permit_hash}:consume", "nc25.executor", "Consume a live permit exactly once"),
             ("GET /v1/architect/permits/{permit_hash}", "nc25.architect", "Read post-event permit trace"),
+            ("GET /v1/architect/executions/{permit_hash}", "nc25.architect", "Read a permit's recorded execution, receipt and ledger event"),
             ("GET /v1/architect/decisions/{request_hash}", "nc25.architect", "Read post-event decision trace"),
             ("GET /v1/architect/ledger/head", "nc25.architect", "Verify append-only chain head"),
             ("GET /v1/registry/connectors/{connector_id}", "nc25.architect", "Read the exact connector closed projection or return 404"),
@@ -1159,18 +1204,18 @@ def add_api(doc: Document) -> None:
     add_bullets(
         doc,
         [
-            "Every route requires mTLS and a workload identity carrying the exact route scope.",
+            "The contract requires mTLS on every route and a workload identity carrying the exact route scope; production ingress must provide both, while the reference WSGI adapter below reads the scope from a header that does not authenticate.",
             "Every public SDK operation requires an explicit actor_scope; omission fails closed, no method supplies its required role as a default, and production derives the scope from verified workload identity. Identifier, version, hash and role arguments require native Python str values so caller-defined equality cannot impersonate an actor.",
             "Post-authorization resolver failures produce recorded REFUSAL/EXECUTION_DENIED with the submitted request hash and a consumed idempotency key. The architect decision names AUTHORITATIVE_RESOLUTION_FAILED; an exact retry preserves that refusal.",
-            "The runtime intent and evidence schemas are internal evaluator inputs; a production adapter does not trust connector-asserted truth values: it resolves approved evidence and derives the controls inside the independent evaluator boundary, and uses those results in place of the connector claims as gate inputs.",
+            "The runtime intent and evidence schemas are internal evaluator inputs; a production adapter does not trust connector-asserted truth values. It resolves approved evidence and derives the controls inside the independent evaluator boundary, and uses those results in place of the connector claims as gate inputs.",
             "Resolved evidence and derived controls are bound to the request and current-state anchor before evaluation.",
             "The operator route requires an Idempotency-Key header exactly equal to intent.idempotency_key; mismatch is rejected before evaluation.",
             "Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values.",
             "The executor consume route requires the path permit_hash to equal execution_request.permit_hash. The adapter passes the path value as route_permit_hash to commit_execution; mismatch fails with EXECUTION_PERMIT_MISMATCH before lookup, replay, consumption, or debit.",
             "The registry route passes its connector_id path selector to registry_record. A different or unknown selector fails with CONNECTOR_NOT_FOUND and maps to HTTP 404; the active connector record is never substituted.",
-            "If an in-process exception interrupts reference commit, the engine restores its pre-call ledger, debit, permit, receipt, and replay state before re-raising, except for the four commit refusals that invalidate the permit on purpose (an AUTHORITY_* grant failure, PERMIT_EXPIRED, STATE_ANCHOR_CHANGED, and RESOURCE_WINDOW_LIMIT): they keep the invalidation, and a later commit with that permit is refused with the same code. Working mode persists the full state and lineage as a local pending bundle before independent CAS, then promotes the confirmed bundle. Recovery checks the exact operation identity and current signed head. Demonstration mode retains the older single-node SQLite transaction.",
-            "A snapshot MAC authenticates bytes, not their place in time. Working mode requires an independent signed monotonic witness outside the local rollback authority; startup and public operations verify a fresh head. Cold rollback and terminal-fact loss are refused even without an event change. Missing state is not auto-created. Resetting both stores, replacing trusted runtime configuration or selecting demonstration mode is outside this guarantee. The witness stores commitments, not a backup: recovery needs the matching full state. Provisioning, failure recovery and deployment limits are specified in STATE-WITNESS.md.",
-            "Signer configuration is external runtime configuration. Reopening a state_path whose event chain contains Ed25519 envelopes requires a verifier-compatible event_signer with the same key_id; SQLite deliberately persists neither signer configuration nor private keys. Omitting the verifier, or supplying one that declares both an algorithm and a key_id and differs from the persisted envelope in either, fails closed with EVENT_SIGNER_REQUIRED. The EventSigner protocol requires only sign and verify, so a signer that does not declare both cannot be compared against the envelope at all; for such a signer the mismatch is not distinguished and reaches the caller as a chain verdict. A signer declaring the same key_id with different key material likewise cannot be told apart from a forged chain and so fails full-chain integrity verification.",
+            "If an in-process exception interrupts reference commit, the engine restores its pre-call ledger, debit, permit, receipt, and replay state before re-raising, except for the four commit refusals that invalidate the permit on purpose (an AUTHORITY_* grant failure, PERMIT_EXPIRED, STATE_ANCHOR_CHANGED, and RESOURCE_WINDOW_LIMIT), which keep the invalidation, and a later commit with that permit is refused with the same code until the declaration ends, and with DECLARATION_OUTSIDE_VALIDITY after that. Such a refusal, and a refusal with the invalidation a permit already carries, also keeps the EXECUTION_REPORT_REFUSED event it appends for the permit's first refused report of each outcome on its own connector and binding; the event is appended before the refusal is raised and outside the transaction the restore covers. An event that cannot be appended travels as the cause of the refusal, and the next refused report of that outcome tries again. An interruption that is no Exception, such as KeyboardInterrupt while the event is signed, undoes the whole call in a state store, the invalidation included. Otherwise the caller receives the same exception, code and HTTP status as before, unless working mode cannot confirm the changed state with the witness, in which case the caller receives the witness failure, for example WITNESS_UNAVAILABLE with 503. Working mode persists the full state and lineage as a local pending bundle before independent CAS, then promotes the confirmed bundle. Recovery checks the exact operation identity and current signed head. Demonstration mode retains the older single-node SQLite transaction.",
+            "A snapshot MAC authenticates bytes, not their place in time. Working mode requires an independent signed monotonic witness outside the local rollback authority; startup and public operations verify a fresh head. Cold rollback and terminal-fact loss are refused even without an event change. Missing state is not auto-created. Resetting both stores, replacing trusted runtime configuration or selecting demonstration mode is outside this guarantee. The witness stores commitments, not a backup, so recovery needs the matching full state. Provisioning, failure recovery and deployment limits are specified in STATE-WITNESS.md.",
+            "Signer configuration is external runtime configuration. Reopening a state_path whose event chain contains Ed25519 envelopes requires a verifier-compatible event_signer with the same key_id; SQLite deliberately persists neither signer configuration nor private keys. A chain that holds an EVENT_SIGNER_ROTATED event is reopened with the whole key history in order from the genesis key (see 7.4), and a single event_signer, even one for the current key, fails closed. Omitting the verifier, or supplying one that declares both an algorithm and a key_id and differs from the persisted envelope in either, fails closed with EVENT_SIGNER_REQUIRED. The EventSigner protocol requires only sign and verify, so a signer that does not declare both cannot be compared against the envelope at all; for such a signer the mismatch is not distinguished and reaches the caller as a chain verdict. A signer declaring the same key_id with different key material likewise cannot be told apart from a forged chain and so fails full-chain integrity verification.",
             "External JSON Schema references define profile, declaration, and runtime payloads.",
             "The HTTP adapter wraps the reference engine's primitive declaration and grant hashes into the response objects defined by OpenAPI.",
             "A reference WSGI adapter (sdk/python/nc25_universal_adapter.py) implements every route and validates each POST body against the packaged JSON Schemas with pinned jsonschema before calling the engine. It reads the reference X-Workload-Scope header rather than the body; that header does not authenticate a principal. Production derives role and requester from verified workload identity. It binds the posted activation profile and declaration to the engine's sealed hashes, requires the Idempotency-Key header to equal intent.idempotency_key, binds the path permit hash to the body, and maps engine outcomes to the declared HTTP statuses. Working mode uses Ed25519 for the state witness and requires the pinned cryptography wheel; demonstration mode can use standard-library HMAC signers. Production replaces the scope header with mTLS plus scoped OAuth.",
@@ -1199,7 +1244,8 @@ def add_failure_matrix(doc: Document) -> None:
             ("Idempotency key reused with changed request", "Conflict", "No new evaluation", "None"),
             ("Grant revoked before commit", "Commit rejected", "Prior result invalidated", "None usable"),
             ("State anchor changed", "Commit rejected", "Prior result invalidated", "None usable"),
-            ("Permit expired, tampered, or consumed", "Commit rejected", "No new evaluation", "None usable"),
+            ("Permit expired, tampered, or consumed, for a request that does not exactly repeat a recorded execution", "Commit rejected", "No new evaluation", "None usable"),
+            ("Request that exactly repeats a recorded execution, also after expiry or revocation", "Stored receipt; no new event or debit", "No new evaluation", "None usable"),
             ("Profile, declaration, or ledger integrity failure", "Transport-level halt; no operator result", "No", "None"),
         ],
         [3600, 2250, 2050, 1460],
@@ -1243,7 +1289,7 @@ def add_production(doc: Document) -> None:
     add_bullets(
         doc,
         [
-            "Connector-supplied evidence status and prerequisite, hard-block, manual-review or ambiguity flags are never authority in production: the engine ships an evidence resolver and a control resolver whose derived results replace the connector claims as gate inputs, and production MUST wire both to authoritative systems. Without the resolvers the reference engine gates on the declared intent flags — a documented reference boundary, not a production posture.",
+            "Connector-supplied evidence status and prerequisite, hard-block, manual-review or ambiguity flags are never authority in production. The engine ships an evidence resolver and a control resolver whose derived results replace the connector claims as gate inputs, and production MUST wire both to authoritative systems. Without the resolvers the reference engine gates on the declared intent flags — a documented reference boundary, not a production posture.",
             "The production evaluator resolves authoritative evidence and derives controls before the reference gate boundary.",
             "No raw secret, token, password, private key, or reusable credential may enter an intent, event, receipt, or registry record. The engine enforces this only for mapping keys that read as credential field names; a secret placed in the value of an ordinary field, such as approval_evidence_ref or evidence_ref, reaches the signed event, so keeping values clean is the integrator's obligation.",
             "The connector has no write path to profile, declaration, gate, or architect store.",
@@ -1258,12 +1304,12 @@ def add_production(doc: Document) -> None:
 
     doc.add_heading("12.2 Contract validation and bounded failure policy", level=2)
     doc.add_paragraph(
-        "failure_posture is a required profile mirror of protocol-fixed outcomes: missing_required_data is REFUSAL and ambiguity is MANUAL_REVIEW. Neither the profile nor the declaration can select an alternative disposition."
+        "failure_posture is a required profile mirror of protocol-fixed outcomes, in which missing_required_data is REFUSAL and ambiguity is MANUAL_REVIEW. Neither the profile nor the declaration can select an alternative disposition."
     )
     add_bullets(
         doc,
         [
-            "Both posture values are required, non-executable, and fixed: missing_required_data is REFUSAL and ambiguity is MANUAL_REVIEW.",
+            "Both posture values are required, non-executable, and fixed, so missing_required_data is REFUSAL and ambiguity is MANUAL_REVIEW.",
             "Integrity failures remain raised hard errors because a compromised seal or ledger cannot safely author a new disposition.",
             "The base evaluator has no domain execution caller or independent rule-conflict detector. The OTCS bridge and state witness have explicit failure paths; integrity_failure, downstream_unavailable and rule_conflict are not configurable profile fields.",
             "A production extension adds a reviewed runtime branch and a new schema version before adding another configurable failure condition.",
@@ -1305,7 +1351,7 @@ def acceptance_rows() -> list[tuple[str, str, str]]:
         "safety_mutations": ("Deliberate-break sensitivity", f"{SAFETY_MUTATION_COUNT} named safety facts", "Each mutation produces its own expected refusal or error"),
         "contract_conformance": ("Contract conformance", f"{CONFORMANCE_CHECK_COUNT} checks covering shipped artefacts, active format and length bounds, live outputs, wire references, route table, per-route security, and engine operations", "All validate and resolve; reported NOT_RUN, never as a pass, when the optional libraries are absent"),
         "declaration_field_census": ("Declaration field census", f"{CENSUS_TEST_COUNT} tests holding each fixed declaration and registry field to its classification in DECLARATION-FIELDS.md and to the engine line that consumes it", "The inventory and the document agree; a new field or a removed engine consumer is the first failure"),
-        "contract_regressions": ("Contract regressions", f"{EXTERNAL_REGRESSION_COUNT} focused tests derived from the executable suite", "Each pins one contract fact: a defect the engine or its acceptance checks once had, or a refusal code that no other check witnessed"),
+        "contract_regressions": ("Contract regressions", f"{EXTERNAL_REGRESSION_COUNT} focused tests derived from the executable suite", "Each pins one contract fact, a defect the engine or its acceptance checks once had, or a refusal code that no other check witnessed"),
         "otcs_bridge": ("OTCS bridge", f"{OTCS_BRIDGE_TEST_COUNT} tests over the permit-gated append seam, including every declared refusal code of its own vocabulary", "Each refusal answers with its own code, and the declared vocabulary equals the measured one"),
         "state_witness": ("Independent state witness", "Authenticated full-state commitments, cold rollback refusal, exact CAS recovery and lineage carry", "All scenarios pass"),
         "state_witness_mutations": ("State witness mutations", "Causal changes to the model and a false-refusal control", "Each named scenario detects its corresponding change"),
@@ -1383,7 +1429,7 @@ def add_new_domain(doc: Document) -> None:
             ("The new API looks like the banking API", "Provide a new domain mapping witness"),
             ("The old action name is reused", "Declare its effect class and resources in the new domain"),
             ("The adapter already has approvals", "Bind immutable evidence and exact authority to the new declaration"),
-            ("A manual reviewer can override refusal", "Proceed outside the automated path, or create a new approved version: through the connector's lineage registry it is counted against the revision budget and starts with at most the structural capacity its predecessor carried, so it cannot rescue an exhausted budget"),
+            ("A manual reviewer can override refusal", "Proceed outside the automated path, or create a new approved version, which through the connector's lineage registry is counted against the revision budget and starts with at most the structural capacity its predecessor carried, so it cannot rescue an exhausted budget"),
             ("A central ledger can keep all details", "Keep full evidence local and publish only the closed projection"),
         ],
         [4100, 5260],
@@ -1436,6 +1482,7 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("sdk/python/nc25_universal_adapter.py", "Reference WSGI HTTP adapter enforcing the wire contract"),
             ("sdk/python/nc25_otcs_bridge.py", "Permit-gated OTCS append bridge with durable recovery outbox"),
             ("sdk/python/nc25ol_reader.py", "Independent, fingerprint-pinned observer-export reader; checks that a later export extends a retained one"),
+            ("rust/nc25ol-verify/", "Second reader of the event chain, written in Rust with the standard library only, for chains signed under HMAC-SHA256 keys"),
             ("sdk/python/nc25_state_witness.py", "Signed independent state commitments and pending-operation recovery"),
             ("tools/state_witness_service.py", "Explicit enrolment and reference witness service"),
             ("STATE-WITNESS.md", "Provisioning, working/demonstration modes and trust boundary"),
@@ -1444,6 +1491,9 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
             ("profiles/document-release/reference-connection.json", "Second executable reference profile"),
             ("profiles/otcs/reference-connection.json", "Third executable profile plus typed OTCS operation and receipt fixture"),
             ("profiles/task-handoff/reference-connection.json", "Task delegation, return and escalation profile used by the local task-handoff example"),
+            ("profiles/lineage/ledger_profile/reference-connection.json", "Lineage profile and synthetic assignment with schema conformance checks"),
+            ("profiles/weights-propose/reference-connection.json", "Weights-propose profile and a synthetic model-proposed handoff with schema conformance checks"),
+            ("profiles/wire-transfer/reference-connection.json", "Outgoing-wire profile and one synthetic wire with schema conformance checks"),
             ("examples/", "Synthetic executable fixtures"),
             ("tests/test_otcs_bridge.py", "OTCS authority-boundary and crash-seam regression cases"),
             ("tests/", "Behavior, contradiction, deliberate-break, conformance, and package checks"),
@@ -1461,8 +1511,7 @@ def add_appendices(doc: Document, crosswalk: dict) -> None:
         [
             "python -B tests/run_acceptance.py",
             "python -B -m pytest -p no:cacheprovider tests  # optional collection",
-            "",
-            "Expected reference outcome:",
+            "# Expected reference outcome",
             "  functional tests .......... pass",
             "  semantic contradictions ... rejected",
             "  deliberate breaks ......... each detected by its named control",
@@ -1505,9 +1554,10 @@ def build() -> Path:
     add_new_domain(doc)
     add_appendices(doc, crosswalk)
 
-    final = doc.add_paragraph()
+    # The last code block leaves an empty paragraph, and the last line stands in it.
+    final = doc.paragraphs[-1]
     final.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    final.paragraph_format.space_before = Pt(18)
+    final.paragraph_format.space_before = Pt(6)
     run = final.add_run("END OF SPECIFICATION")
     run.bold = True
     run.font.name = "Calibri"

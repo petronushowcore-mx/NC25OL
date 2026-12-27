@@ -46,7 +46,7 @@ EXAMPLE_STEP = (
 # refuses the sentence.
 ACCEPTANCE_RUN_FLAG = "NC25_ACCEPTANCE_RUN"
 REBIND_MARKER = (
-    "The digests above were rebound without an acceptance run: the figures in this\n"
+    "The digests above were rebound without an acceptance run, so the figures in this\n"
     "report are certified only once acceptance passes and the report is regenerated."
 )
 

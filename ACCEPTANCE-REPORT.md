@@ -1,20 +1,20 @@
 # NC25OL Acceptance Report
 
-Version: `01.13.02`
+Version: `01.13.03`
 
-Verification date: `2026-12-17 UTC`
+Verification date: `2026-12-27 UTC`
 
 Status: `PASS`
 
 ## Executable acceptance
 
-Run from the package root:
+Run this from the package root.
 
 ```text
 python -B tests/run_acceptance.py
 ```
 
-Required terminal result:
+The required terminal result is this.
 
 ```text
 ACCEPTANCE_STEPS=11/11 PASS
@@ -22,20 +22,21 @@ ACCEPTANCE_STEPS=11/11 PASS
 
 | Gate | Recorded result |
 |---|---:|
-| Functional behavior across the banking, document-release, and OTCS registry profiles | `123/123 PASS` |
-| Semantic contracts | `19/19 PASS` |
-| Named safety mutations | `51/51 PASS` |
-| JSON Schema and OpenAPI conformance | `68/68 PASS` |
+| Functional behavior across the banking, document-release, and OTCS registry profiles | `192/192 PASS` |
+| Semantic contracts | `110/110 PASS` |
+| Named safety mutations | `58/58 PASS` |
+| JSON Schema and OpenAPI conformance | `85/85 PASS` |
 | Declaration field census | `11/11 PASS` |
-| Contract regression cases | `139/139 PASS` |
-| OTCS bridge behaviour and refusal vocabulary | `85/85 PASS` |
-| Independent state witness and recovery | `27/27 PASS` |
-| State-witness causal mutations | `18/18 PASS` |
+| Contract regression cases | `229/229 PASS` |
+| OTCS bridge behaviour and refusal vocabulary | `127/127 PASS` |
+| Independent state witness and recovery | `69/69 PASS` |
+| State-witness causal mutations | `23/23 PASS` |
 | Failure-surface ratchet | `1/1 PASS` |
 | Package integrity checks | `69/69 PASS` |
 
 The local example checks exercise the task-handoff profile through unit tests,
-its quickstart and source mutations.
+its quickstart and source mutations, and the wire-transfer connection through the
+tests and source mutations of the outgoing-wire example.
 
 The contract regression cases cover hash-case normalization, executor route/body
 permit binding, malformed evidence and execution-request refusal without
@@ -62,16 +63,16 @@ fail-closed behavior.
 ## Bound bytes
 
 This report was generated for one exact tree. The manifest entries it
-certifies, every entry except this report, digest to `A5C47FD07B274238BA988F9E22F59578008BB32D52726731B36E868A9D375667`
+certifies, every entry except this report, digest to `472B71484DA7C1161655568343D9439CED600F83C710DBA66B914E0FA598F575`
 as path-ordered (path, SHA-256, byte length) triples; the specification
-document the geometry below describes has SHA-256 `706982B21B888FCD0AB7A9AB9C1799853B23EB384D6141BB6AF2EAB72549C409`.
+document the geometry below describes has SHA-256 `025057BB8F549D18B7BA5A0882A47491245C49BD9E159A7B13B146D3253124D7`.
 The package verifier recomputes both from the shipped bytes and refuses
 this report when either differs.
 
 ## Core source binding
 
 The immutable NC2.5 core `NC25_v3_0_patched_v4.tex` was bound and verified
-during this acceptance run: SHA-256 `20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3`, 1414184 bytes,
+during this acceptance run, with SHA-256 `20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3`, 1414184 bytes,
 14228 lines, byte- and line-exact (source mode `strict`). A
 release-grade acceptance report is refused unless this external-core
 verification passed.
@@ -81,17 +82,17 @@ The core is not shipped with this package, so a run without it reports
 overall verdict stays `ACCEPTANCE_STEPS=11/11 PASS`. The package-integrity figure
 recorded in the table above is the release configuration, with the bound
 local core file supplied through `NC25_SOURCES_ROOT`. This revision
-is not part of the public deposit; the DOI identifies the core line,
+is not part of the public deposit; the DOI identifies the core 3.0 deposit,
 not the availability of this exact file.
 
 ## Failure-surface figures
 
 The failure-surface step measured, for the exact bytes this report
-certifies: 340 engine refusal codes and 18 wire error codes in the
-closed world; raise and helper-emission points all=766, static=716, dynamic=50;
-338 engine refusal codes constructed and 338 witnessed during the
-recorded run; 2 codes unwitnessed; 0 codes re-emitted by the
-translation site belonging to neither vocabulary; and 77 OTCS bridge refusal codes in a closed world of their own. Each figure is a property
+certifies, 358 engine refusal codes and 18 wire error codes in the
+closed world; raise and helper-emission points all=863, static=810, dynamic=53;
+357 engine refusal codes constructed and 357 witnessed during the
+recorded run; 1 code unwitnessed; 0 codes re-emitted by the
+translation site belonging to neither vocabulary; and 80 OTCS bridge refusal codes in a closed world of their own. Each figure is a property
 of the named procedure recorded in the baseline, not of the engine in the
 abstract, and the committed baseline is a no-growth debt ratchet, not a
 completeness claim.
@@ -102,7 +103,7 @@ completeness claim.
 shipped deterministic builder; with the locked dependencies its bytes
 reproduce on any operating system under the same Python and zlib.
 Its headless LibreOffice PDF render contains
-26 pages and uses 1 page geometry. The machine-readable
+29 pages and uses 1 page geometry. The machine-readable
 geometry gate reported `GREEN`, 0 hard findings, and
 0 non-blocking warnings. Both counts come from the automated geometry
 audit, which runs outside the package, and cover only the issue classes that audit checks.
@@ -115,7 +116,8 @@ derived truthfully were removed from the DOCX package.
 
 The package contains synthetic examples only. It contains no reusable
 credentials, raw customer evidence or production secrets. The personal data it
-carries are attributions: the package author's name and contact address, the
+carries are attributions, namely the package author's name and contact address, the
+people that `CONTRIBUTORS.md` names with what each of them contributed, the
 name of the author of the OTCS project, and the owner name in repository links.
 Registry examples remain closed records with no intent or evidence body.
 Operator outputs remain normalized and do

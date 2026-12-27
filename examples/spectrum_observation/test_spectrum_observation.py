@@ -1,10 +1,11 @@
 """Local observation boundary checks with synthetic source-process output."""
 import base64
 import copy
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import gzip
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,9 @@ def wire(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
 
 
-class Cases(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A synthetic checkout and the output its launcher would print."""
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -180,6 +183,8 @@ class Cases(unittest.TestCase):
                                            self.source, self.revisions['spectrum'])
         return session, engine
 
+
+class Cases(Fixture):
     def test_01_source_snapshot_checks_exact_git_boundaries_and_bytes(self):
         with patch.object(s, 'git', side_effect=self.fake_git):
             self.assertEqual(s.source_snapshot(self.source, 'a'*40), self.snapshot)
@@ -332,6 +337,10 @@ class Cases(unittest.TestCase):
         lines = self.output()
         lines[lines.index('NCNC CONTEXT: 7/7; first_red=-')] = 'NCNC CONTEXT: 7/7; first_red=INVENTED'
         with self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$'):
+            self.interpret(self.result(lines))
+        lines = self.output()
+        lines.insert(lines.index(self.ncnc_json_line()), 'FAIL WEAR_CAUSAL_SUPPORT')
+        with self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$', msg='NCNC_PRINTS_ONE_LINE'):
             self.interpret(self.result(lines))
         lines = self.output()
         lines[lines.index(self.ncnc_json_line())] = 'not-a-json-report'
@@ -624,7 +633,7 @@ class Cases(unittest.TestCase):
         original = s.CONNECTION_LIMITS['identity_stitch']
         padded = self.output()
         position = padded.index('IDENTITY_CONNECTION: PASS (4 finite schedules; window accounting and boundary IE)')
-        padded.insert(position - 1, 'x' * 100)
+        padded.insert(position - 1, ' ' * 100)
         try:
             s.CONNECTION_LIMITS['identity_stitch'] = 50
             got = self.interpret(self.result(padded, code=1, stderr=b''))
@@ -809,6 +818,398 @@ class Cases(unittest.TestCase):
         self.assertEqual(got['facts']['layers']['Crown2']['stitch'], 'crown2_stitch')
         self.assertEqual(len(meta['snapshot']['source_sha256']), len(set(meta['snapshot']['source_sha256'])))
 
+
+class ContractCases(Fixture):
+    """The parts of the output, source and receipt contracts one at a time."""
+
+    def refused(self, code):
+        return self.assertRaisesRegex(s.Refusal, '^' + code + '$')
+
+    def section(self, name):
+        """The line span of one connection's section in output(), found by its neighbours' last lines."""
+        lines, names = self.output(), [name for name, _ in s.CONNECTIONS]
+        ends = {'pinned_sources': s.HEADER_LINES + 48, 'deltae_stitch': len(lines) - 1, 'crown2_stitch': len(lines)}
+        for other in names[1:-2]:
+            ends[other] = lines.index(s.CONNECTION_CONTRACTS[other][2]) + 1
+        return (ends[names[names.index(name) - 1]] if name != names[0] else s.HEADER_LINES), ends[name]
+
+    def measure(self, name, lines=None):
+        begin, end = self.section(name)
+        raw = ''.join(line + '\n' for line in (lines or self.output())[begin:end]).encode()
+        return {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+
+    def replaced(self, name, change):
+        """output() with one connection's JSON report changed."""
+        lines, (begin, end) = self.output(), self.section(name)
+        if name in ('deltae_stitch', 'crown2_stitch', 'ncnc_stitch'):
+            at = end - 2 if name == 'ncnc_stitch' else begin
+            lines[at] = wire(change(json.loads(lines[at]))).decode()
+        else:
+            first = lines.index('{', begin)
+            report = change(json.loads('\n'.join(lines[first:end - 1])))
+            lines[first:end - 1] = json.dumps(report, indent=1).splitlines()
+        return lines
+
+    def results(self, outcome):
+        return {name: row.get('code', row['result']) for name, row in outcome['facts']['connections'].items()
+                if row['result'] != 'NOT_MEASURED'}
+
+    # The source.
+
+    def test_git_failures_have_a_name(self):
+        for effect, code in ((OSError('no git'), 'SOURCE_UNAVAILABLE'),
+                             (subprocess.TimeoutExpired('git', 10), 'SOURCE_UNAVAILABLE'),
+                             ([subprocess.CompletedProcess([], 128, '', 'fatal')], 'SOURCE_GIT')):
+            with self.subTest(code=code, effect=str(effect)), patch.object(s.subprocess, 'run', side_effect=effect), \
+                 self.refused(code):
+                s.git(self.source, 'status')
+
+    def test_a_listed_name_outside_utf8_is_kept(self):
+        real = subprocess.run
+        def listing(command, **options):
+            print_row = "import sys; sys.stdout.buffer.write(b'H READ\\xff.md\\0')"
+            return real([sys.executable, '-c', print_row], **options)
+        with patch.object(s.subprocess, 'run', side_effect=listing):
+            self.assertEqual(s.git(self.source, 'ls-files', '-v', '-z'), 'H READ\udcff.md\0')
+
+    def test_a_measured_file_that_the_checkout_lacks_has_a_name(self):
+        for name in ('finite', next(iter(LAUNCHER_PATHS)), next(iter(LAYER_PATHS))):
+            path = self.source/ALL_PATHS[name]
+            raw = path.read_bytes()
+            path.unlink()
+            with self.subTest(name=name), patch.object(s, 'git', side_effect=self.fake_git), \
+                 self.refused('SOURCE_MODULE'):
+                s.source_snapshot(self.source, 'a'*40)
+            path.write_bytes(raw)
+
+    def test_every_repository_and_tracked_tree_is_checked_in_its_own_folder(self):
+        seen = {'rev-parse': [], 'ls-files': [], 'status': []}
+        def watched(folder, *args):
+            if args[0] in seen:
+                seen[args[0]].append((Path(folder).resolve(), args[-1] if '--' in args else None))
+            return self.fake_git(folder, *args)
+        with patch.object(s, 'git', side_effect=watched):
+            s.source_snapshot(self.source, 'a'*40)
+        expected = [(self.source, None)] + [
+            (self.source, 'layers/' + name) if name in ('ProbeVI', 'Crown2') else (self.source/'layers'/name, None)
+            for name in s.LAYERS]
+        self.assertEqual((seen['ls-files'], seen['status']), (expected, expected))
+        self.assertEqual(set(seen['rev-parse']), {(folder, None) for folder, _ in expected})
+
+    def test_a_layer_pin_must_name_that_layer(self):
+        for layer, row in (('XV', ''), ('XV', '160000 commit ' + 'c'*40 + '\tlayers/XIV'), ('Crown2', ''),
+                           ('Crown2', '040000 tree ' + '1'*40 + '\tlayers/ProbeVI')):
+            def changed(folder, *args):
+                return row if args == ('ls-tree', 'HEAD', '--', 'layers/' + layer) else self.fake_git(folder, *args)
+            with self.subTest(layer=layer, row=row), patch.object(s, 'git', side_effect=changed), \
+                 self.refused('LAYER_PIN_REQUIRED'):
+                s.source_snapshot(self.source, 'a'*40)
+        for revision in (None, 'a'*39, 'A'*40):
+            with self.subTest(revision=revision), self.refused('REVISION_REQUIRED'):
+                s.source_snapshot(self.source, revision)
+
+    # A successful launch.
+
+    def test_process_output_is_bounded_bytes(self):
+        for stdout, stderr in (('text', b''), (b'', 'text'), (b'x' * 1048576, b'x')):
+            with self.subTest(stdout=type(stdout).__name__, stderr=type(stderr).__name__), self.refused('OUTPUT_BYTES'):
+                self.interpret(subprocess.CompletedProcess([], 0, stdout, stderr))
+        # Exactly one mebibyte is still read.
+        full = subprocess.CompletedProcess([], 1, b'x' * 1048576, b'')
+        self.assertEqual(self.interpret(full)['status'], 'NOT_MEASURED')
+
+    def test_json_reports_that_cannot_be_read_have_a_name(self):
+        for raw in (b'{', b'\xff', b'[' * 200000, b'["\\ud800"]'):
+            with self.subTest(raw=raw[:2]), self.refused('OUTPUT_JSON'):
+                s.decode(raw)
+
+    def test_a_successful_output_cut_or_extended_at_any_line_is_refused(self):
+        lines = self.output()
+        codes = set()
+        for count in range(len(lines)):
+            with self.subTest(count=count), self.assertRaises(s.Refusal) as refusal:
+                self.interpret(self.result(lines[:count]))
+            codes.add(str(refusal.exception))
+        self.assertEqual(codes, {'OUTPUT_SHAPE', 'CHECK_ROWS', 'CONNECTION_RESULT'})
+        with self.refused('OUTPUT_SHAPE'):
+            self.interpret(subprocess.CompletedProcess([], 0, b'', b''))
+        with self.refused('OUTPUT_TAIL'):
+            self.interpret(self.result(lines + ['One line more.']))
+
+    def test_pinned_source_rows_are_exact(self):
+        first = s.HEADER_LINES
+        path = 'SOURCE_PROVENANCE '
+        def provenance(change):
+            return path + wire(change(copy.deepcopy(self.provenance))).decode()
+        def transport(change):
+            return 'TRANSPORT ' + wire(change(dict(self.transport))).decode()
+        for index, line, code in [
+                (0, provenance(dict).replace(path, 'source_provenance '), 'OUTPUT_SHAPE'),
+                (0, provenance(list), 'SOURCE_PROVENANCE'),
+                (0, provenance(lambda p: {**p, 'extra': p['core']}), 'SOURCE_PROVENANCE'),
+                (0, provenance(lambda p: {**p, 'core': ['path', 'sha256']}), 'SOURCE_PROVENANCE'),
+                (0, provenance(lambda p: {**p, 'core': {**p['core'], 'extra': 'x'}}), 'SOURCE_PROVENANCE'),
+                (0, provenance(lambda p: {**p, 'core': {**p['core'], 'path': 5}}), 'SOURCE_PROVENANCE'),
+                (0, provenance(lambda p: {**p, 'core': {**p['core'], 'path': '\0'}}), 'SOURCE_PROVENANCE'),
+                (1, '[FAIL] ' + SCENARIO_IDS[0], 'SCENARIO_SET'),
+                (16, 'xiv_stitch selftest: 14/15 OK', 'SCENARIO_SET'),
+                (17, '[FAIL] control ' + CONTROL_IDS[0], 'CONTROL_SET'),
+                (45, 'xiv_stitch mutation/control rows: 27/28 OK', 'CONTROL_SET'),
+                (46, 'transport ' + wire(self.transport).decode(), 'OUTPUT_TAIL'),
+                (47, 'xiv_stitch: PASS', 'OUTPUT_TAIL'),
+                (46, transport(list), 'TRANSPORT_SCOPE'),
+                (46, transport(lambda v: {**v, 'extra': 'x'}), 'TRANSPORT_SCOPE'),
+                (46, transport(lambda v: {**v, 'reason': ''}), 'TRANSPORT_SCOPE'),
+                (46, transport(lambda v: {**v, 'reason': ['x']}), 'TRANSPORT_SCOPE')]:
+            lines = self.output()
+            lines[first + index] = line
+            with self.subTest(index=index, line=line[:40], code=code), self.refused(code):
+                self.interpret(self.result(lines))
+
+    def test_later_children_keep_their_own_contracts(self):
+        for name, change in [('deltae_stitch', list), ('deltae_stitch', lambda r: {**r, 'extra': 1}),
+                             ('crown2_stitch', lambda r: ['schema']),
+                             ('crown2_stitch', lambda r: {**r, 'schema': 'v2'}),
+                             ('crown2_stitch', lambda r: {**r, 'observer_reports': []})]:
+            with self.subTest(name=name), self.refused('CONNECTION_RESULT'):
+                self.interpret(self.result(self.replaced(name, change)))
+        lines = self.output()
+        lines[lines.index('teeth: 16/16')] = 'teeth: 15/16'
+        with self.refused('CHECK_ROWS'):
+            self.interpret(self.result(lines))
+        self.assertEqual([self.interpret()['facts']['connections'][name]['marker'] for name in s.JSON_REPORTS],
+                         ['json-report'] * 2)
+
+    def test_section_measures_are_exact_for_every_line_ending(self):
+        lines = self.output()
+        whole = '\n'.join(lines) + '\n'
+        for text in (whole, whole.replace('\n', '\r\n'), whole[:-1]):
+            raw = text.encode()
+            connections = self.interpret(subprocess.CompletedProcess([], 0, raw, b''))['facts']['connections']
+            position = raw.index(b'{', raw.index(b'xiv_stitch: PASS'))
+            for name, row in connections.items():
+                part = raw[position:position + row['bytes']]
+                position += row['bytes']
+                with self.subTest(name=name, size=len(raw)):
+                    self.assertEqual(row['sha256'], hashlib.sha256(part).hexdigest())
+                    last = lines[self.section(name)[1] - 1].encode()
+                    self.assertEqual(part.rstrip(b'\r\n')[-len(last):], last)
+            self.assertEqual(position, len(raw))
+
+    # Reported source digests and byte budgets.
+
+    def test_each_reported_digest_is_compared_with_the_measured_one(self):
+        wrong = '0'*64
+        def sources(**changed):
+            return lambda r: {**r, 'sources': {**r['sources'], **changed}}
+        def provenance(**changed):
+            return lambda r: {**r, 'source_provenance': {**r['source_provenance'], **changed}}
+        native = ['NCNC_SOURCE_SHA256.' + child for child, _ in s.NCNC_NATIVE_KEYS]
+        for name, change, keys in [
+                ('ncnc_stitch', lambda r: {**r, 'sources': ['x']}, native + ['PoA_SOURCE_SHA256']),
+                ('ncnc_stitch', sources(NCNC_SOURCE_SHA256=['core']), native),
+                ('ncnc_stitch', sources(PoA_SOURCE_SHA256=wrong), ['PoA_SOURCE_SHA256']),
+                ('person_stitch', lambda r: {**r, 'person_source_sha256': wrong}, ['person_source_sha256']),
+                ('common_control_stitch', lambda r: {**r, 'source_provenance': ['probe']},
+                 ['poa:absent', 'probe:absent']),
+                ('common_control_stitch', provenance(probe=wrong), ['probe']),
+                ('identity_stitch', provenance(identity_replay={'sha256': wrong}), ['identity_replay']),
+                ('identity_stitch', provenance(core=None), ['core:absent'])]:
+            got = self.interpret(self.result(self.replaced(name, change)))
+            with self.subTest(name=name, keys=keys):
+                self.assertEqual((got['status'], got['code'], got['subject'], got['diagnostic']),
+                                 ('REFUSED', 'SOURCE_MISMATCH', name, ', '.join(sorted(keys))))
+
+    def test_the_first_refused_connection_wins_whatever_its_reason(self):
+        lines = self.replaced('identity_stitch', lambda r: {**r, 'source_provenance': {}})
+        with patch.dict(s.CONNECTION_LIMITS, poa_stitch=50):
+            for code in (0, 1):
+                got = self.interpret(self.result(lines, code=code))
+                with self.subTest(code=code):
+                    self.assertEqual((got['subject'], got['code']), ('identity_stitch', 'SOURCE_MISMATCH'))
+                    self.assertEqual(self.results(got),
+                                     {'pinned_sources': 'VERIFIED', 'identity_stitch': 'SOURCE_MISMATCH'})
+            got = self.interpret()
+            self.assertEqual((got['subject'], got['code']), ('poa_stitch', 'CONNECTION_OUTPUT'))
+            self.assertNotIn('diagnostic', got)
+            # A named refusal of a later child leaves each complete section its own result.
+            got = self.interpret(self.result(lines, code=2, stderr=b'Crown 2: GIT_UNAVAILABLE\n'))
+        self.assertEqual((got['subject'], got['code']), ('crown2_stitch', 'GIT_UNAVAILABLE'))
+        self.assertEqual(self.results(got), {**{name: 'VERIFIED' for name, _ in s.CONNECTIONS},
+                                             'identity_stitch': 'SOURCE_MISMATCH', 'poa_stitch': 'CONNECTION_OUTPUT',
+                                             'crown2_stitch': 'GIT_UNAVAILABLE'})
+        identity = got['facts']['connections']['identity_stitch']
+        self.assertEqual(set(identity), {'result', 'code', 'bytes', 'sha256'})
+        self.assertEqual(got['facts']['layers']['Identity'], {'stitch': 'identity_stitch', **identity})
+
+    def test_a_budget_is_exceeded_by_one_byte_more(self):
+        size = self.measure('severance_stitch')['bytes']
+        for limit, status in ((size, 'VERIFIED'), (size - 1, 'REFUSED')):
+            with self.subTest(limit=limit), patch.dict(s.CONNECTION_LIMITS, severance_stitch=limit):
+                self.assertEqual(self.interpret()['status'], status)
+
+    # A launch that failed.
+
+    def test_a_failed_launch_keeps_what_was_complete_at_every_cut(self):
+        lines = self.output()
+        ends = {name: self.section(name)[1] for name, _ in s.CONNECTIONS}
+        for count in range(len(lines) + 1):
+            complete = {name for name, end in ends.items() if end <= count}
+            raw = ''.join(line + '\n' for line in lines[:count]).encode()
+            silent = self.interpret(subprocess.CompletedProcess([], 1, raw, b''))
+            named = self.interpret(subprocess.CompletedProcess([], 2, raw, b'TECTONICA: REFUSED CHILD_TIMEOUT\n'))
+            with self.subTest(count=count):
+                self.assertEqual((silent['status'], silent['code']), ('NOT_MEASURED', 'RUN_INCOMPLETE'))
+                if count < s.HEADER_LINES:
+                    self.assertEqual(silent['facts'], {})
+                    self.assertEqual(self.results(named), {})
+                    continue
+                self.assertEqual(self.results(silent), dict.fromkeys(complete, 'VERIFIED'))
+                for name in complete:
+                    self.assertEqual(silent['facts']['connections'][name], {'result': 'VERIFIED', **self.measure(name)})
+                # The refusal names no connection, so the first one that is not complete carries its code.
+                first = [name for name, _ in s.CONNECTIONS if name not in complete][:1]
+                self.assertEqual(self.results(named), {**dict.fromkeys(complete, 'VERIFIED'),
+                                                       **dict.fromkeys(first, 'CHILD_TIMEOUT')})
+                for layer, stitch in s.LAYER_STITCH.items():
+                    self.assertEqual(named['facts']['layers'][layer],
+                                     {'stitch': stitch, **named['facts']['connections'][stitch]})
+
+    def test_every_child_refusal_is_attributed_to_its_own_connection(self):
+        lines = self.output()
+        subjects = {'PINNED_SOURCES: REFUSED': 'pinned_sources', 'IDENTITY_CONNECTION: REFUSED': 'identity_stitch',
+                    'POA_CONNECTION: REFUSED': 'poa_stitch',
+                    'RECOMPOSITION_CONNECTION: REFUSED': 'recomposition_stitch',
+                    'SEVERANCE_CONNECTION: REFUSED': 'severance_stitch', 'PERSON_CONNECTION: REFUSED': 'person_stitch',
+                    'COMMON_CONTROL_CONNECTION: REFUSED': 'common_control_stitch',
+                    'DOUBLE_FIBRE_CONNECTION: REFUSED': 'double_fibre_stitch', 'NCNC: REFUSED': 'ncnc_stitch',
+                    'Delta E:': 'deltae_stitch', 'Crown 2:': 'crown2_stitch'}
+        self.assertEqual(list(subjects.values()), [name for name, _ in s.CONNECTIONS])
+        before = {}
+        for words, name in subjects.items():
+            stderr = (words + ' SOURCE_MISSING\n').encode()
+            got = self.interpret(self.result(lines[:self.section(name)[0]], code=2, stderr=stderr))
+            with self.subTest(name=name):
+                self.assertEqual((got['status'], got['code']), ('REFUSED', 'SOURCE_MISSING'))
+                self.assertEqual(self.results(got), {**before, name: 'SOURCE_MISSING'})
+                self.assertNotIn('diagnostic', got)
+            before[name] = 'VERIFIED'
+
+    def test_a_refusal_that_names_its_layer_blames_no_other(self):
+        header = self.output()[:s.HEADER_LINES]
+        for detail, layer in ((b'PoA', 'PoA'), (b'Crown2-Mirrors/work.md', 'Crown2-Mirrors')):
+            stderr = b'TECTONICA: REFUSED DEPENDENCY_DIRTY: ' + detail + b'\n'
+            got = self.interpret(self.result(header, code=2, stderr=stderr))
+            with self.subTest(layer=layer):
+                self.assertEqual([name for name, row in got['facts']['layers'].items()
+                                  if row['result'] != 'NOT_MEASURED'], [layer])
+                self.assertEqual(got['facts']['layers'][layer],
+                                 {'stitch': s.LAYER_STITCH.get(layer), 'result': 'REFUSED', 'code': 'DEPENDENCY_DIRTY'})
+                self.assertEqual(self.results(got), {})
+
+    def test_a_refusal_detail_may_hold_any_bytes(self):
+        for raw, text in (('PoA/\u00e9.py'.encode(), 'PoA/\u00e9.py'), (b'PoA/\xff.py', 'PoA/\\xff.py')):
+            stderr = b'POA_CONNECTION: REFUSED SOURCE_MISSING: ' + raw + b'\n'
+            got = self.interpret(self.result([], code=2, stderr=stderr))
+            with self.subTest(raw=raw):
+                self.assertEqual((got['code'], got['diagnostic']), ('SOURCE_MISSING', text))
+
+    def test_a_silent_child_is_refused_only_with_a_reason_it_printed(self):
+        rows = {'severance_stitch': 'ok exact_budget_boundary', 'ncnc_stitch': 'ok CASE_BOUND_CONTEXT'}
+        context = 'NCNC CONTEXT: 7/7; first_red=-'
+        for name, old, line, code in [
+                ('severance_stitch', rows['severance_stitch'], 'RED CAPACITY: detail', 'CAPACITY'),
+                ('severance_stitch', rows['severance_stitch'], 'FAIL ', None),
+                ('severance_stitch', rows['severance_stitch'], 'Something else', None),
+                # A context line inside another child's section is no reason of that child.
+                ('severance_stitch', 'teeth: 11/11', 'NCNC CONTEXT: 6/7; first_red=FOREIGN', None),
+                ('ncnc_stitch', rows['ncnc_stitch'], 'FAIL CASE_BOUND_CONTEXT', 'CASE_BOUND_CONTEXT'),
+                # A context that counts a miss without naming it is neither complete nor a named refusal.
+                ('ncnc_stitch', context, 'NCNC CONTEXT: 6/7; first_red=-', None),
+                ('ncnc_stitch', context, 'NCNC CONTEXT: 6/7; first_red=WEAR_ACCUMULATION', 'WEAR_ACCUMULATION')]:
+            lines = self.output()
+            lines[lines.index(old)] = line
+            got = self.interpret(self.result(lines, code=1))
+            with self.subTest(name=name, line=line):
+                self.assertEqual((got['status'], got['code']),
+                                 ('REFUSED', code) if code else ('NOT_MEASURED', 'RUN_INCOMPLETE'))
+                self.assertEqual(self.results(got).get(name), code)
+
+    def test_a_report_that_cannot_be_read_does_not_complete_its_connection(self):
+        lines = self.output()
+        lines[self.section('poa_stitch')[0] + 1] = 'not JSON'
+        got = self.interpret(self.result(lines, code=1))
+        self.assertEqual(self.results(got), {'pinned_sources': 'VERIFIED', 'identity_stitch': 'VERIFIED'})
+
+    # The session and the command.
+
+    def test_collection_refuses_drift_before_the_launch(self):
+        session, engine = self.session()
+        engine.status = 'ACTIVE'
+        with self.refused('LEDGER_CONTEXT_CHANGED'):
+            session.collect()
+        self.execute_mock.assert_not_called()
+
+    def test_receive_names_what_is_no_report(self):
+        session, _ = self.session()
+        raw = session.collect()
+        for value, code in ((raw.decode(), 'REPORT_BYTES'), (bytearray(raw), 'REPORT_BYTES'), (b'', 'REPORT_BYTES'),
+                            (b'x' * 1048577, 'REPORT_BYTES'), (b'x' * 1048576, 'REPORT_CHANGED')):
+            with self.subTest(size=len(value), code=code), self.refused(code):
+                session.receive(value)
+        self.assertEqual(session.receive(raw), json.loads(raw))
+
+    def command(self, output, result):
+        arguments = ['spectrum_observation.py', '--spectrum-root', str(self.source), '--spectrum-revision', 'a'*40,
+                     '--output', str(output)]
+        printed = io.StringIO()
+        with patch.object(s, 'source_snapshot', return_value=self.snapshot) as snapshot, \
+             patch.object(s, 'execute', return_value=result) as execute, \
+             patch.object(sys, 'argv', arguments), redirect_stdout(printed):
+            try:
+                return s.main(), printed.getvalue()
+            finally:
+                self.launches = execute.call_count
+                for call in snapshot.call_args_list:
+                    self.assertEqual(call.args, (self.source, 'a'*40))
+
+    def test_command_writes_the_report_and_exits_by_its_status(self):
+        refusal = self.result(lines=[], code=2, stderr=b'NCNC: REFUSED GIT_UNAVAILABLE\n')
+        for name, result, status, code in (('verified', self.result(), 'VERIFIED', 0),
+                                           ('refused', refusal, 'REFUSED', 2)):
+            output = self.folder/(name + '.json')
+            exit_code, printed = self.command(output, result)
+            with self.subTest(status=status):
+                self.assertEqual(exit_code, code)
+                self.assertEqual(json.loads(printed), {'report': str(output.resolve()), 'status': status,
+                                                       'executable': False, 'synthetic_ledger': True})
+                report = json.loads(output.read_bytes())
+                self.assertEqual((report['observation']['status'], report['association']['ledger_registry']['status']),
+                                 (status, 'DRAFT'))
+
+    def test_command_refuses_an_unnamed_revision_and_writes_nothing(self):
+        output = self.folder/'report.json'
+        command = [sys.executable, '-B', str(Path(s.__file__).resolve()), '--spectrum-root', str(self.source),
+                   '--spectrum-revision', 'HEAD', '--output', str(output)]
+        done = subprocess.run(command, capture_output=True, encoding='utf-8', timeout=30,
+                              env=dict(os.environ, NC25_LEDGER_ROOT=str(s.ROOT)))
+        self.assertEqual((done.returncode, done.stderr.splitlines()[-1]), (1, 'Refusal: REVISION_REQUIRED'))
+        self.assertFalse(output.exists())
+
+    def test_command_overwrites_nothing_and_writes_outside_both_trees(self):
+        output = self.folder/'existing.json'
+        output.write_bytes(b'kept')
+        with self.refused('OUTPUT_EXISTS'):
+            self.command(output, self.result())
+        self.assertEqual((self.launches, output.read_bytes()), (0, b'kept'))
+        for parent in (self.folder/'absent', output):
+            with self.subTest(parent=parent.name), self.refused('OUTPUT_PARENT'):
+                self.command(parent/'report.json', self.result())
+            self.assertEqual((self.launches, (parent/'report.json').exists()), (0, False))
+        for inside in (s.ROOT/'synthetic-forbidden-report.json', self.source/'report.json'):
+            with self.subTest(inside=inside.name), self.refused('OUTPUT_OUTSIDE_SOURCES'):
+                self.command(inside, self.result())
+            self.assertEqual((self.launches, inside.exists()), (0, False))
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

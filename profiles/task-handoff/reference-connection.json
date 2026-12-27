@@ -2,12 +2,12 @@
   "profile": {
     "schema_version": "1.0.0",
     "profile_id": "task.handoff.reference.v1",
-    "profile_version": "1.0.0",
+    "profile_version": "1.1.0",
     "created_at": "2026-12-05T00:00:00Z",
     "core_anchor": {
       "file_name": "NC25_v3_0_patched_v4.tex",
       "core_version": "3.0",
-      "doi": "10.17605/OSF.IO/NHTC5",
+      "doi": "10.17605/OSF.IO/69XJV",
       "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
     },
     "domain": {
@@ -20,6 +20,7 @@
         "description": "Place one task capsule in the inbox of the next admitted slot; the task holder changes.",
         "effect_class_id": "TASK_ASSIGNMENT",
         "structural_cost": 10,
+        "structural_escrow": 10,
         "required_resource_ids": [
           "delegation_units"
         ]
@@ -29,6 +30,7 @@
         "description": "Place the result record of one delegated task in the delegator's inbox; the delegated step closes.",
         "effect_class_id": "TASK_RESULT",
         "structural_cost": 10,
+        "draws_on_escrow": true,
         "required_resource_ids": [
           "return_units"
         ]
@@ -38,6 +40,7 @@
         "description": "Place an escalation record of one delegated task in the delegator's inbox. The caller decides when to escalate; the record does not establish that the slot cannot execute the task.",
         "effect_class_id": "TASK_ESCALATION",
         "structural_cost": 10,
+        "draws_on_escrow": true,
         "required_resource_ids": [
           "escalation_units"
         ]
@@ -220,20 +223,20 @@
   "declaration": {
     "schema_version": "1.0.0",
     "declaration_id": "task.handoff.reference.connection",
-    "declaration_version": "1.0.0",
+    "declaration_version": "1.1.0",
     "created_at": "2026-12-05T00:00:00Z",
     "effective_from": "2026-12-05T00:00:00Z",
     "expires_at": "2027-12-01T00:00:00Z",
     "core_anchor": {
       "file_name": "NC25_v3_0_patched_v4.tex",
       "core_version": "3.0",
-      "doi": "10.17605/OSF.IO/NHTC5",
+      "doi": "10.17605/OSF.IO/69XJV",
       "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
     },
     "profile_binding": {
       "profile_id": "task.handoff.reference.v1",
-      "profile_version": "1.0.0",
-      "profile_hash": "29857F0E3647FC82819D4A23C571F581EBAC7FA3D1CA4A6911B0D206749E4822"
+      "profile_version": "1.1.0",
+      "profile_hash": "23C72FDC05BBC9833AD4D5580B79D825CAB8C2F82ADE2B02E0E8140AB2181B6F"
     },
     "connector": {
       "connector_id": "task-handoff-orchestrator"
@@ -336,11 +339,11 @@
     "connector_id": "task-handoff-orchestrator",
     "binding": {
       "profile_id": "task.handoff.reference.v1",
-      "profile_version": "1.0.0",
-      "profile_hash": "29857F0E3647FC82819D4A23C571F581EBAC7FA3D1CA4A6911B0D206749E4822",
+      "profile_version": "1.1.0",
+      "profile_hash": "23C72FDC05BBC9833AD4D5580B79D825CAB8C2F82ADE2B02E0E8140AB2181B6F",
       "declaration_id": "task.handoff.reference.connection",
-      "declaration_version": "1.0.0",
-      "declaration_hash": "162BE51B6B0CDDB870219C99603667EA0185F81C9826008652A3CA4AE2E9A434"
+      "declaration_version": "1.1.0",
+      "declaration_hash": "B1BC47E1519D12DBC1A60FF765A32B584B1485E166118FC3871066F7CE5C7C3D"
     },
     "permitted_action_ids": [
       "TASK_DELEGATE",

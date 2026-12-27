@@ -3,8 +3,8 @@
 This example collects the supplied finite fixture checks of **all** Spectrum
 (TECTONICA) layers from a locally installed checkout and associates the result
 with a chosen Ledger registry record. It runs Spectrum's own root launcher
-`tectonica.py`: the launcher pins and checks the thirteen layers (XIV, XV,
-Identity, PoA, Person, ProbeVI, DoubleFibre, NCNC as submodule layers; DeltaE
+`tectonica.py`, which pins and checks the thirteen layers (XIV, XV,
+Identity, PoA, Person, DoubleFibre, NCNC as submodule layers; DeltaE
 as the NC25-Delta-E submodule; Crown2 and ProbeVI as root-bound tracked trees;
 and the three Crown 2 source works Mirrors, Warrior III and Body IV as
 submodules), prints one commit line per layer, and runs its eleven stitch
@@ -19,14 +19,14 @@ inactive synthetic document-release Ledger and runs the real Spectrum launcher.
 
 The measured subject is Spectrum's supplied finite fixtures across all
 thirteen pinned layers and the launcher's eleven connections. The association is local
-context only: it does **not** show that those fixtures model the selected
+context only. It does **not** show that those fixtures model the selected
 Ledger declaration. `measurement_to_declaration` remains `NOT_EVALUATED`.
 
 No declaration is activated, no grant or permit is issued, and no Ledger event,
 reservation, debit or receipt is created. No network transport, scheduler or live
 witness is connected. The report cannot be submitted as an execution request.
 
-A successful report preserves Spectrum's separate transport claims: the supplied
+A successful report preserves Spectrum's separate transport claims. The supplied
 pairing is `ANNIHILATING`, the demonstrated global class is nonzero, and full
 Regime W remains `NOT_EVALUATED`. Collection timestamps are wall-clock observations,
 not semantic expiry times, event-order proofs or structural time. Structural time
@@ -44,29 +44,31 @@ eleventh children).
 
 Use Python 3.11, 3.12 or 3.14 and Git. Obtain Spectrum separately under its own licence;
 this package contains no Spectrum source. Supply a full Spectrum commit chosen
-independently by the operator. All nine repositories (the root and the seven
-submodule layers; Probe VI is a tracked tree of the root commit) must be clean,
-including ignored files, and every layer revision must match the root commit's
+independently by the operator. All twelve repositories (the root and the eleven
+submodule layers; Probe VI and Crown 2 are tracked trees of the root commit and
+are checked inside it) must be clean, including ignored files, and every
+submodule layer's revision must match the root commit's
 gitlink. Hidden index flags are refused. Do not run this against an untrusted
-repository: its pinned Python program executes with the current user's
+repository, because its pinned Python program executes with the current user's
 permissions.
 
-From the Ledger package root:
+Run this from the Ledger package root.
 
 ```text
 python -B examples/spectrum_observation/spectrum_observation.py --spectrum-root <Spectrum checkout> --spectrum-revision <full approved commit> --output <new JSON file outside both source trees>
 ```
 
-The output parent must exist. Existing files are never overwritten. The JSON is
+The output parent must exist, and existing files are never overwritten. Such a
+command is refused with `OUTPUT_PARENT` or `OUTPUT_EXISTS` before the launcher starts. The JSON is
 an observation artifact, not a portable verification token. The CLI prints that
 its Ledger is synthetic; an application can construct `ObservationSession` with
 its own engine instead, without changing the report's finite-fixture scope.
 
 ## Collection and receipt
 
-The collector checks the selected revision, all thirteen layer pins (gitlinks and
-the Probe VI tree pin) and every measured source file before and after
-execution: the six XIV/XV harness modules, the launcher program (`tectonica.py`
+The collector checks the selected revision, all thirteen layer pins (eleven gitlinks
+and the Probe VI and Crown 2 tree pins) and every measured source file before and after
+execution, namely the six XIV/XV harness modules, the launcher program (`tectonica.py`
 and its eleven stitch children), the entry file each layer must supply, and the
 executed Delta E and Crown 2 modules. It
 checks the thirteen `NAME_COMMIT` header lines against the pinned revisions, the
@@ -80,11 +82,11 @@ that report the digests of their own consumed sources (`source_provenance` in
 Identity, PoA, recomposition, Person and Double Fibre, `person_source_sha256`,
 the probe/poa pair in common control, and `NCNC_SOURCE_SHA256` /
 `PoA_SOURCE_SHA256` in NCNC) are compared against the digests this collector
-measured before the run: a mismatch refuses that layer with `SOURCE_MISMATCH`.
+measured before the run, and a mismatch refuses that layer with `SOURCE_MISMATCH`.
 Severance (teeth only), pinned_sources (already bound by the SOURCE_PROVENANCE
 line) and the Delta E / Crown 2 children (which bind revisions, not hashes)
-report no source hashes to compare. A malformed
-successful output is refused. A named launcher or stitch refusal becomes
+report no source hashes to compare. A measured file that the checkout lacks gives
+`SOURCE_MODULE` before the launcher starts. A named launcher or stitch refusal becomes
 `REFUSED` with the refusal's reason code; an incomplete run or unclassified
 process failure becomes `NOT_MEASURED`. Both remain non-executable.
 
@@ -96,7 +98,7 @@ the caller; a report cannot select another engine. An unchanged registry project
 is not a proof that every internal engine field is unchanged.
 
 The caller must serialize session use and keep the trusted checkout quiescent.
-The before/after checks are not a filesystem lock: a concurrent change followed
+The before/after checks are not a filesystem lock, so a concurrent change followed
 by restoration is outside this example's guarantee. The 300-second launcher
 timeout bounds the single direct child that runs all eleven stitches in sequence. The output size check happens after capture and is
 not a hostile-process memory limit. Durable replay protection, remote identity,
@@ -119,7 +121,7 @@ integration prerequisite; offline CI does not certify its presence or its result
 ## Compatibility
 
 The report keeps the `nc25ol-spectrum-observation/v1` format string, but the
-`facts` object changed shape with the all-layer coverage: `layers` and
+`facts` object changed shape with the all-layer coverage. `layers` and
 `connections` now record per-connection byte counts and SHA-256 digests, and a
 refused or incomplete launch records per-layer `VERIFIED` / `REFUSED` /
 `NOT_MEASURED` results instead of empty facts. The report's binding fields

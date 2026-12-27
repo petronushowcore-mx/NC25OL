@@ -32,10 +32,10 @@ DECLARATION = {
     "created_at": ("B", 'parse_utc(declaration["created_at"])', "ordering only; not a trusted clock"),
     "effective_from": ("G", 'parse_utc(declaration["effective_from"])', "effective window"),
     "expires_at": ("G", 'parse_utc(declaration["expires_at"])', "expiry window"),
-    "core_anchor.file_name": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals fixed core tuple"),
-    "core_anchor.core_version": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals fixed core tuple"),
-    "core_anchor.doi": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals fixed core tuple"),
-    "core_anchor.sha256": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals fixed core tuple"),
+    "core_anchor.file_name": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals the core tuple, or that of an earlier release in a state it activated"),
+    "core_anchor.core_version": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals the core tuple, or that of an earlier release in a state it activated"),
+    "core_anchor.doi": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals the core tuple, or that of an earlier release in a state it activated"),
+    "core_anchor.sha256": ("B", '_validate_core_anchor(declaration["core_anchor"])', "whole anchor equals the core tuple, or that of an earlier release in a state it activated"),
     "profile_binding.profile_id": ("B", 'binding["profile_id"] != profile["profile_id"]', "profile identity binding"),
     "profile_binding.profile_version": ("B", 'binding["profile_version"] != profile["profile_version"]', "profile version binding"),
     "profile_binding.profile_hash": ("B", '_require_sha256(binding["profile_hash"]', "profile byte digest binding"),
@@ -45,8 +45,8 @@ DECLARATION = {
     "instance_scope.target_system_ids": ("G", 'scope["target_system_ids"]', "allowlisted targets"),
     "instance_scope.action_target_bindings": ("G", 'scope["action_target_bindings"]', "action-to-target restriction"),
     "instance_scope.scope_constraints": ("G", 'scope["scope_constraints"]', "named scope dimensions"),
-    "structural_budget.capacity": ("G", 'structural["capacity"]', "finite structural capacity; a successor's is capped by the capacity its predecessor carried"),
-    "revision.revision_index": ("G", 'self.declaration["revision"]["revision_index"]', "lineage position: working mode requires the protected registry; explicit demonstration mode alone permits genesis without it; successors follow the closed head"),
+    "structural_budget.capacity": ("G", 'structural["capacity"]', "finite structural capacity; a successor's is capped by the capacity its predecessor carried, and a close that carries escrow names only a successor whose capacity holds it"),
+    "revision.revision_index": ("G", 'self.declaration["revision"]["revision_index"]', "the lineage position. Working mode requires the protected registry, explicit demonstration mode alone permits genesis without it, and successors follow the closed head"),
     "revision.predecessor_declaration_hash": ("G", 'self.declaration["revision"]["predecessor_declaration_hash"]', "the closed lineage head that names this declaration as its successor"),
     "revision.revision_budget": ("G", 'self.declaration["revision"]["revision_budget"]', "finite revision count fixed by the genesis; a head at the budget cannot be closed"),
     "resource_limits[].resource_id": ("G", 'limit["resource_id"]', "catalogue resource identity"),
@@ -57,7 +57,7 @@ DECLARATION = {
     "governance.authority_issuer_id": ("G", 'self.declaration["governance"]["authority_issuer_id"]', "grant issuer actor"),
     "governance.revision_authority_ids": ("G", 'governance["revision_authority_ids"]', "grant revokers; no revision permission"),
     "governance.no_live_gate_override": ("B", 'governance["no_live_gate_override"] is not True', "constant true; no external governance proof"),
-    "interfaces.off_limits_system_ids": ("B", 'interfaces["off_limits_system_ids"]', "declaration consistency only: targets are allowlisted, so the list adds no runtime refusal"),
+    "interfaces.off_limits_system_ids": ("B", 'interfaces["off_limits_system_ids"]', "declaration consistency only, since targets are allowlisted and the list adds no runtime refusal"),
     "mapping_witness_binding.witness_id": ("B", 'witness_binding["witness_id"] != profile["mapping_witness"]["witness_id"]', "mapping witness identity binding"),
     "mapping_witness_binding.witness_hash": ("B", 'witness_binding["witness_hash"]', "mapping witness digest binding"),
 }
@@ -314,18 +314,19 @@ def render_document(root: Path = ROOT) -> str:
     ]
     for name, (kind, anchor, limit) in DECLARATION.items():
         number = line_of(engine, anchor)
-        reference = f"`{ENGINE}:{number}`" if number is not None else "MISSING"
+        # The line number shifts with every edit above it; the anchor beside it is what the census searches for.
+        reference = f"`{ENGINE}:{number}`, found by `{anchor}`" if number is not None else "MISSING"
         lines.append(f"| `{name}` | retain {kind} | {reference} | {limit} |")
     lines.extend([
         "", "The following 17 former declaration leaves are removed from the candidate",
         "schema and supplied declarations. Their former checks established format only,",
-        "not the external property suggested by their names:", "",
+        "not the external property suggested by their names.", "",
     ])
     lines.extend(f"- `{name}`" for name in REMOVED_DECLARATION)
     lines.extend([
         "", "The candidate intentionally retires the following nine format-only",
         "engine refusal codes together with those fields. These retirements are recorded",
-        "separately from runtime wire observations and the remaining engine witness debt:", "",
+        "separately from runtime wire observations and the remaining engine witness debt.", "",
     ])
     lines.extend(f"- `{code}`" for code in RETIRED_FORMAT_REFUSALS)
     lines.extend([
@@ -347,7 +348,7 @@ def render_document(root: Path = ROOT) -> str:
         "was revoked; it is not a connector-level `REVOKED` state.",
         "", "`predecessor_declaration_hash` left the declaration in 01.09.03 as a",
         "format-only leaf. It returns in 01.09.04 under `revision`, with a runtime",
-        "consumer: activation checks it, with `revision_index` and `revision_budget`,",
+        "consumer. Activation checks it, with `revision_index` and `revision_budget`,",
         "against the lineage registry (`DeclarationLineage`), which refuses a second",
         "genesis for a connector, admits a successor only after its predecessor was",
         "closed for it, bounds the number of revisions and caps the successor's",
@@ -358,20 +359,21 @@ def render_document(root: Path = ROOT) -> str:
     for name in REGISTRY:
         leaf = name.rsplit(".", 1)[-1]
         number = line_of(engine, f'"{leaf}":', engine.find("    def registry_record("))
-        reference = f"`{ENGINE}:{number}`" if number is not None else "MISSING"
+        reference = (f"`{ENGINE}:{number}`, the key `\"{leaf}\":` in `registry_record`" if number is not None
+                     else "MISSING")
         lines.append(f"| `{name}` | retain projection | {reference} |")
     lines.extend([
-        "", "A seal in this package fixes bytes: the profile, declaration, permit and",
+        "", "A seal in this package fixes bytes. The profile, declaration, permit and",
         "event hashes show that an object has not changed since it was hashed. A seal",
         "does not show that an object existed before an event. Precedence needs an",
         "ordered record outside the object; for a declaration that record is the",
         "`DECLARATION_ACTIVATED` event of the local chain, and for a published file an",
         "independent timestamp. A self-declared flag such as `frozen_before_event` is a",
         "format check by the rule that retired the fields above.",
-        "", "The same rule applied to the intent: `payload_hash` and",
+        "", "The same rule applies to the intent. `payload_hash` and",
         "`history_summary_hash` are checked by the engine for SHA-256 form only and",
-        "otherwise enter only the whole-object request hash; no engine decision reads",
-        "them. The permit body carries `state_anchor_hash` but no history field, so the",
+        "enter the whole-object request hash; no engine decision reads them. The permit",
+        "body carries `state_anchor_hash` and `payload_hash` but no history field, so the",
         "history reaches the permit only through its request hash. The OTCS bridge and",
         "the local document gateway bind both fields to their own operation; an",
         "integration without such a binding gets no history check from the engine.",

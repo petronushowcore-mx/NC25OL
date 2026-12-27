@@ -200,6 +200,40 @@ class CapsuleContractTests(unittest.TestCase):
                C.opening_reason(dict(OPEN, issued_at="2026-12-06T09:00:00Z", expires_at="2026-12-05T09:00:00Z")))
         self.assertEqual(got, ("TASK_ID", "TASK_SHAPE", "TASK_SHAPE", "TASK_SHAPE"))
 
+    def test_an_opening_with_one_wrong_field_is_refused(self):
+        for change in ({"note": "x"}, {"kind": "task_capsule"}, {"schema": 2}, {"schema": True}, {"schema": "1"},
+                       {"horizon": 12.0}, {"horizon": "12"}, {"issued_at": 7}, {"expires_at": 7},
+                       {"expires_at": "2026-02-30T09:00:00Z"}, {"body": ""}, {"body": 7}):
+            with self.subTest(change=change):
+                self.assertEqual(C.opening_reason(dict(OPEN, **change)), "TASK_SHAPE")
+
+    def test_a_capsule_with_one_wrong_field_is_refused(self):
+        item, origin = capsule()["acceptance"][0], {"issuer": "root", "parent": None}
+        for change in (
+            {"kind": "task_opening"}, {"schema": 2}, {"schema": True}, {"revision": 1.0}, {"goal": 7},
+            {"bounds": sorted(C.BOUNDS_FIELDS)}, {"bounds": bounds(note="x")}, {"bounds": bounds(expires_at=None)},
+            {"acceptance": 7}, {"acceptance": (item,)}, {"acceptance": [sorted(C.CRITERION_FIELDS)]},
+            {"acceptance": [dict(item, note="x")]}, {"acceptance": [dict(item, id="")]},
+            {"acceptance": [dict(item, spec="")]},
+            {"state_ref": ["head"]}, {"state_ref": {"head": HEAD, "note": "x"}}, {"state_ref": {"head": 7}},
+            {"provenance": ["issuer", "parent"]}, {"provenance": dict(origin, note="x")},
+            {"provenance": dict(origin, issuer="stranger")}, {"provenance": dict(origin, parent="a" * 63)},
+            {"provenance": dict(origin, parent=7)},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(C.capsule_shape(capsule(**change)), "CAPSULE_SHAPE")
+        self.assertIsNone(C.capsule_shape(capsule(provenance=dict(origin, parent=OTHER))))
+
+    def test_a_record_with_one_wrong_field_is_refused(self):
+        self.assertEqual(C.record_shape(sorted(C.RECORD_FIELDS), "result_record"), "RECORD_SHAPE")
+        for change in ({"note": "x"}, {"schema": 2}, {"schema": True}, {"task_id": "T1"}, {"task_id": 7},
+                       {"capsule": "a" * 63}, {"capsule": 7}, {"body": " "}, {"body": 7}):
+            with self.subTest(change=change):
+                self.assertEqual(C.record_shape(record(**change), "result_record"), "RECORD_SHAPE")
+
+    def test_the_names_of_the_fields_alone_are_no_document(self):
+        self.assertEqual((C.opening_reason(sorted(OPEN)), C.capsule_shape(sorted(capsule()))), ("TASK_ID", "CAPSULE_SHAPE"))
+
     def test_ids_hashes_and_times_match_the_whole_string(self):
         """Reject trailing newlines and fractional capsule timestamps."""
         got = (C.capsule_shape(capsule(task_id="t1\n")), C.capsule_shape(capsule(state_ref={"head": HEAD + "\n"})),
@@ -213,6 +247,9 @@ class CapsuleContractTests(unittest.TestCase):
         got = (C.capsule_shape(capsule(revision=2 ** 31)), C.capsule_shape(capsule(revision=2 ** 31 + 1)),
                C.capsule_shape(capsule(revision=0)))
         self.assertEqual(got, (None, "CAPSULE_SHAPE", "CAPSULE_SHAPE"))
+        # With no revision registered yet, the first one is above zero.
+        self.assertEqual((C.revision_reason({}, 0, HEAD, False), C.revision_reason({}, 1, HEAD, False)),
+                         ("CAPSULE_REVISION", None))
 
 
 if __name__ == "__main__":
