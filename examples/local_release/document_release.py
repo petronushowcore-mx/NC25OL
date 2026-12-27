@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 @contextmanager
 def database(path):
-    with closing(sqlite3.connect(path)) as connection:
+    with closing(sqlite3.connect(path, timeout=30)) as connection:
         with connection:
             yield connection
 
@@ -59,6 +59,16 @@ def operation(value):
     return data
 
 
+def instant(value, code):
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ReleaseError(code) from None
+    if moment.tzinfo is None:
+        raise ReleaseError(code)
+    return moment
+
+
 def payload_hash(op):
     # The name as well as the exact bytes is part of the released object.
     return digest({k: op[k] for k in ('document_id', 'content_base64')})
@@ -92,6 +102,7 @@ class Target:
             raise ReleaseError('TARGET_PERMIT_HASH')
         if op['target_system_id'] != self.target_id:
             raise ReleaseError('TARGET_MISMATCH')
+        deadline = instant(expires_at, 'TARGET_EXPIRY')
         with database(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT operation_hash,receipt FROM receipts WHERE request_key=?', (op['idempotency_key'],)).fetchone()
@@ -99,7 +110,8 @@ class Target:
                 if previous[0] != digest(op) or json.loads(previous[1])['permit_hash'] != permit_hash:
                     raise ReleaseError('TARGET_IDEMPOTENCY_CONFLICT')
                 return json.loads(previous[1])
-            if datetime.fromisoformat(self.clock().replace('Z', '+00:00')) >= datetime.fromisoformat(expires_at.replace('Z', '+00:00')):
+            now = self.clock()  # One reading, so that no effect is recorded at a moment past its deadline.
+            if instant(now, 'TARGET_CLOCK') >= deadline:
                 raise ReleaseError('TARGET_REQUEST_EXPIRED')
             if db.execute('SELECT 1 FROM receipts WHERE permit_hash=?', (permit_hash,)).fetchone():
                 raise ReleaseError('TARGET_PERMIT_REUSE')
@@ -109,7 +121,7 @@ class Target:
             if db.execute('SELECT 1 FROM documents WHERE document_id=?', (op['document_id'],)).fetchone():
                 raise ReleaseError('DOCUMENT_EXISTS')
             seed = {'operation_hash': digest(op), 'previous_head': head, 'permit_hash': permit_hash,
-                    'payload_hash': payload_hash(op), 'effective_at': self.clock(),
+                    'payload_hash': payload_hash(op), 'effective_at': now,
                     'target_system_id': self.target_id, 'idempotency_key': op['idempotency_key']}
             receipt = {**seed, 'head': digest(seed)}
             db.execute('INSERT INTO documents VALUES (?,?)', (op['document_id'], data))
@@ -162,21 +174,23 @@ class Gateway:
         with database(path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS outbox (request_key TEXT PRIMARY KEY COLLATE BINARY, body TEXT NOT NULL, mac TEXT NOT NULL)')
 
-    def _mac(self, text):
-        return hmac.new(self.key, text.encode('ascii'), hashlib.sha256).hexdigest()
+    def _mac(self, body):
+        return hmac.new(self.key, body, hashlib.sha256).hexdigest()
 
     def _save(self, row):
         text = encode(row)
         with database(self.path) as db:
             db.execute('INSERT INTO outbox VALUES (?,?,?) ON CONFLICT(request_key) DO UPDATE SET body=excluded.body, mac=excluded.mac',
-                       (row['op']['idempotency_key'], text, self._mac(text)))
+                       (row['op']['idempotency_key'], text, self._mac(text.encode('ascii'))))
 
     def record(self, key):
         with database(self.path) as db:
-            stored = db.execute('SELECT body,mac FROM outbox WHERE request_key=?', (key,)).fetchone()
+            # Bytes, because a changed file may hold text that is not ASCII, another type or nothing.
+            stored = db.execute('SELECT CAST(body AS BLOB),CAST(mac AS BLOB) FROM outbox WHERE request_key=?',
+                                (key if type(key) is str and key.isascii() else None,)).fetchone()
         if stored is None:
             return None
-        if type(stored[0]) is not str or type(stored[1]) is not str or not hmac.compare_digest(self._mac(stored[0]), stored[1]):
+        if None in stored or not hmac.compare_digest(self._mac(stored[0]).encode('ascii'), stored[1]):
             raise ReleaseError('OUTBOX_AUTHENTICATION')
         row = json.loads(stored[0])
         if row['op']['idempotency_key'] != key:
@@ -189,7 +203,8 @@ class Gateway:
         expected = {'action_id': 'DOCUMENT_RELEASE', 'idempotency_key': op['idempotency_key'],
                     'target_system_id': op['target_system_id'], 'payload_hash': payload_hash(op),
                     'state_anchor_hash': op['expected_head'], 'history_summary_hash': op['expected_head']}
-        if any(intent.get(k) != v for k, v in expected.items()) or intent.get('resource_claims') != {'document_units': 1}:
+        if (type(intent) is not dict or any(intent.get(k) != v for k, v in expected.items())
+                or intent.get('resource_claims') != {'document_units': 1}):
             raise ReleaseError('DOCUMENT_INTENT_BINDING')
 
     def submit(self, op, intent, evidence):
@@ -336,23 +351,22 @@ def serve(config):
                 return self.reply(404, {'error': 'NOT_FOUND'})
             try:
                 self.connection.settimeout(2)
-                length = int(self.headers.get('Content-Length', '-1'))
-                if not 0 < length <= MAX_BODY:
+                length = self.headers.get('Content-Length', '')
+                if not re.fullmatch(r'[0-9]{1,8}', length) or not 0 < int(length) <= MAX_BODY:
                     raise ReleaseError('BODY_SIZE')
-                raw = self.rfile.read(length)
+                raw = self.rfile.read(int(length))
                 if not self.authorized(['executor'], raw):
                     return self.reply(403, {'error': 'TARGET_CREDENTIAL'})
                 wire = json.loads(raw)
                 if type(wire) is not dict or set(wire) != {'operation', 'permit_hash', 'expires_at'}:
                     raise ReleaseError('WIRE_FIELDS')
                 receipt = target.append(wire['operation'], wire['permit_hash'], wire['expires_at'])
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 return self.reply(400, {'error': 'INVALID_JSON'})
             except ReleaseError as exc:
                 return self.reply(409, {'error': exc.code})
             if config.get('drop_first_response'):
                 config['drop_first_response'] = False
-                self.close_connection = True
                 return
             self.reply(200, receipt)
     class BoundedServer(HTTPServer):

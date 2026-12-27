@@ -2,24 +2,24 @@
   "manifest_version": "0.1.0",
   "created_at": "2026-07-28T00:00:00Z",
   "package_name": "NC25OL - Navigational Cybernetics 2.5 Open Ledger",
-  "package_version": "01.13.02",
+  "package_version": "01.13.03",
   "author": "Maksim Barziankou (MxBv)",
   "affiliation": "The Urgrund Laboratheory",
-  "license": "CC-BY-4.0 for the documentation and specification; MIT for the code, schemas, and machine-readable artefacts. See LICENSE.",
+  "license": "CC-BY-4.0 for the specification and the documents listed in section 1 of LICENSE; MIT for the code, schemas, machine-readable artefacts and the whole examples/ directory, its Markdown included; PolyForm-Noncommercial-1.0.0 for the code and CC-BY-NC-4.0 for the model weights, data and Markdown of profiles/weights-propose. See LICENSE for the exact path lists.",
   "inputs": [
     {
       "role": "immutable_nc25_core",
       "file_name": "NC25_v3_0_patched_v4.tex",
       "relative_path": "NC25_v3_0_patched_v4.tex",
       "core_version": "3.0",
-      "doi": "10.17605/OSF.IO/NHTC5",
+      "doi": "10.17605/OSF.IO/69XJV",
       "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3",
       "byte_length": 1414184,
       "line_count": 14228,
       "read_only": true
     }
   ],
-  "profile_provenance": "The banking, document-release, OTCS registry, and task-handoff profiles are worked reference examples authored for this package. The NC2.5 profile defines admissibility while OTCS rights, consent, operating-grant, mark-permission, and expected-head data remain typed external evidence; no concrete OTCS deployment data is distributed or required to verify the package.",
-  "binding_rule": "A profile and declaration are eligible for this reference package only when their core_anchor exactly reproduces the core version, DOI, file name, and SHA-256 above.",
+  "profile_provenance": "The banking, document-release, OTCS registry, and task-handoff profiles are worked reference examples authored for this package. The NC2.5 profile defines admissibility while OTCS rights, consent, operating-grant, mark-permission, and expected-head data remain typed external evidence; no concrete OTCS deployment data is distributed or required to verify the package. The wire-transfer connection is derived from the banking profile for the outgoing-wire example, and its accounts, amounts and grants are synthetic. The Lineage reference connection contains a synthetic assignment exported from its local Ledger and Coura connector. The weights-propose profile ships the weights, configuration and vocabulary of the rung-2 model of the work Weights Propose, Code and the Ledger Decide, rows of that work's synthetic holdout with its recorded choices, and a synthetic handoff exported from its local Ledger.",
+  "binding_rule": "A profile and declaration are eligible for this reference package only when their core_anchor exactly reproduces the core version, DOI, file name, and SHA-256 above. The DOI names the deposit of core 3.0, which does not hold this file, so the file name, byte length, line count and SHA-256 identify the bound revision. A state that a release from 01.09.04 to 01.13.02 activated under DOI 10.17605/OSF.IO/NHTC5 for the same file still opens with its own declaration, and only a declaration that names the DOI above is activated anew.",
   "derivation_scope": "The package translates declared NC2.5 interface and separation constraints into a reusable engineering contract. It neither modifies the core nor infers admissibility from connector similarity."
 }

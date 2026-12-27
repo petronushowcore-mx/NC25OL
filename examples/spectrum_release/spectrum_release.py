@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import zipfile
-import zlib
 
 ROOT = Path(os.environ.get("NC25_LEDGER_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT / "examples/spectrum_observation"))
@@ -34,8 +33,11 @@ EXCLUDED_SUFFIXES = (".gif", ".png", ".jpg", ".jpeg", ".webp",
 
 
 def git_bytes(root, *args, input=None):
-    result = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
-                            input=input, capture_output=True, timeout=30)
+    try:
+        result = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
+                                input=input, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise observation.Refusal("SOURCE_UNAVAILABLE") from exc
     require(result.returncode == 0, "SOURCE_GIT")
     return result.stdout
 
@@ -64,28 +66,30 @@ def source_files(root, revision):
         if name in observation.TRACKED_LAYERS:
             continue  # Tracked tree of the root commit; read with the root tree.
         prefix = "" if name == "spectrum" else "layers/" + name + "/"
-        folder = root if not prefix else root / prefix
+        folder = root / prefix
         rows = []
         for row in git_bytes(folder, "ls-tree", "-rz", "--full-tree", commit).split(b"\0"):
             if not row:
                 continue
             header, raw_path = row.split(b"\t", 1)
-            mode, kind, oid = header.decode("ascii").split()
-            relative = raw_path.decode("utf-8")
+            mode, _, oid = header.decode("ascii").split()
+            try:
+                relative = raw_path.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise observation.Refusal("SOURCE_PATH") from exc
             if mode == "160000":
                 # Only the root pins layers. Each known submodule layer must be
                 # checked out at the root's gitlink and is packaged from that
                 # commit; any other root gitlink is recorded by path and commit,
                 # never read.
                 require(name == "spectrum", "SOURCE_GITLINK")
-                short = relative[len("layers/"):] if relative.startswith("layers/") else ""
-                if short in snapshot["revisions"] and short in observation.SUBMODULE_LAYERS \
-                        and "/" not in short:
+                short = relative.removeprefix("layers/")
+                if relative != short and short in observation.SUBMODULE_LAYERS:
                     require(oid == snapshot["revisions"][short], "SOURCE_GITLINK")
                 else:
                     pinned.append({"path": relative, "commit": oid})
                 continue
-            require(mode in {"100644", "100755"} and kind == "blob", "SOURCE_FILE_TYPE")
+            require(mode in {"100644", "100755"}, "SOURCE_FILE_TYPE")
             # Split the path as ls-tree prints it, without normalization: an absolute path has an empty first part.
             parts = relative.split("/")
             require("\\" not in relative
@@ -97,11 +101,11 @@ def source_files(root, revision):
         data = io.BytesIO(git_bytes(folder, "cat-file", "--batch",
                                    input="".join(oid + "\n" for _, _, oid in rows).encode("ascii")))
         for full, mode, oid in rows:
-            actual_oid, kind, size = data.readline().decode("ascii").split()
-            require(actual_oid == oid and kind == "blob" and 0 <= int(size) <= 16 * 1024 * 1024,
-                    "SOURCE_BLOB")
-            raw = data.read(int(size))
-            require(len(raw) == int(size) and data.read(1) == b"\n", "SOURCE_BLOB")
+            # "<oid> blob <size>", or "<oid> missing" for an object the repository does not hold.
+            header = data.readline().decode("ascii").split()
+            require(header[:2] == [oid, "blob"] and int(header[2]) <= 16 * 1024 * 1024, "SOURCE_BLOB")
+            raw = data.read(int(header[2]))
+            require(data.read(1) == b"\n", "SOURCE_BLOB")
             file = root / full
             require(file.resolve().is_relative_to(root) and not file.is_symlink()
                     and file.is_file(), "SOURCE_FILE_PATH")
@@ -146,10 +150,11 @@ def verify_archive(raw, expected):
                     "ARCHIVE_MEMBERS")
             for entry in entries:
                 wanted = expected[entry.filename]
-                require(not entry.is_dir() and not (entry.flag_bits & 1)
-                        and stat.S_ISREG(entry.external_attr >> 16), "ARCHIVE_FILE_TYPE")
+                require(not entry.flag_bits & 1 and stat.S_ISREG(entry.external_attr >> 16), "ARCHIVE_FILE_TYPE")
                 require(entry.file_size == len(wanted) and archive.read(entry) == wanted, "ARCHIVE_BYTES")
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error) as exc:
+    except observation.Refusal:
+        raise
+    except Exception as exc:  # The reader answers damage with errors of many types.
         raise observation.Refusal("ARCHIVE_FORMAT") from exc
 
 
@@ -242,7 +247,6 @@ def run(root, revision, directory):
         target = session.read_client.call("GET", "/documents/spectrum-source-release")
         received = base64.b64decode(target["content_base64"], validate=True)
         require(received == prepared.archive, "TARGET_BYTES_CHANGED")
-        verify_archive(received, prepared.members)
         target_counts = session.target_counts()
         remaining = session.engine.structural_remaining
         events = session.engine.ledger.events_copy()
@@ -253,8 +257,7 @@ def run(root, revision, directory):
                 and session.target_counts() == target_counts
                 and remaining == 360 and session.engine.structural_remaining == remaining
                 and session.engine.ledger.events_copy() == events
-                and target_after is not None
-                and base64.b64decode(target_after["content_base64"], validate=True) == received,
+                and target_after == target,
                 "REPLAY_CHANGED_EFFECT")
         report = {"format": "nc25ol-spectrum-local-release-result/v3", "status": "COMMITTED",
             "synthetic_authority": True, "synthetic_clock": "2026-08-01T10:00:00Z",

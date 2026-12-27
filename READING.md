@@ -18,7 +18,7 @@ executions as `EXECUTION_COMMITTED`, and refusals by the existing public codes
 grant revocation and every declaration supersession. Records follow the chain
 order of their source ledger events, and each carries one of these pairs of
 `channel` and `message_code`; the reader refuses any other pair, and a v1 export
-with a v2 pair, with `RECORD_DECISION_INVALID`:
+with a v2 pair, with `RECORD_DECISION_INVALID`. The pairs are these.
 
 | `channel` | `message_code` | Source ledger event | `subject_ref` | v1 | v2 |
 |---|---|---|---|---|---|
@@ -34,7 +34,7 @@ reports these counts, with refusals counted by those two public codes; neither
 the export nor the reader gives a refusal reason. A v2 result also reports
 `revoked_grants` and `superseded_declarations`, the numbers of
 `AUTHORITY_REVOKED` and `DECLARATION_SUPERSEDED` records, and carries both keys
-even when they are zero. A v1 result has neither key: v1 projects no governance
+even when they are zero. A v1 result has neither key, because v1 projects no governance
 event, and a zero would claim an absence that format cannot show. The export does
 not display intent bodies, evidence, receipt seeds, original ledger event hashes,
 or signing secrets.
@@ -50,16 +50,23 @@ revoked grant is revoked again, so a grant appears in at most one
 `subject_ref`; an engine that does not record declaration supersession produces
 no such record. A governance record neither authorizes, refuses nor commits an
 intent, and it changes none of the other counts. A permit signing-key revocation
-appends no ledger event, so neither format projects it.
+appends no ledger event, so neither format projects it. A refused execution
+report is a ledger event, `EXECUTION_REPORT_REFUSED`, and neither format
+projects it either, so it leaves the export as it was before it.
 
 Each exported event has a zero-based **projection index**, a previous projected
 hash, a public record, and its own hash. Hashes are uppercase SHA-256 of UTF-8
 JSON with sorted keys, no whitespace, literal Unicode and no NaN. The first
 previous hash is 64 zeroes. Both formats hash records the same way. The signed
-statement is canonical JSON of
-`{"format": ..., "head": {"event_count": ..., "head_hash": ...},
-"public_key": {"algorithm": ..., "key_id": ..., "raw_base64": ...,
-"fingerprint_sha256": ...}}`. The format is part of that statement, so an
+statement is canonical JSON of the object below.
+
+```text
+{"format": ..., "head": {"event_count": ..., "head_hash": ...},
+ "public_key": {"algorithm": ..., "key_id": ..., "raw_base64": ...,
+ "fingerprint_sha256": ...}}
+```
+
+The format is part of that statement, so an
 export relabelled as the other format fails its signature
 (`HEAD_SIGNATURE_INVALID`). The detached Ed25519 envelope carries version
 `1`, algorithm `Ed25519`, key ID and base64 signature. The fingerprint is
@@ -89,7 +96,7 @@ response is unchanged.
 
 The reader is `sdk/python/nc25ol_reader.py`. It imports neither the engine nor
 its secrets. To verify a saved JSON export, pin the expected fingerprint from
-an independently authenticated operator channel and run:
+an independently authenticated operator channel and run this command.
 
 ```text
 python sdk/python/nc25ol_reader.py observer-export.json --expect-fingerprint <64-hex-fingerprint>
@@ -104,7 +111,7 @@ record with the same `subject_ref` (`RECORD_COMMIT_WITHOUT_AUTHORIZATION`). The
 exporter always projects the permit issue before its committed execution, so
 every export it produces satisfies this; the check is a necessary condition, and
 a key holder who rewrites the projection consistently passes it. Governance
-records take no part in this check: their `subject_ref` names a grant or a
+records take no part in this check, since their `subject_ref` names a grant or a
 declaration, not an intent, even where the identifiers happen to be equal.
 
 `subject_ref` is the connector-chosen `intent_id` in every decision record
@@ -114,7 +121,7 @@ identifiers to be unique across idempotency keys. In a v2 governance record,
 `subject_ref` is the revoked `grant_id` or the superseded `declaration_id`, so a
 v2 export makes grant identifiers public, together with the number of revoked
 grants and the time and chain position of each revocation. The registry
-minimization rule applies to the export as well: an `intent_id`, a `grant_id`
+minimization rule applies to the export as well, so an `intent_id`, a `grant_id`
 or a `declaration_id` must not carry personal data, customer or payee
 identifiers, or anything else the deployment would not publish, and a deployment
 that places several subjects behind one connector publishes all of their
@@ -124,9 +131,10 @@ dispositions, and the revocations of all of their grants, through one export.
 
 The exporter rebuilds the projected chain from genesis every time and neither
 format has pagination, so the export of an honestly appended ledger extends every
-earlier export of the same key and format: its first `event_count` events are the
-earlier events, and its chain passes through the earlier head. A reader who keeps
-an earlier export can check this:
+earlier export of the same key and format. Its first events, as many as the
+earlier export's `event_count`, are the earlier events, and its chain passes
+through the earlier head. A reader who keeps
+an earlier export can check this with the command below.
 
 ```text
 python sdk/python/nc25ol_reader.py observer-export.json --expect-fingerprint <64-hex-fingerprint> --previous earlier-export.json
@@ -135,9 +143,10 @@ python sdk/python/nc25ol_reader.py observer-export.json --expect-fingerprint <64
 The Python function is `verify_extension(previous, current,
 expected_fingerprint=...)`. Both exports must verify under the pinned key and
 carry the same format. A v1 export compared with a v2 export, in either order, is
-refused with `EXTENSION_FORMAT_MISMATCH`: once a governance event exists the two
-formats chain different record sequences, so a comparison across them could not
-tell a format change from a fork. A retained v1 export can therefore be compared
+refused with `EXTENSION_FORMAT_MISMATCH`, because once the ledger holds a grant
+revocation or a supersession, which only v2 records, the two formats chain different
+record sequences, so a comparison across them could not tell a format change from a
+fork. A retained v1 export can therefore be compared
 only with later v1 exports, which the current exporter no longer produces; a
 reader moving to v2 retains a v2 export as the new reference, and a rollback
 before that export is not visible against it. A later export with fewer events is
@@ -146,19 +155,22 @@ through the earlier head with `EXTENSION_FORKS_PREVIOUS`.
 
 A retained export is therefore an independent record against which a rolled
 back or forked private ledger becomes visible, including a genuine older
-snapshot restored before a cold start, which the engine itself cannot detect
-(README, persisted state). The protection is partial. It covers only projected
-events. In v2 these include grant revocations: a cold-start rollback that removes
+snapshot restored before a cold start, which the engine cannot detect in
+demonstration mode, and which working mode refuses unless both stores are rolled
+back or a holder of the state MAC key stores the older bundle as a pending update
+(README, Boundary of the claim). The protection is partial. It covers only projected
+events. In v2 these include grant revocations, so a cold-start rollback that removes
 only an `AUTHORITY_REVOKED` event, and so re-enables the revoked grant, is visible
 against any retained v2 export that contains the revocation, as
 `EXTENSION_SHORTER_THAN_PREVIOUS` while the rolled-back ledger has fewer projected
 events and as `EXTENSION_FORKS_PREVIOUS` once it has as many. Between v1 exports
 the same rollback stays invisible, because v1 projects no revocation. Grants,
-activation and failed or aborted executions are projected by neither format, so a
-rollback that removes only such events is not visible here. A permit signing-key
+activation, event key rotations, failed or aborted executions and refused execution
+reports are projected by neither format, so a rollback that removes only such events
+is not visible here. A permit signing-key
 revocation appends no ledger event at all, so neither format can show it, and a
 cold-start rollback that loses only a signing-key revocation stays invisible to
-this comparison. Its window is bounded by the permit lifetime:
+this comparison. Its window is bounded by the permit lifetime, because
 the active key cannot be revoked, so every permit signed under a revoked key was
 issued before the revocation and expires at most one permit lifetime after it,
 and the engine caps that lifetime at 900 seconds (`permit_ttl_seconds`, default
@@ -173,19 +185,19 @@ projected events up to its declared head. It does **not** prove completeness
 against the private ledger, that omitted event types never happened, that
 the operator published every eligible event, or that a named organization
 controls the key. The signed statement of either format also contains no
-connector, profile or declaration identifier: a shared operator key does not
+connector, profile or declaration identifier, so a shared operator key does not
 identify which Ledger instance produced the projection, and a
 `DECLARATION_SUPERSEDED` record names the superseded declaration, not the
 instance. Instance attribution requires an
 independently authenticated mapping from this export to its source instance.
 Such claims require external evidence and key binding. The statement carries no
-time either: an export does not prove when it was made or that it is the latest,
+time either. An export does not prove when it was made or that it is the latest,
 two exports of one key and format can be ordered only by `event_count` and the
 extension check above, and neither format has a validity period or revocation for
 the export key; a compromised key must be withdrawn through the same authenticated
 channel that published its fingerprint.
 
-The five required causal rejection examples use different codes:
+The five required causal rejection examples use the different codes below.
 
 | Change to an otherwise valid export | First refusal code |
 |---|---|
@@ -200,7 +212,7 @@ governance records count toward the event bound. The exporter
 uses the same bounds and refuses `OBSERVER_EXPORT_EVENT_LIMIT` or
 `OBSERVER_EXPORT_BYTE_LIMIT` before returning an export that exceeds them.
 Save the returned object with the canonical serializer so file size agrees
-with the producer check:
+with the producer check.
 
 ```python
 from pathlib import Path

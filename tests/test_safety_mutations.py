@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import sys
+import textwrap
 import threading
 import time
+import unittest
 from collections import UserDict
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +21,7 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
 from nc25_universal_ledger import (  # noqa: E402
     ContractViolation,
+    DeclarationLineage,
     FixedClock,
     HmacDetachedSigner,
     ROLE_OPERATOR,
@@ -52,6 +58,10 @@ EXPECTED_MUTATION_IDS = frozenset(
         "STRUCTURAL_RESERVATION_SERIALIZATION", "REVOCATION_CLOCK_SKEW",
         "REMOVED_STRUCTURAL_METADATA", "UNAUTHORIZED_ACTIVATOR",
         "CUSTODY_ROTATE_SCOPE", "CUSTODY_REVOKE_SCOPE",
+        "REVISION_DURING_LIVE_ESCROW_DRAW", "REVISION_BELOW_CARRIED_ESCROW",
+        "REFUSED_REPORT_RECORD",
+        "PERMIT_PAYLOAD_HASH_UNSEALED", "PERMIT_PAYLOAD_HASH_CONSTANT",
+        "EARLIER_PERMIT_BODY_HASH", "PERMIT_PAYLOAD_HASH_FORM",
     }
 )
 executed_mutations: set[str] = set()
@@ -138,6 +148,52 @@ def ready_engine(
     return engine, bound_grant, bound_intent, evidence
 
 
+def escrow_head() -> tuple[UniversalConnectionLedger, dict, dict]:
+    """A lineage head with one open obligation, 100 in the escrow and 200 of free budget."""
+    from test_contract_regressions import ContractRegressions
+
+    profile, declaration, grant, intent, evidence = fixtures()
+    profile, declaration, grant = ContractRegressions.escrow_documents(
+        SimpleNamespace(profile=profile, declaration=declaration, grant=grant), 400
+    )
+    profile, declaration, grant, intent = bind_fixture(profile, declaration, grant, intent)
+    engine = UniversalConnectionLedger(
+        profile,
+        declaration,
+        signing_key=SIGNING_KEY,
+        clock=clock(),
+        lineage=DeclarationLineage(b"synthetic-lineage-key"),
+        runtime_mode="demonstration")
+    engine.activate(
+        "synthetic-approval-owner",
+        "evidence://synthetic/declaration-activation",
+        actor_scope="nc25.governance",
+    )
+    engine.issue_grant(grant, actor_scope="nc25.governance")
+    opening, opening_evidence = unique_intent(intent, evidence, "escrow-open")
+    opening["action_id"] = "BANK_PAYMENT_POST"
+    allowed = engine.evaluate_intent(opening, opening_evidence, actor_scope="nc25.operator")
+    request = execution_request(engine, allowed, opening)
+    engine.commit_execution(
+        request, actor_scope="nc25.executor", route_permit_hash=request["permit_hash"]
+    )
+    if (engine.structural_remaining, engine.structural_escrow) != (200, 100):
+        raise AssertionError("ESCROW_FIXTURE: the opening action did not hold its escrow")
+    return engine, intent, evidence
+
+
+def close_for_successor(engine: UniversalConnectionLedger, capacity: int) -> dict:
+    """Close the head for the next declaration in its lineage, declared with `capacity`."""
+    successor = copy.deepcopy(engine.declaration)
+    successor["declaration_version"] = "9.0.0"
+    successor["revision"]["revision_index"] += 1
+    successor["revision"]["predecessor_declaration_hash"] = engine.declaration_hash
+    successor["structural_budget"]["capacity"] = capacity
+    return engine.close_for_revision(
+        sha256_hex(successor), actor_scope="nc25.governance", successor_declaration=successor
+    )
+
+
 def unique_intent(intent: dict, evidence: dict, suffix: str) -> tuple[dict, dict]:
     changed_intent = copy.deepcopy(intent)
     changed_evidence = copy.deepcopy(evidence)
@@ -181,6 +237,67 @@ def expect_exception(
         _record_mutation(label, expected_code)
         return
     raise AssertionError(f"{label}: mutation did not fail")
+
+
+def expect_refused_report_test_to_catch_a_missing_record() -> None:
+    """Stop the engine from recording a refused report and require the shipped test to fail on it."""
+    from test_universal_connection import BankingConnectionTests
+
+    marker = "REFUSED_REPORT_APPENDS_ONE_EVENT"
+
+    def run() -> unittest.TestResult:
+        result = unittest.TestResult()
+        BankingConnectionTests("test_a_refused_report_of_a_revoked_permit_is_recorded_once_for_each_outcome").run(result)
+        return result
+
+    baseline = run()
+    if baseline.testsRun != 1 or not baseline.wasSuccessful() or baseline.skipped:
+        raise AssertionError(f"REFUSED_REPORT_RECORD: baseline {baseline}")
+    with patch.object(
+        UniversalConnectionLedger, "_record_refused_report", lambda *_arguments: None
+    ):
+        mutated = run()
+    if mutated.errors or len(mutated.failures) != 1 or marker not in mutated.failures[0][1]:
+        raise AssertionError(
+            f"REFUSED_REPORT_RECORD: mutation was not caught by {marker}: "
+            f"{mutated.failures + mutated.errors}"
+        )
+    _record_mutation("REFUSED_REPORT_RECORD", marker)
+
+
+def expect_permit_body_tests_to_catch(label: str, method: str, old: str, new: str, test: str, marker: str) -> None:
+    """Change one place of an engine method in memory and require the shipped test to fail on its marker."""
+    import nc25_universal_ledger as engine_module
+    from test_contract_regressions import ContractRegressions
+
+    source = Path(engine_module.__file__).read_text(encoding="utf-8")
+    owner = next(
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.ClassDef) and node.name == "UniversalConnectionLedger"
+    )
+    node = next(item for item in owner.body if isinstance(item, ast.FunctionDef) and item.name == method)
+    first = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+    text = textwrap.dedent("".join(source.splitlines(keepends=True)[first - 1:node.end_lineno]))
+    if text.count(old) != 1:
+        raise AssertionError(f"{label}: the changed place occurs {text.count(old)} times in {method}")
+    mutated: dict = {}
+    exec(compile(text.replace(old, new), f"<{label}>", "exec"), vars(engine_module), mutated)
+
+    def run() -> unittest.TestResult:
+        result = unittest.TestResult()
+        ContractRegressions(test).run(result)
+        return result
+
+    baseline = run()
+    if baseline.testsRun != 1 or not baseline.wasSuccessful() or baseline.skipped:
+        raise AssertionError(f"{label}: baseline {baseline.failures + baseline.errors}")
+    with patch.object(UniversalConnectionLedger, method, mutated[method]):
+        changed = run()
+    if changed.errors or len(changed.failures) != 1 or marker not in changed.failures[0][1]:
+        raise AssertionError(
+            f"{label}: mutation was not caught by {marker}: {changed.failures + changed.errors}"
+        )
+    _record_mutation(label, marker)
 
 
 def expect_result(
@@ -665,6 +782,29 @@ def main() -> None:
         lambda: engine.revoke_permit_key("reference-hmac"),
     )
 
+    # A revision must not strand the escrow of open obligations. The same head closes
+    # once the successor covers the escrow and no exit is live.
+    engine, _, _ = escrow_head()
+    expect_exception(
+        "REVISION_BELOW_CARRIED_ESCROW",
+        "REVISION_ESCROW_NOT_COVERED",
+        lambda: close_for_successor(engine, 99),
+    )
+    if close_for_successor(engine, 100)["carried_escrow"] != 100:
+        raise AssertionError("REVISION_BELOW_CARRIED_ESCROW: a covering successor lost escrow")
+
+    engine, base_intent, base_evidence = escrow_head()
+    leaving, leaving_evidence = unique_intent(base_intent, base_evidence, "escrow-exit")
+    leaving["action_id"] = "BANK_PAYMENT_RETURN"
+    allowed = engine.evaluate_intent(leaving, leaving_evidence, actor_scope="nc25.operator")
+    if allowed["disposition"] != "ALLOW":
+        raise AssertionError("ESCROW_FIXTURE: the exit was not admitted")
+    expect_exception(
+        "REVISION_DURING_LIVE_ESCROW_DRAW",
+        "REVISION_ESCROW_IN_FLIGHT",
+        lambda: close_for_successor(engine, 400),
+    )
+
     engine, _, changed_intent, bundle = ready_engine()
     allowed = engine.evaluate_intent(changed_intent, bundle, actor_scope="nc25.operator")
     changed_request = execution_request(engine, allowed, changed_intent)
@@ -1040,6 +1180,22 @@ def main() -> None:
         "STRUCTURAL_RESERVATION_SERIALIZATION",
         "IN_PROCESS_RESERVATION_SERIALIZED",
     )
+    expect_refused_report_test_to_catch_a_missing_record()
+
+    sealed = '"payload_hash": intent["payload_hash"].upper(),'
+    for label, method, old, new, test, marker in (
+        ("PERMIT_PAYLOAD_HASH_UNSEALED", "evaluate_intent", sealed, "",
+         "test_a_permit_seals_the_payload_hash_of_its_own_intent", "PERMIT_SEALS_THE_INTENTS_PAYLOAD_HASH"),
+        ("PERMIT_PAYLOAD_HASH_CONSTANT", "evaluate_intent", sealed, '"payload_hash": "0" * 64,',
+         "test_a_permit_seals_the_payload_hash_of_its_own_intent", "PERMIT_SEALS_THE_INTENTS_PAYLOAD_HASH"),
+        ("EARLIER_PERMIT_BODY_HASH", "_check_stored_permit_body",
+         "if sha256_hex(body) != permit_hash:", "if not earlier and sha256_hex(body) != permit_hash:",
+         "test_a_payload_hash_removed_from_a_stored_permit_is_refused", "PAYLOAD_HASH_REMOVED_IS_REFUSED"),
+        ("PERMIT_PAYLOAD_HASH_FORM", "_check_stored_permit_body",
+         '_require_sha256(body["payload_hash"], "STATE_SHAPE")', "pass",
+         "test_a_stored_payload_hash_that_is_no_hash_is_refused", "STORED_PAYLOAD_HASH_FORM_IS_CHECKED"),
+    ):
+        expect_permit_body_tests_to_catch(label, method, old, new, test, marker)
     # The local secret-name guard must reject secret-shaped keys at each
     # free-form trust boundary, including mappings nested inside lists. Exact
     # error and path checks prove that the guard itself rejected the injected

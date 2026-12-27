@@ -1,0 +1,384 @@
+{
+  "profile": {
+    "schema_version": "1.0.0",
+    "profile_id": "wire.transfer.reference.v1",
+    "profile_version": "1.0.0",
+    "created_at": "2026-12-20T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "domain": {
+      "domain_name": "Outgoing wire transfer reference profile",
+      "description": "A reference mapping for releasing one approved outgoing wire to a payment rail. A real bank must narrow and approve the declaration with its own identifiers, limits and evidence."
+    },
+    "action_alphabet": [
+      {
+        "action_id": "WIRE_TRANSFER_RELEASE",
+        "description": "Release one approved outgoing wire to the declared payment rail.",
+        "effect_class_id": "OUTGOING_WIRE_MUTATION",
+        "structural_cost": 100,
+        "required_resource_ids": [
+          "money_minor_units"
+        ]
+      },
+      {
+        "action_id": "NO_EFFECT_FALLBACK",
+        "description": "Record a non-mutating fallback outcome without contacting a downstream system.",
+        "effect_class_id": "NO_EFFECT",
+        "structural_cost": 0,
+        "required_resource_ids": []
+      }
+    ],
+    "effect_classes": [
+      {
+        "effect_class_id": "OUTGOING_WIRE_MUTATION",
+        "description": "An outgoing transfer the declared payment rail has released.",
+        "mutates_external_state": true
+      },
+      {
+        "effect_class_id": "NO_EFFECT",
+        "description": "No downstream call and no external state mutation.",
+        "mutates_external_state": false
+      }
+    ],
+    "resource_catalog": [
+      {
+        "resource_id": "money_minor_units",
+        "unit": "ISO-4217 minor currency units",
+        "claim_rule": "POSITIVE_IF_EFFECTFUL",
+        "reservation_required": true
+      }
+    ],
+    "controls": {
+      "required_prerequisite_ids": [
+        "ACCOUNT_ACTIVE",
+        "KYC_VERIFIED",
+        "SANCTIONS_CLEAR"
+      ],
+      "hard_block_flag_ids": [
+        "ACCOUNT_FROZEN",
+        "OUT_OF_SCOPE",
+        "SANCTIONS_HIT"
+      ],
+      "manual_review_flag_ids": [
+        "IDENTITY_UNCERTAIN",
+        "RULE_CONFLICT"
+      ],
+      "safe_fallback_action_id": "NO_EFFECT_FALLBACK"
+    },
+    "evidence_requirements": [
+      {
+        "requirement_id": "WIRE_TRANSFER_EVIDENCE",
+        "applies_to_action_ids": [
+          "WIRE_TRANSFER_RELEASE"
+        ],
+        "required_evidence_types": [
+          "ACCOUNT_STATUS",
+          "KYC_STATUS",
+          "PAYMENT_INSTRUCTION",
+          "SANCTIONS_STATUS"
+        ]
+      },
+      {
+        "requirement_id": "WIRE_FALLBACK_EVIDENCE",
+        "applies_to_action_ids": [
+          "NO_EFFECT_FALLBACK"
+        ],
+        "required_evidence_types": [
+          "DECLARATION_BINDING"
+        ]
+      }
+    ],
+    "mapping_witness": {
+      "witness_id": "wire-transfer-reference-witness-v1",
+      "method": "The payment-post action of the banking reference profile is narrowed to one outgoing wire. Its controls and its amount resource are kept, and the payment instruction joins the evidence.",
+      "evidence_refs": [
+        {
+          "evidence_type": "REFERENCE_PROFILE_DESIGN",
+          "ref": "profiles/banking/bank-profile.json",
+          "sha256": "A78D57D3FE2020845E55E4351DB51AA0114E703AFE297AF5D0C9DA63761DE4D1"
+        }
+      ],
+      "covered_action_ids": [
+        "WIRE_TRANSFER_RELEASE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "covered_effect_class_ids": [
+        "OUTGOING_WIRE_MUTATION",
+        "NO_EFFECT"
+      ],
+      "witness_hash": "4E4627BE07AFAF7844820CAD0F5A43AD1C8E0900F9D532A15B36BA6B6CAC060F"
+    },
+    "roles": {
+      "governance_scope": "nc25.governance",
+      "operator_scope": "nc25.operator",
+      "executor_scope": "nc25.executor",
+      "architect_scope": "nc25.architect",
+      "observer_projection_fields": [
+        "channel",
+        "message_code",
+        "event_time",
+        "subject_ref"
+      ],
+      "forbidden_operator_fields": [
+        "admissibility_score",
+        "architect_trace",
+        "boundary_geometry",
+        "gate_margin",
+        "gate_statistics",
+        "reason_vector",
+        "selector_score",
+        "sub_verdicts",
+        "threshold_vector"
+      ]
+    },
+    "failure_posture": {
+      "missing_required_data": "REFUSAL",
+      "ambiguity": "MANUAL_REVIEW"
+    },
+    "change_control": {
+      "material_fields_require_new_version": true,
+      "live_gate_override_allowed": false
+    },
+    "registry_policy": {
+      "mode": "HASH_ONLY",
+      "forbidden_fields": [
+        "architect_trace",
+        "control_plane_configuration",
+        "gate_geometry",
+        "personal_data",
+        "raw_evidence",
+        "raw_intent",
+        "reason_vector",
+        "reusable_credentials",
+        "sub_verdicts"
+      ]
+    }
+  },
+  "declaration": {
+    "schema_version": "1.0.0",
+    "declaration_id": "wire.transfer.reference.connection",
+    "declaration_version": "1.0.0",
+    "created_at": "2026-12-20T00:00:00Z",
+    "effective_from": "2026-12-20T00:00:00Z",
+    "expires_at": "2027-12-20T00:00:00Z",
+    "core_anchor": {
+      "file_name": "NC25_v3_0_patched_v4.tex",
+      "core_version": "3.0",
+      "doi": "10.17605/OSF.IO/69XJV",
+      "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
+    },
+    "profile_binding": {
+      "profile_id": "wire.transfer.reference.v1",
+      "profile_version": "1.0.0",
+      "profile_hash": "E345F40CC1B2044904821189E75D154CDA0EAB592D86192455E93189136EB127"
+    },
+    "connector": {
+      "connector_id": "wire-transfer-gateway"
+    },
+    "instance_scope": {
+      "action_ids": [
+        "WIRE_TRANSFER_RELEASE",
+        "NO_EFFECT_FALLBACK"
+      ],
+      "effect_class_ids": [
+        "OUTGOING_WIRE_MUTATION",
+        "NO_EFFECT"
+      ],
+      "target_system_ids": [
+        "simulated-payment-rail",
+        "local-fallback"
+      ],
+      "action_target_bindings": {
+        "WIRE_TRANSFER_RELEASE": [
+          "simulated-payment-rail"
+        ],
+        "NO_EFFECT_FALLBACK": [
+          "local-fallback"
+        ]
+      },
+      "scope_constraints": {
+        "product": [
+          "outgoing-wire"
+        ],
+        "region": [
+          "GB"
+        ],
+        "currency": [
+          "GBP"
+        ]
+      }
+    },
+    "structural_budget": {
+      "capacity": 10000
+    },
+    "revision": {
+      "revision_index": 0,
+      "predecessor_declaration_hash": null,
+      "revision_budget": 3
+    },
+    "resource_limits": [
+      {
+        "resource_id": "money_minor_units",
+        "max_per_intent": 50000,
+        "max_committed_per_window": 250000,
+        "window_seconds": 86400
+      }
+    ],
+    "governance": {
+      "approval_owner_id": "wire-transfer-approval-owner",
+      "authority_issuer_id": "wire-transfer-authority-issuer",
+      "revision_authority_ids": [
+        "wire-transfer-revision-board"
+      ],
+      "no_live_gate_override": true
+    },
+    "interfaces": {
+      "off_limits_system_ids": [
+        "production-core-ledger",
+        "architect-private-store"
+      ]
+    },
+    "mapping_witness_binding": {
+      "witness_id": "wire-transfer-reference-witness-v1",
+      "witness_hash": "4E4627BE07AFAF7844820CAD0F5A43AD1C8E0900F9D532A15B36BA6B6CAC060F"
+    }
+  },
+  "grants": [
+    {
+      "message_type": "authority_grant",
+      "grant_id": "wire-grant-G1",
+      "subject_id": "wire-transfer-requester",
+      "connector_id": "wire-transfer-gateway",
+      "binding": {
+        "profile_id": "wire.transfer.reference.v1",
+        "profile_version": "1.0.0",
+        "profile_hash": "E345F40CC1B2044904821189E75D154CDA0EAB592D86192455E93189136EB127",
+        "declaration_id": "wire.transfer.reference.connection",
+        "declaration_version": "1.0.0",
+        "declaration_hash": "CBBFD5281B718D9F439373987B3BE29C51D15F4D4594D7ECCE822C83BFC3C7F9"
+      },
+      "permitted_action_ids": [
+        "WIRE_TRANSFER_RELEASE"
+      ],
+      "target_system_ids": [
+        "simulated-payment-rail"
+      ],
+      "valid_from": "2026-12-20T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z",
+      "issued_by": "wire-transfer-authority-issuer",
+      "approval_evidence_ref": "evidence://synthetic/wire-transfer/grant"
+    },
+    {
+      "message_type": "authority_grant",
+      "grant_id": "wire-grant-G2",
+      "subject_id": "wire-transfer-requester",
+      "connector_id": "wire-transfer-gateway",
+      "binding": {
+        "profile_id": "wire.transfer.reference.v1",
+        "profile_version": "1.0.0",
+        "profile_hash": "E345F40CC1B2044904821189E75D154CDA0EAB592D86192455E93189136EB127",
+        "declaration_id": "wire.transfer.reference.connection",
+        "declaration_version": "1.0.0",
+        "declaration_hash": "CBBFD5281B718D9F439373987B3BE29C51D15F4D4594D7ECCE822C83BFC3C7F9"
+      },
+      "permitted_action_ids": [
+        "WIRE_TRANSFER_RELEASE"
+      ],
+      "target_system_ids": [
+        "simulated-payment-rail"
+      ],
+      "valid_from": "2026-12-20T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z",
+      "issued_by": "wire-transfer-authority-issuer",
+      "approval_evidence_ref": "evidence://synthetic/wire-transfer/grant"
+    }
+  ],
+  "instruction": {
+    "instruction_id": "E2E-WIRE-T1",
+    "account": "DEBTOR-ACCOUNT-1",
+    "account_version": 1,
+    "amount_minor": 12500,
+    "currency": "GBP",
+    "beneficiary": "SYNTHETIC-BENEFICIARY-1"
+  },
+  "intent": {
+    "message_type": "intent",
+    "intent_id": "wire-intent-T1",
+    "idempotency_key": "wire-key-T1",
+    "connector_id": "wire-transfer-gateway",
+    "requester_id": "wire-transfer-requester",
+    "authority_grant_id": "wire-grant-G1",
+    "binding": {
+      "profile_id": "wire.transfer.reference.v1",
+      "profile_version": "1.0.0",
+      "profile_hash": "E345F40CC1B2044904821189E75D154CDA0EAB592D86192455E93189136EB127",
+      "declaration_id": "wire.transfer.reference.connection",
+      "declaration_version": "1.0.0",
+      "declaration_hash": "CBBFD5281B718D9F439373987B3BE29C51D15F4D4594D7ECCE822C83BFC3C7F9"
+    },
+    "action_id": "WIRE_TRANSFER_RELEASE",
+    "target_system_id": "simulated-payment-rail",
+    "scope": {
+      "product": "outgoing-wire",
+      "region": "GB",
+      "currency": "GBP"
+    },
+    "resource_claims": {
+      "money_minor_units": 12500
+    },
+    "received_at": "2026-12-21T10:00:00Z",
+    "payload_hash": "0A4D739CA6340E166327B89190D368182B5AF81E28ED4A4DCC0FF56E02B490A0",
+    "history_summary_hash": "6A260293B72E82D195B6EA95A497E46EA4BC39585668D433606B871889C506D2",
+    "state_anchor_hash": "643A06B1F72F264A1E487CAB69F03A3CA947A14435A2B230FE6EB0F8BF5D7F16",
+    "prerequisite_results": {
+      "ACCOUNT_ACTIVE": true,
+      "KYC_VERIFIED": true,
+      "SANCTIONS_CLEAR": true
+    },
+    "hard_block_flags": {
+      "ACCOUNT_FROZEN": false,
+      "OUT_OF_SCOPE": false,
+      "SANCTIONS_HIT": false
+    },
+    "manual_review_flags": {
+      "IDENTITY_UNCERTAIN": false,
+      "RULE_CONFLICT": false
+    },
+    "ambiguity_flags": []
+  },
+  "evidence": {
+    "message_type": "evidence_bundle",
+    "intent_id": "wire-intent-T1",
+    "collected_at": "2026-12-21T10:00:00Z",
+    "items": [
+      {
+        "evidence_type": "ACCOUNT_STATUS",
+        "ref": "evidence://synthetic/wire-transfer/account-status",
+        "sha256": "2969FF28E93A5445B49DF87978CE82AB9E2FCA2EC8782F71D2FF81442A229D92",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "KYC_STATUS",
+        "ref": "evidence://synthetic/wire-transfer/kyc-status",
+        "sha256": "A50EBA677A8E712567B41CA487EC2A9E0699E6C87808F3B73EE14F6BCA779417",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "PAYMENT_INSTRUCTION",
+        "ref": "evidence://synthetic/wire-transfer/payment-instruction",
+        "sha256": "0A4D739CA6340E166327B89190D368182B5AF81E28ED4A4DCC0FF56E02B490A0",
+        "status": "VALID"
+      },
+      {
+        "evidence_type": "SANCTIONS_STATUS",
+        "ref": "evidence://synthetic/wire-transfer/sanctions-status",
+        "sha256": "1850ED185B195469A7393F648E0B560C3A1076E764B8F14362AC50A8E28AE9E4",
+        "status": "VALID"
+      }
+    ]
+  }
+}

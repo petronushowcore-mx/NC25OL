@@ -1,0 +1,17 @@
+{
+  "environment": {
+    "python": "3.14.4",
+    "packages": {},
+    "external": {}
+  },
+  "build": "python -B reproduce.py --input reproduce-input.json",
+  "entries": [
+    {
+      "command": ["{python}", "-B", "reproduce.py", "--input", "{input}"],
+      "input": "reproduce-input.json",
+      "error_code": 2,
+      "error_class": "REPRO_INPUT_ERROR",
+      "timeout_seconds": 30
+    }
+  ]
+}

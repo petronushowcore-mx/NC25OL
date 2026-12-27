@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import binascii
 import hashlib
 import json
 import re
@@ -84,7 +83,8 @@ def _canonical(value: Any) -> bytes:
             value, sort_keys=True, separators=(",", ":"),
             ensure_ascii=False, allow_nan=False,
         ).encode("utf-8")
-    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
+    except UnicodeEncodeError as exc:
+        # Half of a surrogate pair, which JSON can escape. The checks before let nothing else through that fails here.
         raise ReaderError("CANONICAL_JSON_INVALID") from exc
 
 
@@ -115,7 +115,7 @@ def _key(value: Any, expected_fingerprint: str | None) -> tuple[dict[str, Any], 
     _hex(key["fingerprint_sha256"], "KEY_FINGERPRINT_INVALID")
     try:
         raw = base64.b64decode(key["raw_base64"], validate=True)
-    except (TypeError, ValueError, binascii.Error) as exc:
+    except (TypeError, ValueError) as exc:
         raise ReaderError("PUBLIC_KEY_BYTES_INVALID") from exc
     if len(raw) != 32:
         raise ReaderError("PUBLIC_KEY_BYTES_INVALID")
@@ -167,7 +167,7 @@ def verify_export(
             event, {"index", "previous_hash", "record", "event_hash"},
             "EVENT_FIELDS_INVALID",
         )
-        if type(item["index"]) is not int or item["index"] < 0:
+        if type(item["index"]) is not int:
             raise ReaderError("EVENT_INDEX_INVALID")
         indexes.append(item["index"])
     if indexes != list(range(count)):
@@ -204,21 +204,20 @@ def verify_export(
         raise ReaderError("SIGNATURE_IDENTITY_INVALID")
     try:
         signature = base64.b64decode(envelope["signature"], validate=True)
-    except (TypeError, ValueError, binascii.Error) as exc:
+    except (TypeError, ValueError) as exc:
         raise ReaderError("SIGNATURE_BYTES_INVALID") from exc
-    if len(signature) != 64:
+    # The last character carries bits the decoder drops, so the text is held to the one spelling its bytes have.
+    if len(signature) != 64 or base64.b64encode(signature).decode("ascii") != envelope["signature"]:
         raise ReaderError("SIGNATURE_BYTES_INVALID")
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError as exc:
         raise ReaderError("CRYPTO_UNAVAILABLE") from exc
-    statement = {"format": export_format, "head": head, "public_key": key}
+    statement = _canonical({"format": export_format, "head": head, "public_key": key})
     try:
-        Ed25519PublicKey.from_public_bytes(raw_key).verify(
-            signature, _canonical(statement)
-        )
-    except (InvalidSignature, ValueError) as exc:
+        Ed25519PublicKey.from_public_bytes(raw_key).verify(signature, statement)
+    except InvalidSignature as exc:
         raise ReaderError("HEAD_SIGNATURE_INVALID") from exc
     _require_authorized_commits(events)
     result = {
@@ -261,8 +260,6 @@ def _require_authorized_commits(events: list[dict[str, Any]]) -> None:
     committed: Counter[str] = Counter()
     for event in events:
         record = event["record"]
-        if record["channel"] == GOVERNANCE_CHANNEL:
-            continue
         subject = record["subject_ref"]
         if record["message_code"] == "EXECUTION_AUTHORIZED":
             authorized[subject] += 1
@@ -285,12 +282,13 @@ def verify_extension(
     ledger becomes visible, provided the divergence touches a projected event.
     Format v2 projects grant revocations, so a rollback that removes one is
     visible between two v2 exports. Ledger events neither format projects (grants,
-    activation, failed or aborted executions) are not covered, nor are permit
-    signing-key revocations, which append no ledger event: a rollback that only
-    removes them is invisible here. Both exports must verify under the same pinned
+    activation, event key rotations, failed or aborted executions, refused execution
+    reports) are not covered, nor are permit signing-key revocations, which append no
+    ledger event: a rollback that only removes them is invisible here. Both exports
+    must verify under the same pinned
     key and carry the same format: the two formats chain different record
-    sequences once a governance event exists, so a comparison across them could
-    not tell a format change from a fork.
+    sequences once the ledger holds a grant revocation or a supersession, which only
+    v2 projects, so a comparison across them could not tell a format change from a fork.
     """
     if expected_fingerprint is None:
         raise ReaderError("EXPECTED_FINGERPRINT_INVALID")
@@ -342,10 +340,7 @@ def read_extension(
 
 
 def _load_export(path: str | Path) -> Any:
-    source = Path(path)
-    if source.stat().st_size > MAX_EXPORT_BYTES:
-        raise ReaderError("EXPORT_TOO_LARGE")
-    with source.open("rb") as stream:
+    with Path(path).open("rb") as stream:
         raw = stream.read(MAX_EXPORT_BYTES + 1)
     if len(raw) > MAX_EXPORT_BYTES:
         raise ReaderError("EXPORT_TOO_LARGE")
@@ -357,7 +352,7 @@ def _load_export(path: str | Path) -> Any:
         )
     except ReaderError:
         raise
-    except (UnicodeError, ValueError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ReaderError("JSON_INVALID") from exc
     return value
 

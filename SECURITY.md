@@ -15,8 +15,10 @@ The witness protocol does authenticate signed requests and pinned responses;
 it does not authenticate application roles or judge admissibility. Production
 identity, TLS termination, key custody, independent storage administration and
 backup/restore authority remain deployment responsibilities. See STATE-WITNESS.md
-and README "Boundary of the claim". The outbox admission binding is not a MAC
-on all outbox state or a seal over downstream receipts.
+and README "Boundary of the claim". Every outbox row carries a MAC under a key the
+engine derives for the outbox. The MAC shows that a holder of the engine key formed
+the content of the row, and not who stored it last. It therefore does not detect a row
+restored to an earlier copy of its own, and it is no seal over a downstream receipt.
 
 Reports about failure of the shipped witness authentication, freshness, CAS,
 recovery or local rollback checks are in scope under their stated trust model.
@@ -25,7 +27,7 @@ rolling back the independent witness with local state, or compromising an
 unshipped production identity/transport layer must state that prerequisite;
 they do not demonstrate failure within the reference guarantee.
 
-In scope: any input, ordering, or state under which a declared fail-closed
+In scope are any input, ordering, or state under which a declared fail-closed
 surface fails open; any path to a committed effect outside the granted action,
 target, effect class, or scope; any single permit yielding two debits; any
 recovery of gate geometry, sub-verdicts, or the authorization stage from the
@@ -47,11 +49,11 @@ preferred.
 
 Every shipped file except the manifest itself is bound by SHA-256 in
 `PACKAGE-MANIFEST.json`; the manifest is excluded because it cannot carry its
-own hash. What holds the manifest is the verifier rather than a second hash:
-its coverage check compares the declared set against the files actually
+own hash. What holds the manifest is the verifier rather than a second hash.
+Its coverage check compares the declared set against the files actually
 present, so a file added, removed, or renamed without updating the manifest is
 reported. Three root-level directories are outside both the manifest and this
-check: the repository directory `.git/` and the virtual-environment directories
+check, namely the repository directory `.git/` and the virtual-environment directories
 `.venv/` and `venv/` that README names, so a file added inside one of them is
 not reported. Outside the package, the manifest is held by the revision it was
 committed in. The

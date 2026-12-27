@@ -56,6 +56,12 @@ jobs:
       - name: Break independent reader JSON refusals
         run: python -B tests/mutate_reader_json.py
 
+      - name: Check how the package opens SQLite files
+        run: python -B tests/test_sqlite_connection_hygiene.py
+
+      - name: Break the check of SQLite connections
+        run: python -B tests/mutate_sqlite_hygiene.py
+
       - name: Check local Spectrum observations
         run: python -B -m unittest discover -s examples/spectrum_observation -p "test_*.py" -v
 
@@ -68,5 +74,91 @@ jobs:
       - name: Run Spectrum source-release mutations
         run: python -B examples/spectrum_release/mutate_spectrum_release.py --scratch "${{ runner.temp }}"
 
+      - name: Check the weights-propose profile
+        run: python -B -m unittest discover -s profiles/weights-propose -p "test_*.py" -v
+
+      - name: Run weights-propose source mutations
+        run: python -B profiles/weights-propose/mutate_weights_propose.py --scratch "${{ runner.temp }}"
+
+      # The report goes to a new temporary directory, so the package stays as its manifest lists it.
+      - name: Reproduce the Lineage scenarios
+        working-directory: profiles/lineage
+        run: python -B reproduce.py --input reproduce-input.json
+
+      - name: Check each rule of the Lineage journal and of its runner adapter
+        working-directory: profiles/lineage
+        run: python -B -m unittest test_lineage test_runner_readiness
+
+      # The Lineage profile runs on this tree's SDK, which it checks against PACKAGE-MANIFEST.json before
+      # importing it, and on the Coura connector at the commit its dependency pins name. The clone keeps the
+      # file's bytes as committed, since the profile checks their digest. Each scenario runs in a working
+      # directory of its own.
+      - name: Fetch the Coura connector the Lineage profile pins
+        shell: bash
+        run: |
+          commit=$(python -c "import json; print(json.load(open('profiles/lineage/ledger_profile/dependency-pins.json'))['coura']['commit'])")
+          git -c core.autocrlf=false clone --quiet --no-checkout https://github.com/petronushowcore-mx/notification-courier.git "${{ runner.temp }}/lineage-deps/coura"
+          git -C "${{ runner.temp }}/lineage-deps/coura" -c core.autocrlf=false -c advice.detachedHead=false checkout --quiet --detach "$commit"
+
+      - name: Check the Lineage profile
+        working-directory: profiles/lineage
+        run: python -B ledger_profile/test_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-profile"
+
+      - name: Check the Lineage profile in demonstration mode
+        working-directory: profiles/lineage
+        run: python -B ledger_profile/test_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-profile-demonstration" --demonstration
+
+      - name: Check the Lineage profile switch
+        working-directory: profiles/lineage
+        run: python -B ledger_profile/test_switch_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-switch"
+
+      - name: Check each rule of the Lineage profile
+        working-directory: profiles/lineage
+        run: python -B ledger_profile/test_profile_checks.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-checks"
+
+      # Bash stops at the first failing command on every runner, so a failing working mode is not hidden
+      # behind a passing demonstration mode.
+      - name: Check the Lineage profile's execution read
+        working-directory: profiles/lineage
+        shell: bash
+        run: |
+          python -B ledger_profile/test_execution_read.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-read"
+          python -B ledger_profile/test_execution_read.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-read-demonstration" --demonstration
+
       - name: Build the source bundle and verify it is manifest-bound
         run: python -B tools/build_review_bundle.py --output "${{ runner.temp }}/review-bundle.md"
+
+  # The Rust reader of the event chain, held to the vectors the Python reference writes.
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install pinned dependencies
+        run: python -m pip install --require-hashes -r requirements-lock.txt
+
+      - name: Check that the vectors are what the reference writes
+        run: python -B rust/nc25ol-verify/vectors/export_vectors.py --check
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Test the Rust reader
+        working-directory: rust/nc25ol-verify
+        run: cargo +1.100.1 test --offline --locked
+
+      # The checker of the wire example gives the chain of a real run to the built reader, which checks the
+      # signatures. The line is matched whole, so a verifier that gave no answer does not pass.
+      - name: Check the signatures of a wire run with the Rust reader
+        shell: bash
+        run: |
+          cargo +1.100.1 build --offline --locked --manifest-path rust/nc25ol-verify/Cargo.toml --target-dir "${{ runner.temp }}/reader"
+          python -B examples/wire_transfer/scenario.py --mode B --point W3 --output "${{ runner.temp }}/wire-run"
+          python -B examples/wire_transfer/check_acceptance.py "${{ runner.temp }}/wire-run" --verifier "${{ runner.temp }}/reader/debug/nc25ol-verify" | tee "${{ runner.temp }}/wire-report.txt"
+          grep -qx "AC-12 PASS the hash chains were recomputed and agree, and the verifier accepts the signatures" "${{ runner.temp }}/wire-report.txt"

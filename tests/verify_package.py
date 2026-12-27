@@ -31,10 +31,10 @@ def in_environment_directory(relative: Path) -> bool:
 
 
 EXPECTED_PROFILE_HASH = (
-    "B109FC35B1C409C75CE8711D243CE6253F4109EF1E1259C5ABE506E49F783833"
+    "447BA9ECE035D6FC12597C3DE4A36087D696C235A278D8C48B348B75E1CECC48"
 )
 EXPECTED_DECLARATION_HASH = (
-    "AD7E7A47A2FDA14DE27E80BC53B6E13AF52FD1EE12728E0E8E5A83033046C8C2"
+    "D860E19A224A8EE1D0FE21B0CD5408BE440FCE5CA3B1065F3805A7A96B0FACD7"
 )
 STANDALONE_PACKAGE_CHECK_IDS = frozenset(
     {
@@ -66,7 +66,7 @@ STANDALONE_PACKAGE_CHECK_IDS = frozenset(
         "docx_projection_source_bound", "docx_acceptance_counts_current",
         "docx_core_anchor_current",
         "docx_header_version_matches_title", "package_version_consistency",
-        "citation_metadata_contract", "documentation_licence_coverage",
+        "citation_metadata_contract", "licence_list_coverage",
         "acceptance_report_gate_rows_current",
         "failure_surface_static_ratchet", "package_counter_literals_current",
         "acceptance_report_ratchet_figures_current",
@@ -453,28 +453,85 @@ def docx_header_version_mismatches(sections: dict[str, list[str]]) -> list[str]:
     return problems
 
 
-def documentation_licence_mismatches(root: Path = ROOT) -> list[str]:
-    """Root Markdown documents must be named in the documentation licence list.
+# What "<kind> under <directory>/" covers in LICENSE, by the end of the file name.
+LICENCE_KINDS = {
+    "Markdown documentation": (".md",),
+    "JSON": (".json",),
+    "code": (".py", ".rs"),
+    "vectors": (".json",),
+    "package metadata": (
+        ".gitattributes", ".gitignore", "Cargo.lock", "Cargo.toml", "SHA256SUMS", "requirements-profile.txt",
+    ),
+    "model weights": (".safetensors",),
+}
 
-    This checks that list only; nested code/example documents use the existing
-    directory grants and are outside this check's declared population.
+
+# The licences of LICENSE in the order of its lists. The last two permit no commercial use.
+LICENCES = ("CC-BY-4.0", "MIT", "PolyForm-Noncommercial-1.0.0", "CC-BY-NC-4.0")
+NONCOMMERCIAL = "profiles/weights-propose/"
+
+
+def licence_list_mismatches(root: Path = ROOT) -> list[str]:
+    """The files of the manifest that do not stand in exactly one of the lists of LICENSE, one list for each licence.
+
+    A list names a file by its path, by a directory that holds it, or by its kind under such a
+    directory, and it may hold no words that name none in these ways. A Markdown document at the
+    root stands in the first list, that of the documentation. What the noncommercial profile
+    holds stands in one of the last two, and nothing else does.
+    LICENSE states the terms and stands in no list. Its sentences outside the lists are not read.
     """
-    text = (root / "LICENSE").read_text(encoding="utf-8")
-    documentation = text.split("2. CODE, SCHEMAS, AND MACHINE-READABLE ARTEFACTS", 1)[0]
-    return [
-        path.name for path in sorted(root.glob("*.md"))
-        if path.is_file() and not re.search(
-            r"(?<![A-Za-z0-9_.-])" + re.escape(path.name) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_.-])",
-            documentation,
-        )
+    terms = (root / "LICENSE").read_text(encoding="utf-8")
+    parts = re.findall(r"SPDX-License-Identifier: (\S+)\n\s*\n\s*Applies to: (.+?)\n\s*\n", terms, re.S)
+    if tuple(licence for licence, _ in parts) != LICENCES:
+        return [f"LICENSE holds the lists of {', '.join(licence for licence, _ in parts) or 'no licence'}"]
+    if terms.count("SPDX-License-Identifier") != len(LICENCES):
+        return ["LICENSE names a licence outside its four lists"]
+    lists = [" ".join(paragraph.split()) for _, paragraph in parts]
+    directory, kind = r"((?:[\w.-]+/)+)(?=[,. ]|$)", "|".join(map(re.escape, LICENCE_KINDS))
+    whole_directory = r"(?<![\w./-])(?<! under )" + directory
+    kinds_under = rf"((?:(?:{kind})(?:, | and ))*(?:{kind})) under " + directory
+    # Each grant with its own words, a directory with the kind that is granted there.
+    grants = [
+        [(found, ("",), found) for found in re.findall(whole_directory, text)]
+        + [(found, LICENCE_KINDS[name], f"{name} under {found}")
+           for names, found in re.findall(kinds_under, text) for name in re.split(", | and ", names)]
+        for text in lists
     ]
+    manifest = json.loads((root / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8"))
+    own_names = {
+        path: r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.[\w.-])"
+        for path in sorted({"PACKAGE-MANIFEST.json", *(item["path"] for item in manifest["files"])} - {"LICENSE"})
+    }
+    problems = []
+    for licence, text, granted in zip(LICENCES, lists, grants):
+        for known in (kinds_under, whole_directory, *own_names.values(),
+                      r"\b(?:and|the poster|the specification document)\b|,|\.(?!\S)"):
+            text = re.sub(known, " ", text)
+        idle = [words for found, ends, words in granted
+                if not any(path.startswith(found) and path.endswith(ends) for path in own_names)]
+        problems += [f"{licence}: {words!r} names no shipped file" for words in (" ".join(text.split()), *idle) if words]
+    for path, own_name in own_names.items():
+        named = [
+            re.search(own_name, text) is not None
+            or any(path.startswith(found) and path.endswith(ends) for found, ends, _ in granted)
+            for text, granted in zip(lists, grants)
+        ]
+        if sum(named) != 1:
+            problems.append(f"{path}: named by {sum(named)} lists")
+        elif "/" not in path and path.endswith(".md") and not named[0]:
+            problems.append(f"{path}: a root document outside the documentation list")
+        elif path.startswith(NONCOMMERCIAL) != any(named[2:]):
+            holder = "the noncommercial profile" if path.startswith(NONCOMMERCIAL) else "the Ledger"
+            problems.append(f"{path}: a file of {holder} under {LICENCES[named.index(True)]}")
+    return problems
 
 
 def citation_metadata_mismatches() -> list[str]:
-    """Check the package's citation name and material-specific SPDX licences.
+    """Check the package's citation name and that it refers to LICENSE of its own version.
 
     This is a package metadata contract, not a complete CFF schema validator.
-    CFF 1.2.0 represents several licences as a list of SPDX identifiers.
+    In CFF 1.2.0 a list of SPDX identifiers offers a choice between them, while here each
+    licence covers its own material, so the citation names none.
     """
     import yaml
 
@@ -487,11 +544,9 @@ def citation_metadata_mismatches() -> list[str]:
     problems = []
     if citation.get("title") != "NC25OL - Navigational Cybernetics 2.5 Open Ledger":
         problems.append("citation title differs from the package name")
-    licences = citation.get("license")
-    if not (isinstance(licences, list) and len(licences) == 2
-            and all(isinstance(value, str) for value in licences)
-            and set(licences) == {"MIT", "CC-BY-4.0"}):
-        problems.append("citation licences must list MIT and CC-BY-4.0 separately")
+    terms = f"https://github.com/petronushowcore-mx/NC25OL/blob/v{citation.get('version')}/LICENSE"
+    if "license" in citation or citation.get("license-url") != terms:
+        problems.append("citation must refer to LICENSE of its version and name no licence for the whole package")
     return problems
 
 
@@ -999,6 +1054,16 @@ def _run_checks(
         "examples/task_handoff/test_capsule.py",
         "examples/task_handoff/test_handoff.py",
         "examples/task_handoff/mutate_task_handoff.py",
+        "profiles/wire-transfer/reference-connection.json",
+        "profiles/wire-transfer/build_connection.py",
+        "examples/wire_transfer/README.md",
+        "examples/wire_transfer/check_acceptance.py",
+        "examples/wire_transfer/test_check_acceptance.py",
+        "examples/wire_transfer/executor.py",
+        "examples/wire_transfer/rail.py",
+        "examples/wire_transfer/scenario.py",
+        "examples/wire_transfer/test_wire_reference.py",
+        "examples/wire_transfer/mutate_wire.py",
         "examples/synthetic-connection-declaration.json",
         "examples/synthetic-authority-grant.json",
         "examples/synthetic-intent-allow.json",
@@ -1493,6 +1558,7 @@ def _run_checks(
         "/v1/operator/intents:evaluate:",
         "/v1/executor/permits/{permit_hash}:consume:",
         "/v1/architect/permits/{permit_hash}:",
+        "/v1/architect/executions/{permit_hash}:",
         "/v1/architect/decisions/{request_hash}:",
         "/v1/architect/ledger/head:",
         "/v1/registry/connectors/{connector_id}:",
@@ -1681,7 +1747,7 @@ def _run_checks(
         not citation_metadata_mismatches(), "citation_metadata_contract",
     )
     checks.require(
-        not documentation_licence_mismatches(), "documentation_licence_coverage",
+        not licence_list_mismatches(), "licence_list_coverage",
     )
     checks.require(
         not package_version_mismatches(projection_sections),

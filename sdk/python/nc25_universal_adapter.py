@@ -79,6 +79,7 @@ _NOT_FOUND_CODES = frozenset(
     {
         "CONNECTOR_NOT_FOUND",
         "DECISION_UNKNOWN",
+        "EXECUTION_UNKNOWN",
         "PERMIT_UNKNOWN",
         "AUTHORITY_UNKNOWN",
     }
@@ -88,11 +89,10 @@ _NOT_FOUND_CODES = frozenset(
 class WireError(Exception):
     """An HTTP-level failure carrying a status and a stable error code."""
 
-    def __init__(self, status: int, code: str, message: str = "") -> None:
+    def __init__(self, status: int, code: str, message: str) -> None:
         self.status = status
         self.code = code
-        self.message = message or code
-        super().__init__(f"{status} {code}")
+        self.message = message
 
 
 def _reject_deep_nesting(text: str) -> None:
@@ -162,6 +162,10 @@ def _request_schema(kind: str) -> dict[str, Any]:
     if kind == "activate":
         profile = json.loads((SCHEMA_DIR / "profile.schema.json").read_text(encoding="utf-8"))
         declaration = json.loads((SCHEMA_DIR / "connection-declaration.schema.json").read_text(encoding="utf-8"))
+        for part in (profile, declaration):
+            # The whole names the dialect. A part that names it again would be read by the
+            # library's own class, without the uniqueItems below.
+            part.pop("$schema", None)
         return {
             "$schema": runtime["$schema"],
             "type": "object",
@@ -171,7 +175,7 @@ def _request_schema(kind: str) -> dict[str, Any]:
                 "profile": profile,
                 "declaration": declaration,
                 "activated_by": {"type": "string"},
-                "approval_evidence_ref": {"type": "string"},
+                "approval_evidence_ref": {"type": "string", "minLength": 1, "maxLength": 500},
             },
         }
     raise WireError(503, "SCHEMA_VALIDATION_UNAVAILABLE", "unknown request schema")
@@ -179,31 +183,44 @@ def _request_schema(kind: str) -> dict[str, Any]:
 
 def _schema_error_path(error: Any) -> str:
     parts = list(error.absolute_path)
-    if error.validator == "required" and isinstance(error.instance, dict):
-        missing = next((key for key in error.validator_value if key not in error.instance), None)
-        if missing is not None:
-            parts.append(missing)
-    elif error.validator == "additionalProperties" and isinstance(error.instance, dict):
-        unknown = next((key for key in error.instance if key not in error.schema.get("properties", {})), None)
-        if unknown is not None:
-            parts.append(unknown)
+    # Either keyword fails only on an object, and only for a field that is missing there or unknown.
+    if error.validator == "required":
+        parts.append(next(key for key in error.validator_value if key not in error.instance))
+    elif error.validator == "additionalProperties":
+        parts.append(next(key for key in error.instance if key not in error.schema.get("properties", {})))
     return "$" + "".join(
         f".{part}" if isinstance(part, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part)
         else f"[{json.dumps(part)}]" for part in parts
     )
 
 
+def _unique_texts(validator: Any, _unique: Any, instance: Any, _schema: Any) -> Iterable[Any]:
+    """uniqueItems over the strings of an array.
+
+    Every array of the schemas with that keyword sets it to true and holds strings, and its items
+    rule refuses any other item. The library compares the items pairwise when it cannot sort them,
+    for which one item of another type is enough, and a body within the size limit then took minutes.
+    """
+    from jsonschema.exceptions import ValidationError
+
+    if validator.is_type(instance, "array"):
+        texts = [item for item in instance if isinstance(item, str)]
+        if len(set(texts)) != len(texts):
+            yield ValidationError("an item stands twice")
+
+
 def _validate_request_schema(body: dict[str, Any], kind: str) -> None:
     try:
-        from jsonschema import Draft202012Validator, FormatChecker
+        from jsonschema import Draft202012Validator, FormatChecker, validators
         from jsonschema.exceptions import SchemaError
     except ImportError as exc:
         raise WireError(503, "SCHEMA_VALIDATION_UNAVAILABLE", "JSON Schema validator unavailable") from exc
     try:
         schema = _request_schema(kind)
         Draft202012Validator.check_schema(schema)
+        validator = validators.extend(Draft202012Validator, {"uniqueItems": _unique_texts})
         error = min(
-            Draft202012Validator(schema, format_checker=FormatChecker(formats=["date-time"])).iter_errors(body),
+            validator(schema, format_checker=FormatChecker(formats=["date-time"])).iter_errors(body),
             key=lambda item: (
                 {"required": 0, "additionalProperties": 1}.get(item.validator, 2),
                 _schema_error_path(item),
@@ -261,6 +278,14 @@ def _violation_status(exc: ContractViolation) -> int:
     return 400
 
 
+def _each_name_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An object of the body, refused when it names a field twice, since another reader may take the other value."""
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise WireError(400, "BODY_JSON", "request body names a field twice")
+    return value
+
+
 class UniversalConnectionHttpAdapter:
     """A framework-free WSGI app over one `UniversalConnectionLedger`.
 
@@ -291,6 +316,7 @@ class UniversalConnectionHttpAdapter:
             ("POST", re.compile(r"^/v1/operator/intents:evaluate\Z"), "evaluateIntent", ROLE_OPERATOR, self._evaluate_intent),
             ("POST", re.compile(r"^/v1/executor/permits/(?P<permit_hash>[^/]+):consume\Z"), "consumePermit", ROLE_EXECUTOR, self._consume_permit),
             ("GET", re.compile(r"^/v1/architect/permits/(?P<permit_hash>[^/]+)\Z"), "getArchitectPermit", ROLE_ARCHITECT, self._architect_permit),
+            ("GET", re.compile(r"^/v1/architect/executions/(?P<permit_hash>[^/]+)\Z"), "getArchitectExecution", ROLE_ARCHITECT, self._architect_execution),
             ("GET", re.compile(r"^/v1/architect/decisions/(?P<request_hash>[^/]+)\Z"), "getArchitectDecision", ROLE_ARCHITECT, self._architect_decision),
             ("GET", re.compile(r"^/v1/architect/ledger/head\Z"), "getLedgerHead", ROLE_ARCHITECT, self._ledger_head),
             ("GET", re.compile(r"^/v1/registry/connectors/(?P<connector_id>[^/]+)\Z"), "getRegistryRecord", ROLE_ARCHITECT, self._registry_record),
@@ -308,7 +334,7 @@ class UniversalConnectionHttpAdapter:
         try:
             try:
                 status, payload = self._dispatch(environ)
-                body = b"" if status == 204 else json.dumps(payload).encode("utf-8")
+                body = json.dumps(payload).encode("utf-8")
             except WireError:
                 raise
             except Exception as exc:  # noqa: BLE001 - the last resort, by design
@@ -325,8 +351,9 @@ class UniversalConnectionHttpAdapter:
         # start_response is called exactly once, after everything that can
         # fail has either succeeded or been turned into a wire error.
         if status == 204:
-            start_response(_status_line(status), [("Content-Length", "0")])
-            return [b""]
+            # An answer without content names neither a type nor a length (RFC 9110, section 8.6).
+            start_response(_status_line(status), [])
+            return []
         start_response(
             _status_line(status),
             [
@@ -339,14 +366,11 @@ class UniversalConnectionHttpAdapter:
     # ---- dispatch + shared request handling --------------------------------
     def _dispatch(self, environ: Mapping[str, Any]) -> tuple[int, Any]:
         method = environ.get("REQUEST_METHOD", "")
-        path = environ.get("PATH_INFO", "")
         # Read by `str`'s own implementation, as _header_text reads a header: a
         # subclass's own iteration would otherwise answer the guard below while
         # the routes read its stored characters. A value that is no string at
-        # all fails `str.encode` below, an internal fault as before, and runs
-        # none of its own code.
-        if issubclass(type(path), str):
-            path = str.__str__(path)
+        # all fails here, an internal fault, and runs none of its own code.
+        path = str.__str__(environ.get("PATH_INFO", ""))
         # PEP 3333 hands PATH_INFO over one character per byte (ISO-8859-1), so
         # a client's UTF-8 character arrives as several characters, and a byte
         # 0x80-0x9F inside it - the 0x82 of `€` - read as a C1 control. The path
@@ -383,7 +407,7 @@ class UniversalConnectionHttpAdapter:
             params = dict(match.groupdict())
             try:
                 return handler(environ, params)
-            except (IntegrityViolation, ContractViolation) as exc:
+            except ContractViolation as exc:
                 raise WireError(
                     _violation_status(exc), exc.code, _bounded(exc.detail or exc.code)
                 ) from exc
@@ -403,20 +427,27 @@ class UniversalConnectionHttpAdapter:
 
     @staticmethod
     def _read_json(environ: Mapping[str, Any]) -> dict[str, Any]:
-        try:
-            length = int(environ.get("CONTENT_LENGTH") or 0)
-        except (TypeError, ValueError):
+        declared = environ.get("CONTENT_LENGTH")
+        if declared is not None and not issubclass(type(declared), str):
             raise WireError(400, "BODY_LENGTH", "invalid content length")
-        if length < 0:
+        # ASCII digits and nothing else. int() also reads a sign, an underscore, spaces around the
+        # number and the digits of other scripts, and a server in front may read those otherwise.
+        declared = _header_text(environ, "CONTENT_LENGTH") or "0"
+        if re.fullmatch(r"[0-9]+", declared) is None:
             raise WireError(400, "BODY_LENGTH", "invalid content length")
-        if length > MAX_BODY_BYTES:
+        # Compared by its length first, since int() reads no text past its digit limit.
+        digits = declared.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_BODY_BYTES)) or int(digits) > MAX_BODY_BYTES:
             raise WireError(413, "BODY_TOO_LARGE", "request body too large")
+        length = int(digits)
         stream = environ.get("wsgi.input")
         if stream is None:
             raise WireError(400, "BODY_STREAM", "no request body stream")
-        raw = stream.read(length) if length > 0 else b""
+        raw = stream.read(length)
+        if len(raw) != length:
+            raise WireError(400, "BODY_LENGTH", "request body shorter than its declared length")
         try:
-            text = raw.decode("utf-8") if raw else ""
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             raise WireError(400, "BODY_JSON", "request body is not valid JSON")
         _reject_deep_nesting(text)
@@ -427,7 +458,7 @@ class UniversalConnectionHttpAdapter:
         # as an unclassified 503 - the same escape the nesting scan above
         # closes for RecursionError.
         try:
-            value = json.loads(text) if text else {}
+            value = json.loads(text, object_pairs_hook=_each_name_once) if text else {}
         except ValueError:
             raise WireError(400, "BODY_JSON", "request body is not valid JSON")
         if not isinstance(value, dict):
@@ -518,7 +549,7 @@ class UniversalConnectionHttpAdapter:
         header_key = _header_text(environ, IDEMPOTENCY_HEADER)
         if not header_key:
             raise WireError(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key required")
-        if "idempotency_key" in intent and header_key != intent["idempotency_key"]:
+        if header_key != intent["idempotency_key"]:
             raise WireError(
                 409, "IDEMPOTENCY_KEY_MISMATCH", "Idempotency-Key != intent.idempotency_key"
             )
@@ -544,6 +575,11 @@ class UniversalConnectionHttpAdapter:
 
     def _architect_permit(self, environ, params) -> tuple[int, Any]:
         return 200, self._engine.architect_permit(
+            params["permit_hash"], actor_scope=ROLE_ARCHITECT
+        )
+
+    def _architect_execution(self, environ, params) -> tuple[int, Any]:
+        return 200, self._engine.architect_execution(
             params["permit_hash"], actor_scope=ROLE_ARCHITECT
         )
 

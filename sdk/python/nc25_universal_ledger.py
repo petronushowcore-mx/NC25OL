@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import base64
 import copy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import functools
 import hashlib
 import hmac
@@ -32,7 +32,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, overload
+from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence, overload
 
 # Import remains possible without cryptography so explicit HMAC demonstrations
 # can run. Working mode needs Ed25519 witness identities; constructing such a
@@ -56,9 +56,13 @@ except ImportError:  # pragma: no cover - exercised by a subprocess regression
 CORE_ANCHOR = {
     "file_name": "NC25_v3_0_patched_v4.tex",
     "core_version": "3.0",
-    "doi": "10.17605/OSF.IO/NHTC5",
+    "doi": "10.17605/OSF.IO/69XJV",
     "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3",
 }
+# Releases before 01.13.03 named the same file and hash under this DOI. A state that 01.09.04 or
+# a later one of them activated still opens. A new activation names CORE_ANCHOR, except for a
+# declaration the lineage already names (UniversalConnectionLedger._named_by_the_lineage).
+EARLIER_CORE_ANCHORS = ({**CORE_ANCHOR, "doi": "10.17605/OSF.IO/NHTC5"},)
 
 ROLE_GOVERNANCE = "nc25.governance"
 ROLE_OPERATOR = "nc25.operator"
@@ -166,7 +170,7 @@ def _has_secret_shape(normalized: str) -> bool:
             candidate = versionless
             continue
         for suffix in _SECRET_CONTENT_SUFFIXES:
-            if candidate.endswith(suffix) and len(candidate) > len(suffix):
+            if candidate.endswith(suffix):
                 candidate = candidate[: -len(suffix)]
                 break
         else:
@@ -176,14 +180,10 @@ def _has_secret_shape(normalized: str) -> bool:
 
 def _is_secret_key_name(key: Any) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    if not normalized or normalized in _NON_SECRET_EXACT_KEYS:
+    if normalized in _NON_SECRET_EXACT_KEYS:
         return False
     tokens = _key_tokens(key)
-    if (
-        len(tokens) > 1
-        and tokens[0] in _NON_SECRET_METADATA_PREFIXES
-        and _has_secret_shape("".join(tokens[1:]))
-    ):
+    if tokens and tokens[0] in _NON_SECRET_METADATA_PREFIXES:
         return False
     return _has_secret_shape(normalized)
 
@@ -224,6 +224,69 @@ def _plain_json(value: Any, path: str = "$", depth: int = 0) -> Any:
     raise ContractViolation("JSON_VALUE_TYPE", path)
 
 
+class _NotJSON:
+    """Stands in a native copy where the caller's document held an object that is not JSON."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<not a JSON value>"
+
+
+def _native_copy(value: Any, depth: int = 0) -> Any:
+    """The caller's document as native dicts, lists and numbers, each part of it read once.
+
+    A caller in the same process can pass an object that answers a second read otherwise than
+    the first. Every entry that decides on a document, hashes it or stores it therefore works
+    on this one copy. A mapping is read by one `dict(value)` and a list by one iteration. The
+    question is always the value's real type, since an object can report another class, and
+    another one each time. A string of a str subclass is
+    left as it is for the checks that refuse it by the name of its field, and
+    _require_native_text refuses any that is left. Any other object, as a value or as a field
+    name, does not enter the copy. A _NotJSON stands in its place, which no field check admits
+    and the canonical hash refuses. A value past the nesting limit is refused here, unread, as
+    that hash refuses it, so a document that holds itself ends too.
+    """
+    if depth > MAX_NESTING_DEPTH:
+        raise ContractViolation("NESTING_DEPTH_EXCEEDED")
+    kind = type(value)
+    if value is None or kind is bool or issubclass(kind, str):
+        return value
+    if issubclass(kind, Mapping):
+        return {
+            key if issubclass(type(key), str) else _NotJSON(): _native_copy(item, depth + 1)
+            for key, item in dict(value).items()
+        }
+    if issubclass(kind, list):
+        return [_native_copy(item, depth + 1) for item in value]
+    if issubclass(kind, int):
+        return int.__index__(value)
+    if issubclass(kind, float):
+        return float.__float__(value)
+    return _NotJSON()
+
+
+def _require_native_text(value: Any, code: str) -> None:
+    """Refuse a native copy that holds a field name or a value of a str subclass, or one that is not JSON.
+
+    An object of a str subclass can compare equal to an accepted value while its characters,
+    which the hash and the store take, are others. A _NotJSON is refused by the check of its
+    field, and here where no such check comes before the hash. An entry calls this after its
+    own field checks and before it hashes, compares or stores the document.
+    """
+    if type(value) is dict:
+        for key, item in value.items():
+            _require_native_text(key, code)
+            _require_native_text(item, code)
+    elif type(value) is list:
+        for item in value:
+            _require_native_text(item, code)
+    elif isinstance(value, str) and type(value) is not str:
+        raise ContractViolation(code, "a field name or a value is not a native string")
+    elif type(value) is _NotJSON:
+        raise ContractViolation(code, "a field name or a value is not JSON")
+
+
 def canonical_json(value: Any) -> bytes:
     """Return canonical UTF-8 JSON bytes for every protocol and domain hash.
 
@@ -244,7 +307,7 @@ def canonical_json(value: Any) -> bytes:
         ).encode("utf-8")
     except ContractViolation:
         raise
-    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ContractViolation(
             "CANONICAL_JSON_INVALID",
             type(exc).__name__,
@@ -381,10 +444,10 @@ class Ed25519DetachedSigner:
             if envelope["key_id"] != self.key_id:
                 return False
             encoded = envelope["signature"]
-            if not isinstance(encoded, str):
-                return False
             signature_bytes = base64.b64decode(encoded, validate=True)
-            if len(signature_bytes) != 64:
+            # The last character carries bits the decoder drops, so the text is held to the one
+            # spelling its bytes have.
+            if base64.b64encode(signature_bytes).decode("ascii") != encoded:
                 return False
             self._public_key.verify(signature_bytes, message)
             return True
@@ -433,13 +496,11 @@ class HmacDetachedSigner:
             if envelope["key_id"] != self.key_id:
                 return False
             encoded = envelope["signature"]
-            if not isinstance(encoded, str):
-                return False
             return hmac.compare_digest(
                 encoded,
                 hmac_hex(self._key, message.decode("ascii")),
             )
-        except (TypeError, ValueError, UnicodeDecodeError):
+        except (TypeError, ValueError):
             return False
 
 
@@ -456,7 +517,11 @@ def parse_utc(value: str) -> datetime:
     # refusal code - so a caller reaches past the published vocabulary on a
     # path the package says is covered by it. Widening the catch keeps the one
     # refusal this function already raises; it adds no second one.
+    # A lower-case z at the end is the same zone (RFC 3339), and the schemas' date-time admits it.
+    # One in the place of the T only separates the date from the time, as any character does there.
     try:
+        if value.endswith("z"):
+            value = value[:-1] + "Z"
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except (AttributeError, TypeError, ValueError) as exc:
         raise ContractViolation("INVALID_TIMESTAMP", _short_detail(value)) from exc
@@ -508,11 +573,14 @@ def _require_exact_keys(
     required: set[str],
     code: str,
 ) -> None:
-    actual = set(value)
+    actual = set(_require_mapping(value, code))
     missing = required - actual
     extra = actual - required
     if missing:
         raise ContractViolation(code, f"missing fields: {sorted(missing)}")
+    if any(not isinstance(name, str) for name in value):
+        # Names of two types have no order to list them in.
+        raise ContractViolation(code, "a field name is not text")
     if extra:
         raise ContractViolation(code, f"unknown fields: {sorted(extra)}")
 
@@ -529,7 +597,11 @@ MAX_DETAIL_LENGTH = 128
 
 
 def _short_detail(value: Any) -> str:
-    text = str(value)
+    try:
+        text = str(value)
+    except ValueError:
+        # Python prints no integer longer than its digit limit. The refusal keeps its own code.
+        return "a value that cannot be printed"
     if len(text) <= MAX_DETAIL_LENGTH:
         return text
     return text[:MAX_DETAIL_LENGTH] + "..."
@@ -605,10 +677,28 @@ _DATA_VALUE = object()
 # The version of the state this SDK writes. A state of version 2.0.0 was written under
 # the earlier identity rule, which also upper-cased a SHA-256 under a declared hash field
 # below a map in DATA_KEYED_FIELDS. Restored, every idempotency key it records is listed
-# in earlier_identity_keys, which each 2.1.0 state carries, so the mark stays with those
-# records and a key recorded later is not under it.
-STATE_VERSION = "2.1.0"
+# in earlier_identity_keys, which each later state carries, so the mark stays with those
+# records and a key recorded later is not under it. A 2.2.0 state also records how the
+# two resolver places were wired (resolver_configuration) and the structural escrow
+# (structural_escrow); a 2.1.0 state predates both, loads without them, with an empty
+# escrow, and gains them at its next write.
+STATE_VERSION = "2.2.0"
+STATE_VERSION_BEFORE_RESOLVER_RECORD = "2.1.0"
 STATE_VERSION_EARLIER_IDENTITY = "2.0.0"
+
+
+def _resolver_wiring(resolver: Any) -> dict[str, Any]:
+    """How one resolver place is wired, as the state records it.
+
+    Whether a resolver is there, and the configuration_id it declares, if it declares
+    one. Two resolvers that declare none cannot be told apart by this record.
+    """
+    if resolver is None:
+        return {"wired": False, "configuration_id": None}
+    declared = getattr(resolver, "configuration_id", None)
+    if declared is not None:
+        declared = _require_identifier(declared, "RESOLVER_CONFIGURATION_ID")
+    return {"wired": True, "configuration_id": declared}
 
 
 def _normalize_declared_hash_case(value: Any, field: Any = None) -> Any:
@@ -657,6 +747,26 @@ def _normalize_declared_hash_case(value: Any, field: Any = None) -> Any:
     return value
 
 
+def submitted_request_hash(intent: Mapping[str, Any], evidence_bundle: Mapping[str, Any]) -> str:
+    """The request hash evaluate_intent gives this intent and evidence bundle.
+
+    It is the identity the engine records its decision under and returns to the
+    operator: SHA-256 over the pair as submitted, with the SHA-256 fields the
+    schemas declare upper-cased. A caller that keeps what it submitted recomputes
+    the identity here, for architect_decision for example, instead of copying the
+    rule. The engine and the OTCS bridge use this function themselves. Each document
+    is read once, and one nested past the limit is refused, as evaluate_intent does.
+    """
+    return sha256_hex(
+        _normalize_declared_hash_case(
+            {
+                "intent": dict(_native_copy(intent)),
+                "evidence_bundle": dict(_native_copy(evidence_bundle)),
+            }
+        )
+    )
+
+
 def _earlier_rule_folds_data(value: Any, field: Any = None, below: bool = False) -> bool:
     """Whether the identity rule of a 2.0.0 state upper-cased a value this rule keeps.
 
@@ -697,6 +807,8 @@ def _bool_map(value: Any, exact_keys: set[str], code: str) -> dict[str, bool]:
     if set(mapping) != exact_keys:
         missing = exact_keys - set(mapping)
         extra = set(mapping) - exact_keys
+        if any(not isinstance(name, str) for name in mapping):
+            raise ContractViolation(code, "a name is not text")
         raise ContractViolation(
             code,
             f"missing={sorted(missing)} extra={sorted(extra)}",
@@ -708,12 +820,11 @@ def _bool_map(value: Any, exact_keys: set[str], code: str) -> dict[str, bool]:
 
 def _validate_core_anchor(value: Any, code: str = "CORE_ANCHOR_MISMATCH") -> None:
     anchor = _require_mapping(value, code)
-    if dict(anchor) != CORE_ANCHOR:
+    if dict(anchor) != CORE_ANCHOR and dict(anchor) not in EARLIER_CORE_ANCHORS:
         raise ContractViolation(code)
 
 
-def _validate_evidence_ref(value: Any, code: str) -> None:
-    item = _require_mapping(value, code)
+def _validate_evidence_ref(item: Any, code: str) -> None:
     _require_exact_keys(item, {"evidence_type", "ref", "sha256"}, code)
     _require_identifier(item["evidence_type"], code)
     if not isinstance(item["ref"], str) or not item["ref"]:
@@ -807,6 +918,41 @@ def mapping_witness_hash(profile: Mapping[str, Any]) -> str:
     )
 
 
+# Optional keys of a profile action. An action without them holds no escrow and does
+# not draw on it, which is the behaviour of every profile written before they existed;
+# they are read with a default and never written into a sealed profile.
+PROFILE_ACTION_ESCROW_FIELDS = frozenset({"structural_escrow", "draws_on_escrow"})
+
+
+def _escrow_held(action: Mapping[str, Any]) -> int:
+    """The amount a committed action moves from the free budget into the escrow."""
+    return action.get("structural_escrow", 0)
+
+
+def _draws_on_escrow(action: Mapping[str, Any]) -> bool:
+    """Whether a committed action takes its structural cost from the escrow first."""
+    return action.get("draws_on_escrow", False) is True
+
+
+def _check_escrow_pairing(actions: Mapping[str, Mapping[str, Any]], action_ids: set[str]) -> None:
+    """An escrow is filled and drawn within one set of actions, at one amount.
+
+    A set whose escrow is filled but never drawn locks budget for nothing, and one
+    that draws on an escrow nothing fills has no use for it. With one amount for every
+    hold and every drawing cost, each discharge of an obligation is covered and leaves
+    nothing of its hold behind.
+    """
+    holders = [action_id for action_id in sorted(action_ids) if _escrow_held(actions[action_id])]
+    drawers = [action_id for action_id in sorted(action_ids) if _draws_on_escrow(actions[action_id])]
+    if bool(holders) != bool(drawers):
+        raise ContractViolation("ESCROW_UNPAIRED", ", ".join(holders or drawers))
+    amounts = {_escrow_held(actions[action_id]) for action_id in holders} | {
+        actions[action_id]["structural_cost"] for action_id in drawers
+    }
+    if len(amounts) > 1:
+        raise ContractViolation("ESCROW_AMOUNT_MISMATCH", ", ".join(_short_detail(amount) for amount in sorted(amounts)))
+
+
 def validate_profile(profile: Mapping[str, Any]) -> None:
     required = {
         "schema_version",
@@ -834,7 +980,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     parse_utc(profile["created_at"])
     _validate_core_anchor(profile["core_anchor"])
 
-    domain = _require_mapping(profile["domain"], "PROFILE_DOMAIN")
+    domain = profile["domain"]
     _require_exact_keys(domain, {"domain_name", "description"}, "PROFILE_DOMAIN")
     if any(not isinstance(domain[key], str) or not domain[key] for key in domain):
         raise ContractViolation("PROFILE_DOMAIN")
@@ -842,8 +988,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     effects: dict[str, Mapping[str, Any]] = {}
     if not isinstance(profile["effect_classes"], list) or not profile["effect_classes"]:
         raise ContractViolation("PROFILE_EFFECTS")
-    for raw in profile["effect_classes"]:
-        effect = _require_mapping(raw, "PROFILE_EFFECT")
+    for effect in profile["effect_classes"]:
         _require_exact_keys(
             effect,
             {"effect_class_id", "description", "mutates_external_state"},
@@ -861,8 +1006,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     resources: dict[str, Mapping[str, Any]] = {}
     if not isinstance(profile["resource_catalog"], list):
         raise ContractViolation("PROFILE_RESOURCES")
-    for raw in profile["resource_catalog"]:
-        resource = _require_mapping(raw, "PROFILE_RESOURCE")
+    for resource in profile["resource_catalog"]:
         _require_exact_keys(
             resource,
             {"resource_id", "unit", "claim_rule", "reservation_required"},
@@ -897,7 +1041,9 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
                 "effect_class_id",
                 "structural_cost",
                 "required_resource_ids",
-            },
+            }
+            # Each escrow field is optional, so an action may carry it or leave it out.
+            | (PROFILE_ACTION_ESCROW_FIELDS & set(action)),
             "PROFILE_ACTION",
         )
         action_id = _require_identifier(action["action_id"], "PROFILE_ACTION_ID")
@@ -919,9 +1065,14 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
         _require_non_negative_int(action["structural_cost"], "STRUCTURAL_COST")
         if not isinstance(action["description"], str) or not action["description"]:
             raise ContractViolation("ACTION_DESCRIPTION", action_id)
+        _require_non_negative_int(action.get("structural_escrow", 0), "STRUCTURAL_ESCROW")
+        if type(action.get("draws_on_escrow", False)) is not bool:
+            raise ContractViolation("DRAWS_ON_ESCROW", action_id)
+        if _escrow_held(action) and _draws_on_escrow(action):
+            raise ContractViolation("ESCROW_HOLD_AND_DRAW", action_id)
         actions[action_id] = action
 
-    controls = _require_mapping(profile["controls"], "PROFILE_CONTROLS")
+    controls = profile["controls"]
     _require_exact_keys(
         controls,
         {
@@ -972,6 +1123,8 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
         fallback["structural_cost"] != 0
         or fallback["required_resource_ids"]
         or fallback_effect["mutates_external_state"]
+        or _escrow_held(fallback)
+        or _draws_on_escrow(fallback)
     ):
         raise ContractViolation("SAFE_FALLBACK_NOT_ZERO_EFFECT")
     # A committed action that mutates external state is exactly what the
@@ -985,6 +1138,16 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
             and effects[action["effect_class_id"]]["mutates_external_state"]
         ):
             raise ContractViolation("EFFECTFUL_ACTION_ZERO_COST", action_id)
+    # The escrow carries budget from an action that opens an obligation to the action
+    # that discharges it. Both are external effects; a non-mutating holder would move
+    # free budget into the escrow with no effect, and a non-mutating drawer, whose cost
+    # may be zero, would draw nothing.
+    for action_id, action in actions.items():
+        if (_escrow_held(action) or _draws_on_escrow(action)) and not effects[
+            action["effect_class_id"]
+        ]["mutates_external_state"]:
+            raise ContractViolation("ESCROW_ACTION_NOT_EFFECTFUL", action_id)
+    _check_escrow_pairing(actions, set(actions))
 
     evidence_covered_actions: set[str] = set()
     requirement_ids: set[str] = set()
@@ -993,8 +1156,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
         or not profile["evidence_requirements"]
     ):
         raise ContractViolation("EVIDENCE_REQUIREMENTS")
-    for raw in profile["evidence_requirements"]:
-        requirement = _require_mapping(raw, "EVIDENCE_REQUIREMENT")
+    for requirement in profile["evidence_requirements"]:
         _require_exact_keys(
             requirement,
             {
@@ -1030,7 +1192,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
             f"missing={sorted(set(actions) - evidence_covered_actions)}",
         )
 
-    witness = _require_mapping(profile["mapping_witness"], "MAPPING_WITNESS")
+    witness = profile["mapping_witness"]
     _require_exact_keys(
         witness,
         {
@@ -1065,7 +1227,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     if mapping_witness_hash(profile) != declared_witness_hash:
         raise IntegrityViolation("WITNESS_HASH_MISMATCH")
 
-    roles = _require_mapping(profile["roles"], "PROFILE_ROLES")
+    roles = profile["roles"]
     _require_exact_keys(
         roles,
         {
@@ -1109,7 +1271,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     if not required_forbidden <= set(forbidden):
         raise ContractViolation("FORBIDDEN_OPERATOR_COVERAGE")
 
-    failure = _require_mapping(profile["failure_posture"], "FAILURE_POSTURE")
+    failure = profile["failure_posture"]
     required_failure = {
         "missing_required_data",
         "ambiguity",
@@ -1121,7 +1283,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     }:
         raise ContractViolation("FIXED_FAILURE_POSTURE")
 
-    change = _require_mapping(profile["change_control"], "CHANGE_CONTROL")
+    change = profile["change_control"]
     _require_exact_keys(
         change,
         {"material_fields_require_new_version", "live_gate_override_allowed"},
@@ -1133,7 +1295,7 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
     ):
         raise ContractViolation("LIVE_GATE_OVERRIDE")
 
-    registry = _require_mapping(profile["registry_policy"], "REGISTRY_POLICY")
+    registry = profile["registry_policy"]
     _require_exact_keys(registry, {"mode", "forbidden_fields"}, "REGISTRY_POLICY")
     if registry["mode"] != "HASH_ONLY":
         raise ContractViolation("REGISTRY_NOT_HASH_ONLY")
@@ -1151,8 +1313,6 @@ def validate_profile(profile: Mapping[str, Any]) -> None:
         or not required_registry_forbidden <= set(registry["forbidden_fields"])
     ):
         raise ContractViolation("REGISTRY_FORBIDDEN_COVERAGE")
-
-    _deep_secret_scan(profile)
 
 
 def validate_declaration(
@@ -1191,7 +1351,7 @@ def validate_declaration(
     if declaration["core_anchor"] != profile["core_anchor"]:
         raise ContractViolation("PROFILE_CORE_MISMATCH")
 
-    binding = _require_mapping(declaration["profile_binding"], "PROFILE_BINDING")
+    binding = declaration["profile_binding"]
     _require_exact_keys(
         binding,
         {"profile_id", "profile_version", "profile_hash"},
@@ -1204,7 +1364,7 @@ def validate_declaration(
     if _require_sha256(binding["profile_hash"], "PROFILE_HASH") != sha256_hex(profile):
         raise IntegrityViolation("PROFILE_HASH_MISMATCH")
 
-    connector = _require_mapping(declaration["connector"], "CONNECTOR")
+    connector = declaration["connector"]
     _require_exact_keys(
         connector,
         {"connector_id"},
@@ -1216,7 +1376,7 @@ def validate_declaration(
     effect_ids = {item["effect_class_id"] for item in profile["effect_classes"]}
     resource_ids = {item["resource_id"] for item in profile["resource_catalog"]}
 
-    scope = _require_mapping(declaration["instance_scope"], "INSTANCE_SCOPE")
+    scope = declaration["instance_scope"]
     _require_exact_keys(
         scope,
         {
@@ -1233,6 +1393,9 @@ def validate_declaration(
     targets = set(_unique_ids(scope["target_system_ids"], "SCOPE_TARGET_IDS"))
     if not selected_actions <= set(action_map):
         raise ContractViolation("SCOPE_UNKNOWN_ACTION")
+    # The profile pairs its escrow over all its actions; a declaration may select
+    # fewer, so the pairing holds again over the ones it selects.
+    _check_escrow_pairing(action_map, selected_actions)
     action_target_bindings = _require_mapping(
         scope["action_target_bindings"],
         "SCOPE_ACTION_TARGET_BINDINGS",
@@ -1264,10 +1427,7 @@ def validate_declaration(
         if len(values) != len(set(values)):
             raise ContractViolation("SCOPE_CONSTRAINT_VALUES", name)
 
-    structural = _require_mapping(
-        declaration["structural_budget"],
-        "STRUCTURAL_BUDGET",
-    )
+    structural = declaration["structural_budget"]
     _require_exact_keys(
         structural,
         {"capacity"},
@@ -1279,7 +1439,7 @@ def validate_declaration(
     # checked here; the lineage itself is checked at activation against the
     # lineage registry (DeclarationLineage), which is what makes the revision
     # count finite and keeps a revision from replenishing the structural budget.
-    revision = _require_mapping(declaration["revision"], "DECLARATION_REVISION")
+    revision = declaration["revision"]
     _require_exact_keys(
         revision,
         {"revision_index", "predecessor_declaration_hash", "revision_budget"},
@@ -1289,7 +1449,8 @@ def validate_declaration(
     revision_budget = _require_non_negative_int(revision["revision_budget"], "REVISION_BUDGET")
     if revision_index > revision_budget:
         raise ContractViolation(
-            "REVISION_BUDGET_EXHAUSTED", f"{revision_index} > {revision_budget}"
+            "REVISION_BUDGET_EXHAUSTED",
+            f"{_short_detail(revision_index)} > {_short_detail(revision_budget)}",
         )
     if revision_index == 0:
         if revision["predecessor_declaration_hash"] is not None:
@@ -1300,8 +1461,7 @@ def validate_declaration(
     if not isinstance(declaration["resource_limits"], list):
         raise ContractViolation("RESOURCE_LIMITS")
     limits: dict[str, Mapping[str, Any]] = {}
-    for raw in declaration["resource_limits"]:
-        limit = _require_mapping(raw, "RESOURCE_LIMIT")
+    for limit in declaration["resource_limits"]:
         _require_exact_keys(
             limit,
             {
@@ -1341,7 +1501,7 @@ def validate_declaration(
             f"missing={sorted(required_resources - set(limits))}",
         )
 
-    governance = _require_mapping(declaration["governance"], "GOVERNANCE")
+    governance = declaration["governance"]
     _require_exact_keys(
         governance,
         {
@@ -1361,7 +1521,7 @@ def validate_declaration(
     if governance["no_live_gate_override"] is not True:
         raise ContractViolation("GOVERNANCE_CHANGE_CONTROL")
 
-    interfaces = _require_mapping(declaration["interfaces"], "INTERFACES")
+    interfaces = declaration["interfaces"]
     _require_exact_keys(
         interfaces,
         {
@@ -1379,10 +1539,7 @@ def validate_declaration(
     if targets & off_limits:
         raise ContractViolation("TARGET_OFF_LIMITS_OVERLAP")
 
-    witness_binding = _require_mapping(
-        declaration["mapping_witness_binding"],
-        "WITNESS_BINDING",
-    )
+    witness_binding = declaration["mapping_witness_binding"]
     _require_exact_keys(
         witness_binding,
         {"witness_id", "witness_hash"},
@@ -1473,30 +1630,133 @@ ARCHITECT_DECISION_CODES = frozenset(
 )
 
 
+EVENT_SIGNER_ROTATED = "EVENT_SIGNER_ROTATED"
+# A rotation event names the next key of the configured history, and nothing else.
+EVENT_SIGNER_ROTATION_FIELDS = frozenset({"key_id", "algorithm"})
+# The message a rotation signs with the new key before it is appended, to prove
+# that the key verifies its own signatures and to compare its material with the
+# keys the engine already holds.
+EVENT_SIGNER_PROBE = b"nc25ol-event-signer-probe/v1\x00"
+
+
+def _declared_signer_identity(signer: Any) -> tuple[str, str] | None:
+    """The (algorithm, key_id) a signer declares, or None when it does not declare both."""
+    algorithm = getattr(signer, "ALGORITHM", None)
+    key_id = getattr(signer, "key_id", None)
+    if isinstance(algorithm, str) and algorithm and isinstance(key_id, str) and key_id:
+        return algorithm, key_id
+    return None
+
+
+def _names_another_key(signer: Any, signature: Mapping[str, Any]) -> bool:
+    """Whether an envelope names another algorithm or key_id than its signer, where the signer declares both."""
+    declared = getattr(signer, "ALGORITHM", None), getattr(signer, "key_id", None)
+    return None not in declared and declared != (signature.get("algorithm"), signature.get("key_id"))
+
+
+def _signed_envelope(answer: Any) -> dict[str, Any]:
+    """A signer's answer as the store gives it back, or {} where it has no such form.
+
+    No check of an envelope accepts an empty one, so each of them refuses it by its own code.
+    """
+    try:
+        return json.loads(canonical_json(dict(answer)))
+    except (ContractViolation, TypeError, ValueError):
+        return {}
+
+
+def _rotation_target(payload: Any) -> tuple[str, str] | None:
+    """The (algorithm, key_id) a rotation payload names, or None when the payload is not one."""
+    if not isinstance(payload, Mapping) or set(payload) != EVENT_SIGNER_ROTATION_FIELDS:
+        return None
+    algorithm, key_id = payload["algorithm"], payload["key_id"]
+    if not isinstance(algorithm, str) or not algorithm or not isinstance(key_id, str) or not key_id:
+        return None
+    return algorithm, key_id
+
+
 class AppendOnlyLedger:
-    """In-memory signed hash chain used only as a reference behavior."""
+    """In-memory signed hash chain used only as a reference behavior.
+
+    The chain is signed by a history of keys that configuration fixes in order,
+    the first one from the first event. An EVENT_SIGNER_ROTATED event, signed by
+    the key in force, names the next key of the history, which signs the events
+    after it up to and including the next rotation. The key that signs the next
+    event is read from the chain itself, so a process that restores a chain
+    another process rotated signs with the key the chain names, or refuses when
+    its configuration lacks it.
+    """
 
     def __init__(
         self,
         signing_key: bytes,
         clock: SystemClock | FixedClock,
         event_signer: EventSigner | None = None,
+        *,
+        event_signers: Sequence[EventSigner] | None = None,
     ) -> None:
         if not signing_key:
             raise ContractViolation("SIGNING_KEY_REQUIRED")
-        if event_signer is None:
-            # One signature contract for the whole package: the default event
-            # signer emits the same versioned detached envelope as the permit
-            # surface, so independent chain verifiers see a single shape.
-            event_signer = HmacDetachedSigner(signing_key, "ledger-hmac")
-        if not callable(getattr(event_signer, "sign", None)) or not callable(
-            getattr(event_signer, "verify", None)
-        ):
-            raise ContractViolation("EVENT_SIGNER_INVALID")
-        self._key = signing_key
+        if event_signers is None:
+            if event_signer is None:
+                # One signature contract for the whole package: the default event
+                # signer emits the same versioned detached envelope as the permit
+                # surface, so independent chain verifiers see a single shape.
+                event_signer = HmacDetachedSigner(signing_key, "ledger-hmac")
+            history = (event_signer,)
+        else:
+            # A history is any sequence of signers; a str, bytes or bytearray is refused
+            # as one. It is read once, and the tuple it is read into is what must hold a key.
+            history = (
+                tuple(event_signers)
+                if event_signer is None
+                and isinstance(event_signers, Sequence)
+                and not isinstance(event_signers, (str, bytes, bytearray))
+                else ()
+            )
+            if not history:
+                raise ContractViolation("EVENT_SIGNER_HISTORY")
+        for signer in history:
+            if not callable(getattr(signer, "sign", None)) or not callable(
+                getattr(signer, "verify", None)
+            ):
+                raise ContractViolation("EVENT_SIGNER_INVALID")
+        if len(history) > 1:
+            # A history is compared with the chain by declared identity, so every
+            # key in it declares one, and no key appears twice.
+            identities = [_declared_signer_identity(signer) for signer in history]
+            if None in identities or len({key_id for _, key_id in identities}) != len(identities):
+                raise ContractViolation("EVENT_SIGNER_HISTORY")
         self._clock = clock
-        self._event_signer = event_signer
+        self._event_signers: tuple[EventSigner, ...] = history
         self._events: list[dict[str, Any]] = []
+
+    @property
+    def _event_signer(self) -> EventSigner:
+        """The first key of the configured history, the one that signs from the first event."""
+        return self._event_signers[0]
+
+    @_event_signer.setter
+    def _event_signer(self, signer: EventSigner) -> None:
+        self._event_signers = (signer,)
+
+    def _segment(self) -> int:
+        """The position in the configured history of the key that signs the next event.
+
+        One step per rotation the chain holds. The chain is verified before any
+        append, so each rotation names the next key of the history; one that does
+        not leaves this configuration unable to sign for the chain.
+        """
+        position = 0
+        for event in self._events:
+            if event.get("event_type") != EVENT_SIGNER_ROTATED:
+                continue
+            target = _rotation_target(event.get("payload"))
+            following = self._event_signers[position + 1] if position + 1 < len(self._event_signers) else None
+            if target is None or _declared_signer_identity(following) != target:
+                raise IntegrityViolation("EVENT_SIGNER_REQUIRED")
+            position += 1
+        return position
 
     def append(
         self,
@@ -1520,7 +1780,16 @@ class AppendOnlyLedger:
             "previous_event_hash": previous,
         }
         event_hash = sha256_hex(body)
-        signature = dict(self._event_signer.sign(event_hash.encode("ascii")))
+        # The key in force is the one the chain names, not one the process holds as current.
+        signer = self._event_signers[self._segment()]
+        signature = _signed_envelope(signer.sign(event_hash.encode("ascii")))
+        # Held to all that `verify` asks of a recorded signature. One that it refuses would close the chain for good.
+        if (
+            set(signature) != SIGNATURE_ENVELOPE_FIELDS
+            or _names_another_key(signer, signature)
+            or not signer.verify(event_hash.encode("ascii"), signature)
+        ):
+            raise IntegrityViolation("LEDGER_CHAIN_FAILURE")
         event = {
             **body,
             "event_hash": event_hash,
@@ -1550,7 +1819,12 @@ class AppendOnlyLedger:
         Raises IntegrityViolation("EVENT_SIGNER_REQUIRED") for the cases that
         are not an answer about the chain but the absence of any means to
         answer: a persisted signed chain read back under a signer that does
-        not declare the envelope's algorithm and key_id. The two channels are
+        not declare the envelope's algorithm and key_id, on an event up to the
+        first rotation, whose key configuration alone fixes; or a rotation to a
+        key the chain has not used and the configured history does not hold next.
+        A rotation back to a key the chain has used does not verify. After a
+        verified rotation the chain itself names the key, so an envelope that
+        differs from it is a chain that does not verify. The two channels are
         deliberate and distinct - "the chain does not verify" and "nothing
         here can verify it" are different facts, and collapsing them would
         lose the second. Callers that read the bool must therefore let this
@@ -1566,6 +1840,9 @@ class AppendOnlyLedger:
         refusal.
         """
         previous = "0" * 64
+        # The key in force: position 0 is the first key of the configured history,
+        # and each verified rotation moves to the next one.
+        position = 0
         for index, event in enumerate(self._events):
             if event.get("event_index") != index:
                 return False
@@ -1600,16 +1877,13 @@ class AppendOnlyLedger:
                 or set(signature) != SIGNATURE_ENVELOPE_FIELDS
             ):
                 return False
-            declared_algorithm = getattr(self._event_signer, "ALGORITHM", None)
-            declared_key_id = getattr(self._event_signer, "key_id", None)
-            if (
-                declared_algorithm is not None
-                and declared_key_id is not None
-                and (
-                    signature.get("algorithm") != declared_algorithm
-                    or signature.get("key_id") != declared_key_id
-                )
-            ):
+            signer = self._event_signers[position]
+            if _names_another_key(signer, signature):
+                if position:
+                    # A verified rotation named this key, so the chain itself says
+                    # which key signs here; an envelope under another key is a chain
+                    # that does not verify, not a configuration that cannot answer.
+                    return False
                 # The configured signer cannot speak for this envelope at all:
                 # a different algorithm, or the same algorithm under a
                 # different declared key. Signer configuration is deliberately
@@ -1625,11 +1899,35 @@ class AppendOnlyLedger:
                 # way; for it the two facts collapse back into False. That is
                 # a named limit of this check, not an oversight.
                 raise IntegrityViolation("EVENT_SIGNER_REQUIRED")
-            if not self._event_signer.verify(
+            if not signer.verify(
                 expected_hash.encode("ascii"),
                 signature,
             ):
                 return False
+            if event.get("event_type") == EVENT_SIGNER_ROTATED:
+                # Read only after the event's own signature verified, and read
+                # defensively: a payload that is not a rotation is a chain that
+                # does not verify, never an exception.
+                target = _rotation_target(event.get("payload"))
+                if target is None:
+                    return False
+                used = [
+                    identity[1]
+                    for identity in map(_declared_signer_identity, self._event_signers[: position + 1])
+                    if identity is not None
+                ]
+                if target[1] in used:
+                    # A key the chain already used cannot be rotated back in.
+                    return False
+                following = (
+                    self._event_signers[position + 1]
+                    if position + 1 < len(self._event_signers)
+                    else None
+                )
+                if _declared_signer_identity(following) != target:
+                    # The chain names a key this configuration does not hold next.
+                    raise IntegrityViolation("EVENT_SIGNER_REQUIRED")
+                position += 1
             previous = expected_hash
         return True
 
@@ -1665,33 +1963,14 @@ def refuse_stored_artefact(connection: "sqlite3.Connection", statements):
     raise no static reader of this tree can classify: raised here, it would be an
     emission point the static ratchet check cannot attribute.
 
-    The connection is closed on the path this function answers - a `sqlite3.DatabaseError`,
-    whether it becomes a refusal or is re-raised. Why here, given that both callers close
-    their own: because this function RETURNS on the refusal path rather than raising, and
-    a returned connection is one no statement in this function still owns. On the re-raise
-    path that reason does not apply - the exception reaches a caller that closes its own -
-    and the close runs there only because it stands before the branch deciding between the
-    two. Both callers
-    close their own as well - the bridge wraps its connection in `closing(...)`, the state
-    store in a `try/finally` - so on the refusal path the connection is closed twice, which
-    sqlite3 permits. Twice and known beats once and assumed. NOT on every path: anything
-    that is not a `sqlite3.DatabaseError` leaves through here with the connection open,
-    because that is the only class the handler catches. `MemoryError`, the shape
-    `SQLITE_NOMEM` takes, is the live example; a `TypeError` from a statement that is not a
-    string is another, and unreachable while both callers pass literals. Said as a class
-    with an example rather than as the example alone, which would read as a complete list.
-    Both callers close their own - one through `closing(...)`, one through a `finally` - so
-    widening the code here would duplicate what the callers already guarantee. And on
-    success - `None`, every statement run - the connection is left open
-    on purpose, because it is the caller's: the bridge commits the create on it, and the
-    state store closes it in its `finally`.
+    The connection is the caller's, whatever happens here, and both callers close it: the
+    bridge wraps it in `closing(...)`, the state store in a `try/finally`.
     """
     for statement in statements:
         try:
             connection.execute(statement)
         except sqlite3.DatabaseError as exc:
             unreadable = refuse_unreadable_database(exc)
-            connection.close()
             if unreadable is None:
                 raise
             return unreadable, exc
@@ -1879,7 +2158,7 @@ class SQLiteStateStore:
     """
 
     def __init__(self, path: str | Path) -> None:
-        if isinstance(path, bool) or not isinstance(path, (str, Path)):
+        if not isinstance(path, (str, Path)):
             raise ContractViolation("STATE_PATH")
         if str(path) == ":memory:":
             raise ContractViolation("STATE_PATH_NOT_DURABLE")
@@ -1949,10 +2228,9 @@ class SQLiteStateStore:
         # decides which driver errors mean "not our store" and which are transient.
         try:
             # `schema_version` first and deliberately: it reads the database header, while
-            # a connection-level setting such as `busy_timeout` touches no file at all. The
-            # guard must not depend on which of the settings below happens to reach disk.
+            # a connection-level setting may touch no file at all. The guard must not depend
+            # on which of the settings below happens to reach disk.
             connection.execute("PRAGMA schema_version")
-            connection.execute("PRAGMA busy_timeout=30000")
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("PRAGMA trusted_schema=OFF")
         except sqlite3.DatabaseError as exc:
@@ -2129,26 +2407,9 @@ class SQLiteStateStore:
         profile_hash: str,
         signing_key: bytes,
     ) -> dict[str, Any] | None:
-        connection = self._connect()
-        try:
-            with self._translate():
-                connection.execute("BEGIN")
-            value = self.load(
-                connection,
-                declaration_hash,
-                profile_hash,
-                signing_key,
-            )
-            with self._translate():
-                connection.commit()
-            return value
-        except BaseException:
-            if connection.in_transaction:
-                with self._translate():
-                    connection.rollback()
-            raise
-        finally:
-            connection.close()
+        # One statement reads the row, so it needs no transaction around it.
+        with closing(self._connect()) as connection:
+            return self.load(connection, declaration_hash, profile_hash, signing_key)
 
     def save(
         self,
@@ -2185,8 +2446,158 @@ LINEAGE_RECORD_FIELDS = frozenset(
     {
         "connector_id", "head_declaration_hash", "revision_index", "revision_budget",
         "state", "successor_declaration_hash", "carried_capacity", "effective_capacity",
+        "retired_event_key_ids", "carried_escrow", "effective_escrow",
+        "carried_usage", "effective_usage",
     }
 )
+# The record 01.13.02 writes. It reads as retiring no event key and carrying no escrow
+# and no window usage.
+LINEAGE_RECORD_FIELDS_RELEASED = LINEAGE_RECORD_FIELDS - {
+    "retired_event_key_ids", "carried_escrow", "effective_escrow",
+    "carried_usage", "effective_usage",
+}
+# At most this many entries of one resource carry its window usage across a revision.
+# Past that number the entries of one instant are added first, which moves nothing, and
+# then older entries merge forward into the next later one, which keeps the later instant
+# and takes the sum, so a compacted usage leaves a window no sooner than its parts did. An
+# entry with a nine-digit amount is about 55 bytes of canonical JSON, so a resource with
+# such amounts carries about 3.6 kB in the lineage record. No bound is set on the amounts.
+CARRIED_USAGE_ENTRIES = 64
+
+
+def _compacted_usage(entries: list[tuple[datetime, int]]) -> list[dict[str, Any]]:
+    """One resource's carried usage, oldest first, at most CARRIED_USAGE_ENTRIES entries.
+
+    Zero amounts are dropped. With more entries than that, the ones of one instant are added
+    together, and while there are still more the oldest ones merge into the first entry kept,
+    which keeps its own instant and takes their sum.
+    """
+    ordered = sorted((instant, amount) for instant, amount in entries if amount)
+    if len(ordered) > CARRIED_USAGE_ENTRIES:
+        at_one_instant: dict[datetime, int] = {}
+        for instant, amount in ordered:
+            at_one_instant[instant] = at_one_instant.get(instant, 0) + amount
+        ordered = list(at_one_instant.items())
+    excess = len(ordered) - CARRIED_USAGE_ENTRIES
+    if excess > 0:
+        merged = (ordered[excess][0], sum(amount for _instant, amount in ordered[: excess + 1]))
+        ordered = [merged, *ordered[excess + 1:]]
+    return [{"at": utc_text(instant), "amount": amount} for instant, amount in ordered]
+
+
+def _usage_summary(usage: Mapping[str, list[Mapping[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Per resource the carried amount and the hash of its entries, as the chain records them."""
+    return {
+        resource_id: {
+            "amount": sum(entry["amount"] for entry in entries),
+            "entries_sha256": sha256_hex(list(entries)),
+        }
+        for resource_id, entries in sorted(usage.items())
+    }
+
+
+def _check_usage(value: Any) -> None:
+    """A carried window usage on a lineage record, in the form _compacted_usage writes it.
+
+    Per resource identifier a non-empty list of at most CARRIED_USAGE_ENTRIES entries, each
+    an instant and a positive amount, oldest first. The event that follows the record names
+    their sum, so a sum the chain cannot write is refused here, before the record is written.
+    """
+    if not isinstance(value, Mapping):
+        raise ContractViolation("LINEAGE_SHAPE", "usage")
+    for resource_id, entries in value.items():
+        _require_identifier(resource_id, "LINEAGE_SHAPE")
+        if not isinstance(entries, list) or not entries:
+            raise ContractViolation("LINEAGE_SHAPE", "usage entries")
+        if len(entries) > CARRIED_USAGE_ENTRIES:
+            raise ContractViolation("LINEAGE_SHAPE", "usage size")
+        previous = None
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                raise ContractViolation("LINEAGE_SHAPE", "usage entry")
+            _require_exact_keys(entry, {"at", "amount"}, "LINEAGE_SHAPE")
+            try:
+                instant = parse_utc(entry["at"])
+            except ContractViolation as exc:
+                raise ContractViolation("LINEAGE_SHAPE", "usage instant") from exc
+            if type(entry["amount"]) is not int or entry["amount"] <= 0:
+                raise ContractViolation("LINEAGE_SHAPE", "usage amount")
+            if previous is not None and instant < previous:
+                raise ContractViolation("LINEAGE_SHAPE", "usage order")
+            previous = instant
+        canonical_json(sum(entry["amount"] for entry in entries))
+
+
+def _declared_structural_capacity(declaration: Mapping[str, Any]) -> int:
+    """The structural capacity a declaration document declares.
+
+    The caller holds the document to be an object. Its structural_budget must be one too and
+    the capacity a non-negative integer, as validate_declaration requires; the rest of the
+    document is checked when it activates.
+    """
+    structural = _require_mapping(declaration.get("structural_budget"), "STRUCTURAL_BUDGET")
+    return _require_non_negative_int(structural.get("capacity"), "STRUCTURAL_CAPACITY")
+
+
+def _require_native_arguments(
+    texts: tuple[Any, ...], integers: tuple[Any, ...] = (), absent: tuple[Any, ...] = ()
+) -> None:
+    """Hold the arguments of a registry call to native strings and integers, and its connector id to an identifier.
+
+    An object of a subclass can compare equal to the recorded value while the record stores
+    another one. Only the texts in `absent` may be None, which stands for an argument the
+    call does not have.
+    """
+    if (
+        any(type(text) is not str for text in texts)
+        or any(text is not None and type(text) is not str for text in absent)
+        or any(type(number) is not int for number in integers)
+    ):
+        raise ContractViolation("LINEAGE_SHAPE", "an argument is not a native string or integer")
+    # The first text of every call is the connector id, and record() reads no other form of it.
+    _require_identifier(texts[0], "LINEAGE_SHAPE")
+
+
+def _check_lineage_record(record: Any, connector_id: str) -> None:
+    """One record of the revision lineage in the form the registry keeps it.
+
+    The reader holds every stored record to it, and each writer holds the record it is about
+    to store, so no call stores a record that the next read refuses.
+    """
+    if not isinstance(record, dict) or set(record) != LINEAGE_RECORD_FIELDS:
+        raise ContractViolation("LINEAGE_SHAPE")
+    retired = record["retired_event_key_ids"]
+    if (
+        not isinstance(retired, list)
+        or any(not isinstance(key_id, str) or not key_id for key_id in retired)
+        or retired != sorted(set(retired))
+    ):
+        raise ContractViolation("LINEAGE_SHAPE")
+    if record["connector_id"] != connector_id:
+        raise ContractViolation("LINEAGE_SHAPE")
+    _require_sha256(record["head_declaration_hash"], "LINEAGE_SHAPE")
+    _require_non_negative_int(record["revision_index"], "LINEAGE_SHAPE")
+    _require_non_negative_int(record["revision_budget"], "LINEAGE_SHAPE")
+    _require_non_negative_int(record["effective_capacity"], "LINEAGE_SHAPE")
+    _require_non_negative_int(record["effective_escrow"], "LINEAGE_SHAPE")
+    _check_usage(record["effective_usage"])
+    if record["state"] == "OPEN":
+        if (
+            record["successor_declaration_hash"] is not None
+            or record["carried_capacity"] is not None
+            or record["carried_escrow"] is not None
+            or record["carried_usage"] is not None
+        ):
+            raise ContractViolation("LINEAGE_SHAPE")
+    elif record["state"] == "CLOSED":
+        _require_sha256(record["successor_declaration_hash"], "LINEAGE_SHAPE")
+        _require_non_negative_int(record["carried_capacity"], "LINEAGE_SHAPE")
+        _require_non_negative_int(record["carried_escrow"], "LINEAGE_SHAPE")
+        _check_usage(record["carried_usage"])
+    else:
+        raise ContractViolation("LINEAGE_SHAPE")
+    if record["revision_index"] > record["revision_budget"]:
+        raise ContractViolation("LINEAGE_SHAPE")
 
 
 class DeclarationLineage:
@@ -2197,16 +2608,23 @@ class DeclarationLineage:
     governance could reverse an exhausted structural budget by re-declaring. In the
     NC2.5 core the execution and revision budgets are separate and consuming one
     cannot replenish the other. This registry is the governance record that holds
-    that line for one connector:
+    that line for one connector, in four rules.
 
     * the genesis declaration (revision_index 0) opens the lineage and fixes its
       revision_budget; a second genesis for the same connector is refused;
     * the head is closed for one named successor, recording the structural capacity
-      it carries: the predecessor's remaining capacity less its active reservations;
+      it carries, the predecessor's free budget less what its live permits hold,
+      apart from it the predecessor's escrow with what its live holding permits would
+      add, and the window usage of each resource it limits, its commitments and its live
+      permits' claims;
+      a check the caller hands to the close runs after these rules and before the
+      record changes, and the engine refuses there a close that would not carry the
+      escrow whole;
     * the successor is admitted only as the next index after a closed head that
-      names it, under the same budget and within it, and its effective capacity is
-      the lesser of its declared capacity and the carried capacity, so a revision
-      never adds capacity;
+      names it, under the same budget and within it; it takes the carried escrow up
+      to its declared capacity, the carried capacity up to what is left of it and the
+      carried window usage, so a revision never adds capacity, never turns escrow into
+      free budget and never empties a window its predecessor filled;
     * only the open head may admit new work.
 
     Records are canonical JSON with an HMAC under the registry key, stored in
@@ -2234,15 +2652,30 @@ class DeclarationLineage:
         if path is None:
             self._memory = {}
             return
-        if isinstance(path, bool) or not isinstance(path, (str, Path)) or str(path) == ":memory:":
+        if not isinstance(path, (str, Path)) or str(path) == ":memory:":
             raise ContractViolation("LINEAGE_PATH")
         self._path = Path(path).expanduser().resolve()
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self._path, isolation_level=None)
-        try:
+        with self._connect() as connection:
             connection.execute(self._SCHEMA)
-        finally:
-            connection.close()
+
+    @contextmanager
+    def _connect(self):
+        """One connection to the registry file, which waits for a lock as the state store does.
+
+        A file that is not the registry is refused as LINEAGE_SHAPE. A fault that says nothing about
+        the file, such as a lock that outlasts the wait, keeps the driver's own type, as it does in
+        the state store (refuse_unreadable_database).
+        """
+        try:
+            with closing(sqlite3.connect(self._path, isolation_level=None, timeout=30)) as connection:
+                connection.text_factory = _decode_stored_text
+                yield connection
+        except sqlite3.DatabaseError as exc:
+            detail = refuse_unreadable_database(exc)
+            if detail is None:
+                raise
+            raise IntegrityViolation("LINEAGE_SHAPE", detail) from exc
 
     def _seal(self, record: Mapping[str, Any]) -> tuple[str, str]:
         text = canonical_json(record).decode("utf-8")
@@ -2255,7 +2688,8 @@ class DeclarationLineage:
         text, mac = stored
         if not isinstance(text, str) or not isinstance(mac, str) or not mac.isascii():
             raise IntegrityViolation("LINEAGE_MAC_FAILURE", connector_id)
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest().upper()
+        # Over the stored bytes, which may be no UTF-8 in a file another program wrote.
+        digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest().upper()
         if not hmac.compare_digest(mac, hmac_hex(self._key, digest)):
             raise IntegrityViolation("LINEAGE_MAC_FAILURE", connector_id)
         try:
@@ -2263,26 +2697,21 @@ class DeclarationLineage:
         except (RecursionError, ValueError) as exc:
             raise IntegrityViolation("LINEAGE_SHAPE", connector_id) from exc
         try:
-            if not isinstance(record, dict) or set(record) != LINEAGE_RECORD_FIELDS:
-                raise ContractViolation("LINEAGE_SHAPE")
-            if record["connector_id"] != connector_id:
-                raise ContractViolation("LINEAGE_SHAPE")
-            _require_sha256(record["head_declaration_hash"], "LINEAGE_SHAPE")
-            _require_non_negative_int(record["revision_index"], "LINEAGE_SHAPE")
-            _require_non_negative_int(record["revision_budget"], "LINEAGE_SHAPE")
-            _require_non_negative_int(record["effective_capacity"], "LINEAGE_SHAPE")
-            if record["state"] == "OPEN":
-                if record["successor_declaration_hash"] is not None or record["carried_capacity"] is not None:
-                    raise ContractViolation("LINEAGE_SHAPE")
-            elif record["state"] == "CLOSED":
-                _require_sha256(record["successor_declaration_hash"], "LINEAGE_SHAPE")
-                _require_non_negative_int(record["carried_capacity"], "LINEAGE_SHAPE")
-            else:
-                raise ContractViolation("LINEAGE_SHAPE")
-            if record["revision_index"] > record["revision_budget"]:
-                raise ContractViolation("LINEAGE_SHAPE")
+            if isinstance(record, dict) and set(record) == LINEAGE_RECORD_FIELDS_RELEASED:
+                record.update(
+                    retired_event_key_ids=[],
+                    carried_escrow=0 if record["state"] == "CLOSED" else None,
+                    effective_escrow=0,
+                    carried_usage={} if record["state"] == "CLOSED" else None,
+                    effective_usage={},
+                )
+            _check_lineage_record(record, connector_id)
         except ContractViolation as exc:
             raise IntegrityViolation("LINEAGE_SHAPE", connector_id) from exc
+        # A direct call of an earlier release could store a hash in lower case.
+        for field in ("head_declaration_hash", "successor_declaration_hash"):
+            if record[field] is not None:
+                record[field] = record[field].upper()
         return record
 
     @contextmanager
@@ -2296,17 +2725,15 @@ class DeclarationLineage:
                     return self._open(connector_id, staged.get(connector_id, memory.get(connector_id)))
 
                 def write(record: Mapping[str, Any]) -> None:
+                    _check_lineage_record(record, record["connector_id"])
                     staged[record["connector_id"]] = self._seal(record)
 
                 yield read, write
                 memory.update(staged)
                 return
-            connection = sqlite3.connect(self._path, isolation_level=None)
-            # Rolled back in `finally` unless the COMMIT ran, rather than in an
-            # `except` that re-raises: the exception travels on unchanged either
-            # way, and the failure surface gains no re-raise site of its own.
-            committed = False
-            try:
+            with self._connect() as connection:
+                # Left without the COMMIT, the transaction ends with its connection, which
+                # undoes what it wrote.
                 connection.execute("BEGIN IMMEDIATE")
 
                 def read(connector_id: str) -> dict[str, Any] | None:
@@ -2318,6 +2745,7 @@ class DeclarationLineage:
                     return self._open(connector_id, row)
 
                 def write(record: Mapping[str, Any]) -> None:
+                    _check_lineage_record(record, record["connector_id"])
                     text, mac = self._seal(record)
                     connection.execute(
                         "INSERT INTO declaration_lineage VALUES (?,?,?) "
@@ -2328,11 +2756,6 @@ class DeclarationLineage:
 
                 yield read, write
                 connection.execute("COMMIT")
-                committed = True
-            finally:
-                if not committed and connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                connection.close()
 
     def record(self, connector_id: str) -> dict[str, Any] | None:
         """The lineage record of a connector, or None; a read for audit and tests."""
@@ -2348,46 +2771,133 @@ class DeclarationLineage:
         revision_budget: int,
         predecessor_declaration_hash: str | None,
         declared_capacity: int,
+        *,
+        event_key_id: str | None = None,
     ) -> int:
-        """Admit a declaration as the lineage head; return its effective structural capacity.
+        """Admit a declaration as the lineage head; return its effective structural capacity."""
+        return self.admit_with_escrow(
+            connector_id,
+            declaration_hash,
+            revision_index,
+            revision_budget,
+            predecessor_declaration_hash,
+            declared_capacity,
+            event_key_id=event_key_id,
+        )[0]
+
+    def admit_with_escrow(
+        self,
+        connector_id: str,
+        declaration_hash: str,
+        revision_index: int,
+        revision_budget: int,
+        predecessor_declaration_hash: str | None,
+        declared_capacity: int,
+        *,
+        event_key_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Admit a declaration as the lineage head; return its effective structural capacity and escrow.
+
+        The window usage it takes is on its record and in what admit_with_carry returns.
+        """
+        admitted = self.admit_with_carry(
+            connector_id,
+            declaration_hash,
+            revision_index,
+            revision_budget,
+            predecessor_declaration_hash,
+            declared_capacity,
+            event_key_id=event_key_id,
+        )
+        return admitted["effective_capacity"], admitted["effective_escrow"]
+
+    def admit_with_carry(
+        self,
+        connector_id: str,
+        declaration_hash: str,
+        revision_index: int,
+        revision_budget: int,
+        predecessor_declaration_hash: str | None,
+        declared_capacity: int,
+        *,
+        event_key_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Admit a declaration as the lineage head; return its effective capacity, escrow and window usage.
+
+        A successor takes the escrow its predecessor carried, up to its declared
+        capacity, and the carried capacity up to what the declared capacity leaves, so
+        a smaller successor gives up free budget before the escrow of open obligations.
+        The engine's close_for_revision hands escrow only to a successor whose declared
+        capacity holds all of it, so after a close made there a smaller successor gives up
+        free budget alone. The cap on the escrow bites only on a close recorded by a
+        direct call of the registry, through close_with_carry or close_with_escrow,
+        which check no successor document. The registry's close reaches the same
+        path with no escrow to cap. The successor takes the window
+        usage its predecessor carried as it stands, and the engine keeps the part its
+        own declaration limits. A genesis takes none.
+
+        An event chain that would start under `event_key_id`, a key an earlier
+        rotation of this connector retired, is refused with EVENT_SIGNER_RETIRED,
+        the chain of a repeated activation of the open head included.
 
         Idempotent for the declaration that is already the open head, so an activation
-        whose local state was lost can be repeated without moving the lineage twice.
+        whose local state was lost can be repeated without moving the lineage twice,
+        and it then takes the same usage. The record holds what the head took and nothing
+        of what it has spent since, so repeating the activation after commits whose state is
+        lost starts the budget anew. In working mode the state and this record are one
+        witnessed bundle, and neither is lost without the other.
         """
+        _require_native_arguments(
+            (connector_id, declaration_hash),
+            (revision_index, revision_budget, declared_capacity),
+            absent=(predecessor_declaration_hash, event_key_id),
+        )
+        declaration_hash = _require_sha256(declaration_hash, "LINEAGE_SHAPE")
         with self._transaction() as (read, write):
             record = read(connector_id)
+            retired = record is not None and event_key_id in record["retired_event_key_ids"]
             if (
                 record is not None
                 and record["head_declaration_hash"] == declaration_hash
                 and record["state"] == "OPEN"
                 and record["revision_index"] == revision_index
             ):
-                return record["effective_capacity"]
+                if retired:
+                    raise ContractViolation("EVENT_SIGNER_RETIRED", event_key_id)
+                return {
+                    "effective_capacity": record["effective_capacity"],
+                    "effective_escrow": record["effective_escrow"],
+                    "effective_usage": copy.deepcopy(record["effective_usage"]),
+                }
             if revision_index == 0:
                 if record is not None:
                     raise ContractViolation("REVISION_LINEAGE_EXISTS", connector_id)
                 effective = declared_capacity
+                effective_escrow = 0
+                effective_usage: dict[str, Any] = {}
             else:
                 if record is None:
                     raise ContractViolation("REVISION_LINEAGE_UNKNOWN", connector_id)
                 if record["revision_budget"] != revision_budget:
                     raise ContractViolation(
                         "REVISION_BUDGET_CHANGED",
-                        f"{revision_budget} != {record['revision_budget']}",
+                        f"{_short_detail(revision_budget)} != {record['revision_budget']}",
                     )
-                if record["head_declaration_hash"] != str.upper(predecessor_declaration_hash):
+                if record["head_declaration_hash"] != (predecessor_declaration_hash or "").upper():
                     raise ContractViolation("REVISION_PREDECESSOR_NOT_HEAD")
                 if record["revision_index"] + 1 != revision_index:
                     raise ContractViolation(
                         "REVISION_INDEX_NOT_NEXT",
-                        f"{revision_index} after {record['revision_index']}",
+                        f"{_short_detail(revision_index)} after {record['revision_index']}",
                     )
-                if (
-                    record["state"] != "CLOSED"
-                    or record["successor_declaration_hash"] != declaration_hash
-                ):
+                # An open head names no successor, so this holds a head that is not closed too.
+                if record["successor_declaration_hash"] != declaration_hash:
                     raise ContractViolation("REVISION_PREDECESSOR_NOT_CLOSED")
-                effective = min(declared_capacity, record["carried_capacity"])
+                if retired:
+                    raise ContractViolation("EVENT_SIGNER_RETIRED", event_key_id)
+                effective_escrow = min(declared_capacity, record["carried_escrow"])
+                effective = min(declared_capacity - effective_escrow, record["carried_capacity"])
+                effective_usage = copy.deepcopy(record["carried_usage"])
             write({
                 "connector_id": connector_id,
                 "head_declaration_hash": declaration_hash,
@@ -2397,8 +2907,33 @@ class DeclarationLineage:
                 "successor_declaration_hash": None,
                 "carried_capacity": None,
                 "effective_capacity": effective,
+                "retired_event_key_ids": list(record["retired_event_key_ids"]) if record is not None else [],
+                "carried_escrow": None,
+                "effective_escrow": effective_escrow,
+                "carried_usage": None,
+                "effective_usage": effective_usage,
             })
-            return effective
+            return {
+                "effective_capacity": effective,
+                "effective_escrow": effective_escrow,
+                "effective_usage": copy.deepcopy(effective_usage),
+            }
+
+    def retired_event_key_ids(self, connector_id: str) -> frozenset[str]:
+        """The event key ids rotations of this connector retired; none without a record."""
+        _require_native_arguments((connector_id,))
+        with self._transaction() as (read, _write):
+            record = read(connector_id)
+        return frozenset(record["retired_event_key_ids"]) if record is not None else frozenset()
+
+    def retire_event_key(self, connector_id: str, key_id: str) -> None:
+        """Record an event key a rotation retired, so no declaration of this connector signs under it again."""
+        _require_native_arguments((connector_id, key_id))
+        with self._transaction() as (read, write):
+            record = read(connector_id)
+            if record is None:
+                raise ContractViolation("REVISION_LINEAGE_UNKNOWN", connector_id)
+            write({**record, "retired_event_key_ids": sorted({*record["retired_event_key_ids"], key_id})})
 
     def close(
         self,
@@ -2407,11 +2942,61 @@ class DeclarationLineage:
         successor_declaration_hash: str,
         carried_capacity: int,
     ) -> int:
-        """Close the head for one named successor; return the carried capacity on record.
+        """Close the head for one named successor, carrying no escrow; return the carried capacity on record.
 
-        Idempotent for the same successor: the capacity first recorded is returned, so
-        a repeated close after a lost local write reports what the registry holds.
+        A repeated close for the same successor changes nothing and returns what the first one recorded.
         """
+        return self.close_with_escrow(
+            connector_id, declaration_hash, successor_declaration_hash, carried_capacity, 0
+        )[0]
+
+    def close_with_escrow(
+        self,
+        connector_id: str,
+        declaration_hash: str,
+        successor_declaration_hash: str,
+        carried_capacity: int,
+        carried_escrow: int,
+    ) -> tuple[int, int]:
+        """Close the head for one named successor with no window usage; return the carried capacity and escrow.
+
+        A repeated close for the same successor changes nothing and returns what the first one recorded.
+        """
+        closed = self.close_with_carry(
+            connector_id, declaration_hash, successor_declaration_hash, carried_capacity, carried_escrow, {}
+        )
+        return closed["carried_capacity"], closed["carried_escrow"]
+
+    def close_with_carry(
+        self,
+        connector_id: str,
+        declaration_hash: str,
+        successor_declaration_hash: str,
+        carried_capacity: int,
+        carried_escrow: int,
+        carried_usage: Mapping[str, Any],
+        *,
+        before_write: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Close the head for one named successor; return the carried capacity, escrow and window usage on record.
+
+        Idempotent for the same successor: the figures first recorded are returned, so
+        a repeated close after a lost local write reports what the registry holds.
+
+        `before_write` is called for a close that is about to be written, after every
+        check of the registry, the form of the closed record included, and before the
+        record changes. What it raises refuses the close and leaves the record as it was; a
+        repeated close and a close the registry refuses never reach it. It must not call the
+        registry.
+        """
+        _require_native_arguments(
+            (connector_id, declaration_hash, successor_declaration_hash), (carried_capacity, carried_escrow)
+        )
+        declaration_hash = _require_sha256(declaration_hash, "LINEAGE_SHAPE")
+        successor_declaration_hash = _require_sha256(successor_declaration_hash, "LINEAGE_SHAPE")
+        carried_usage = _native_copy(carried_usage)
+        _check_usage(carried_usage)
+        _require_native_text(carried_usage, "LINEAGE_SHAPE")
         with self._transaction() as (read, write):
             record = read(connector_id)
             if record is None:
@@ -2420,7 +3005,11 @@ class DeclarationLineage:
                 raise ContractViolation("REVISION_NOT_HEAD")
             if record["state"] == "CLOSED":
                 if record["successor_declaration_hash"] == successor_declaration_hash:
-                    return record["carried_capacity"]
+                    return {
+                        "carried_capacity": record["carried_capacity"],
+                        "carried_escrow": record["carried_escrow"],
+                        "carried_usage": copy.deepcopy(record["carried_usage"]),
+                    }
                 raise ContractViolation("REVISION_ALREADY_CLOSED")
             if record["revision_index"] >= record["revision_budget"]:
                 # A successor would need an index past the budget, so closing would
@@ -2429,15 +3018,27 @@ class DeclarationLineage:
                     "REVISION_BUDGET_EXHAUSTED",
                     f"{record['revision_index']} of {record['revision_budget']}",
                 )
-            write({
+            closed = {
                 **record,
                 "state": "CLOSED",
                 "successor_declaration_hash": successor_declaration_hash,
                 "carried_capacity": carried_capacity,
-            })
-            return carried_capacity
+                "carried_escrow": carried_escrow,
+                "carried_usage": carried_usage,
+            }
+            _check_lineage_record(closed, connector_id)
+            if before_write is not None:
+                before_write()
+            write(closed)
+            return {
+                "carried_capacity": carried_capacity,
+                "carried_escrow": carried_escrow,
+                "carried_usage": carried_usage,
+            }
 
     def require_open_head(self, connector_id: str, declaration_hash: str) -> None:
+        _require_native_arguments((connector_id, declaration_hash))
+        declaration_hash = _require_sha256(declaration_hash, "LINEAGE_SHAPE")
         with self._transaction() as (read, _write):
             record = read(connector_id)
         if record is None:
@@ -2482,6 +3083,9 @@ DECISION_FIELDS = frozenset(
     }
 )
 ALLOW_DECISION_FIELDS = DECISION_FIELDS | {"permit_hash"}
+# One failing check of the gate in a refusal's failed_checks, the check's code and the
+# resource it concerns (null for the structural gate and for the claim set).
+FAILED_CHECK_FIELDS = frozenset({"code", "resource_id"})
 OPERATOR_RESULT_FIELDS = frozenset(
     {
         "message_type", "intent_id", "request_hash", "disposition", "channel",
@@ -2492,11 +3096,14 @@ PERMIT_BODY_FIELDS = frozenset(
     {
         "message_type", "permit_id", "intent_id", "request_hash", "binding",
         "authority_grant_id", "connector_id", "action_id", "effect_class_id",
-        "target_system_id", "state_anchor_hash", "structural_cost", "resource_claims",
-        "reservation_id", "gate_engaged", "gate_bit", "structural_gate", "effect_gate",
-        "issued_at", "ttl_seconds", "expires_at",
+        "target_system_id", "state_anchor_hash", "payload_hash", "structural_cost",
+        "resource_claims", "reservation_id", "gate_engaged", "gate_bit", "structural_gate",
+        "effect_gate", "issued_at", "ttl_seconds", "expires_at",
     }
 )
+# The body a permit carried before it sealed the payload hash. A state 01.13.02 wrote holds such
+# bodies and opens with its own declaration, and a restore holds each of them to this set.
+PERMIT_BODY_FIELDS_BEFORE_PAYLOAD_HASH = PERMIT_BODY_FIELDS - {"payload_hash"}
 RECEIPT_SEED_FIELDS = frozenset(
     {
         "message_type", "receipt_id", "permit_hash", "intent_id", "outcome",
@@ -2507,6 +3114,18 @@ RECEIPT_FIELDS = (RECEIPT_SEED_FIELDS - {"downstream_receipt_hash"}) | {
     "ledger_event_hash",
     "receipt_hash",
 }
+# The event the commit appends when it refuses an execution report of a known permit that is
+# not consumed and carries, or at that refusal gains, an invalidation reason. The first such
+# report of each outcome is recorded, so a permit has at most three. The fields are those of the
+# payload. The event's subject is the permit's intent_id and its actor role the executor's, and
+# the event signer in force signs it like every other event.
+EXECUTION_REPORT_REFUSED = "EXECUTION_REPORT_REFUSED"
+REFUSED_REPORT_FIELDS = frozenset(
+    {
+        "permit_hash", "execution_request_hash", "outcome", "downstream_receipt_hash",
+        "refusal_code",
+    }
+)
 
 
 def _nesting_exceeds(value: Any, limit: int) -> bool:
@@ -2548,7 +3167,10 @@ def _check_stored_decision(decision: Mapping[str, Any]) -> None:
     """A decision in the form `_record_non_executable` or an ALLOW writes it."""
     allow = decision.get("disposition") == "ALLOW"
     _require_exact_keys(
-        decision, ALLOW_DECISION_FIELDS if allow else DECISION_FIELDS, "STATE_SHAPE"
+        decision,
+        # A refusal at the gate lists its failing checks, and one written before this release does not.
+        ALLOW_DECISION_FIELDS if allow else DECISION_FIELDS | ({"failed_checks"} & set(decision)),
+        "STATE_SHAPE",
     )
     # Text first: a set lookup on a list raises a bare TypeError.
     _require_identifier(decision["disposition"], "STATE_SHAPE")
@@ -2583,6 +3205,46 @@ def _check_stored_decision(decision: Mapping[str, Any]) -> None:
         )
     ):
         raise ContractViolation("STATE_SHAPE", "gates")
+    if "failed_checks" in decision:
+        _check_failed_checks(decision)
+
+
+def _check_failed_checks(decision: Mapping[str, Any]) -> None:
+    """The failing checks a refusal at the gate lists, in the form the gate writes them.
+
+    The list belongs to a refusal taken at the gate and is never empty, and its first code
+    is the decision's message_code. The structural failure has no resource and comes first
+    exactly when the structural gate failed. Every other failure is the effect gate's, and
+    the list holds at least one exactly when that gate failed. The claim set fails alone and
+    names no resource, since the gate then reads no further, and every other effect failure
+    names one.
+    """
+    checks = decision["failed_checks"]
+    if not isinstance(checks, list) or not checks:
+        raise ContractViolation("STATE_SHAPE", "failed_checks")
+    if decision["gate_engaged"] is not True or decision["disposition"] != "REFUSAL":
+        raise ContractViolation("STATE_SHAPE", "failed_checks_scope")
+    for check in checks:
+        if not isinstance(check, Mapping):
+            raise ContractViolation("STATE_SHAPE", "failed_checks")
+        _require_exact_keys(check, FAILED_CHECK_FIELDS, "STATE_SHAPE")
+        _require_identifier(check["code"], "STATE_SHAPE")
+        if check["resource_id"] is not None:
+            _require_identifier(check["resource_id"], "STATE_SHAPE")
+    if checks[0]["code"] != decision["message_code"]:
+        raise ContractViolation("STATE_SHAPE", "failed_checks_first")
+    structural = checks[0]["code"] == "STRUCTURAL_BUDGET_EXHAUSTED"
+    effect = checks[1:] if structural else checks
+    claim_set = [check["code"] for check in effect] == ["RESOURCE_CLAIM_SET"]
+    if (
+        (structural and checks[0]["resource_id"] is not None)
+        or structural != (decision["structural_gate"] is False)
+        or bool(effect) != (decision["effect_gate"] is False)
+        or any(check["code"] == "STRUCTURAL_BUDGET_EXHAUSTED" for check in effect)
+        or any((check["resource_id"] is None) != claim_set for check in effect)
+        or (not claim_set and any(check["code"] == "RESOURCE_CLAIM_SET" for check in effect))
+    ):
+        raise ContractViolation("STATE_SHAPE", "failed_checks_gates")
 
 
 def _check_receipt_fields(receipt: Mapping[str, Any], fields: frozenset[str]) -> None:
@@ -2627,10 +3289,11 @@ def _check_stored_result(result: Mapping[str, Any]) -> None:
 def _check_stored_event(event: Mapping[str, Any]) -> None:
     """An event in the form `AppendOnlyLedger.append` writes it.
 
-    Of the payloads, the two whose fields an operation reads - the observer projection
-    and the export read a refusal's disposition and an execution's outcome - are held to
-    their form as well. The others no operation reads; their contents are bound by the
-    chain alone.
+    Three payloads are held to their form here as well, because an operation reads their
+    fields. The observer projection and the export read a refusal's disposition and an
+    execution's outcome, and the commit reads the permit a refused report names. The payload
+    of a rotation is read by the chain itself (_rotation_target), and the contents of the
+    others are bound by the chain alone.
     """
     _require_exact_keys(event, LEDGER_EVENT_FIELDS, "STATE_SHAPE")
     _require_non_negative_int(event["event_index"], "STATE_SHAPE")
@@ -2649,10 +3312,25 @@ def _check_stored_event(event: Mapping[str, Any]) -> None:
             payload, {"execution_request_hash", "receipt_seed"}, "STATE_SHAPE"
         )
         _require_sha256(payload["execution_request_hash"], "STATE_SHAPE")
-        seed = _require_mapping(payload["receipt_seed"], "STATE_SHAPE")
+        seed = payload["receipt_seed"]
         _check_receipt_fields(seed, RECEIPT_SEED_FIELDS)
         if seed["downstream_receipt_hash"] is not None:
             _require_sha256(seed["downstream_receipt_hash"], "STATE_SHAPE")
+    elif kind == EXECUTION_REPORT_REFUSED:
+        _require_exact_keys(payload, REFUSED_REPORT_FIELDS, "STATE_SHAPE")
+        _require_sha256(payload["permit_hash"], "STATE_SHAPE")
+        _require_sha256(payload["execution_request_hash"], "STATE_SHAPE")
+        _require_identifier(payload["refusal_code"], "STATE_SHAPE")
+        # The outcome is read as text first, as a receipt's is, since a set lookup on a list
+        # raises a bare TypeError.
+        _require_identifier(payload["outcome"], "STATE_SHAPE")
+        if payload["outcome"] not in EXECUTION_OUTCOMES:
+            raise ContractViolation("STATE_SHAPE", "refused report outcome")
+        # A receipt hash travels with a COMMITTED report and with no other, as the request check holds it.
+        if (payload["outcome"] == "COMMITTED") != (payload["downstream_receipt_hash"] is not None):
+            raise ContractViolation("STATE_SHAPE", "refused report receipt")
+        if payload["downstream_receipt_hash"] is not None:
+            _require_sha256(payload["downstream_receipt_hash"], "STATE_SHAPE")
 
 
 MAX_PERMIT_TTL_SECONDS = 900
@@ -2749,16 +3427,15 @@ def _state_locked(required_scope: str) -> Any:
                             self._key,
                             self._snapshot_state(),
                         )
-                        # Under the store's guard, like the INSERT above it and like the
-                        # read path's own commit. A commit is a statement on the stored
-                        # file; leaving it outside meant one decorator kept the promise
-                        # the other made. Named limit: a commit-time artefact error was
-                        # NOT reproduced here - corrupting the row page after the INSERT
-                        # still committed, the page being cached - so this is symmetry
-                        # and enumeration, not a closed measurement.
+                        # Under the store's guard, like the INSERT above it. A commit is a
+                        # statement on the stored file. Named limit: a commit-time artefact
+                        # error was NOT reproduced here - corrupting the row page after the
+                        # INSERT still committed, the page being cached - so this is
+                        # symmetry and enumeration, not a closed measurement.
                         with store._translate():
                             connection.commit()
                         rollback_state = None
+                        self._adopt_resolver_configuration = False
                         raise
                     store.save(
                         connection,
@@ -2770,22 +3447,23 @@ def _state_locked(required_scope: str) -> Any:
                     with store._translate():
                         connection.commit()
                     rollback_state = None
+                    # The store now holds this process's own resolver record, so no other is adopted.
+                    self._adopt_resolver_configuration = False
                     return result
                 except BaseException:
                     # The in-memory state is restored even when the rollback itself
                     # raises; that error then reaches the caller instead, unless the
                     # restore or the closing of the connection raises after it.
                     try:
-                        if connection.in_transaction:
-                            with store._translate():
-                                connection.rollback()
+                        with store._translate():
+                            connection.rollback()
                     finally:
                         if rollback_state is not None:
                             # The signer registry first, so the snapshot is checked
                             # and filtered against the registry it was taken with.
                             self._permit_signer = signer_rollback[0]
                             self._permit_verifiers = dict(signer_rollback[1])
-                            self._restore_state(rollback_state)
+                            self._restore_state(rollback_state, loaded=False)
                     raise
                 finally:
                     connection.close()
@@ -2860,29 +3538,47 @@ class UniversalConnectionLedger:
         *,
         runtime_mode: str = "working",
         state_witness: Any = None,
+        adopt_resolver_configuration: bool = False,
+        event_signers: Sequence[EventSigner] | None = None,
     ) -> None:
         if runtime_mode not in {"working", "demonstration"}:
             raise ContractViolation("RUNTIME_MODE")
+        if type(adopt_resolver_configuration) is not bool:
+            raise ContractViolation("ADOPT_RESOLVER_CONFIGURATION")
         self._protected_store = None
+        profile = _native_copy(profile)
+        declaration = _native_copy(declaration)
         validate_profile(profile)
         validate_declaration(declaration, profile)
+        _require_native_text(profile, "PROFILE_FIELDS")
+        _require_native_text(declaration, "DECLARATION_FIELDS")
         if lineage is not None and type(lineage) is not DeclarationLineage:
             raise ContractViolation("LINEAGE_INVALID")
         self._lineage = lineage
         if (
-            isinstance(permit_ttl_seconds, bool)
-            or not isinstance(permit_ttl_seconds, int)
+            type(permit_ttl_seconds) is not int
             or not 1 <= permit_ttl_seconds <= MAX_PERMIT_TTL_SECONDS
         ):
             raise ContractViolation("PERMIT_TTL")
-        self.profile = copy.deepcopy(dict(profile))
-        self.declaration = copy.deepcopy(dict(declaration))
+        self.profile = profile
+        self.declaration = declaration
         self.profile_hash = sha256_hex(self.profile)
         self.declaration_hash = sha256_hex(self.declaration)
         self._key = signing_key
         self.clock = clock or SystemClock()
         self._evidence_resolver = evidence_resolver
         self._control_resolver = control_resolver
+        # Resolver wiring is process-local; the state records it so that a process
+        # wired otherwise cannot open a state another process wrote. The record is the
+        # wiring this process was constructed with. A process constructed to adopt a new
+        # wiring accepts the one record it first finds in the state instead of its own,
+        # until the state holds its own; see _require_resolver_record.
+        self._resolver_configuration = {
+            "evidence_resolver": _resolver_wiring(evidence_resolver),
+            "control_resolver": _resolver_wiring(control_resolver),
+        }
+        self._adopt_resolver_configuration = adopt_resolver_configuration
+        self._adopted_resolver_record: dict[str, Any] | None = None
         # Active permit signer plus a key_id-routed verifier registry. The
         # default is the reference HMAC envelope signer; an asymmetric signer
         # (e.g. Ed25519DetachedSigner) is a drop-in through the same protocol.
@@ -2910,7 +3606,7 @@ class UniversalConnectionLedger:
             if state_witness is not None:
                 raise ContractViolation("RUNTIME_MODE", "witness in demonstration mode")
             self._state_store = SQLiteStateStore(state_path) if state_path is not None else None
-        self.ledger = AppendOnlyLedger(signing_key, self.clock, event_signer)
+        self.ledger = AppendOnlyLedger(signing_key, self.clock, event_signer, event_signers=event_signers)
         self.permit_ttl_seconds = permit_ttl_seconds
         self.status = "DRAFT"
         self.activated_at: str | None = None
@@ -2923,8 +3619,14 @@ class UniversalConnectionLedger:
         # a restored 2.0.0 state (STATE_VERSION_EARLIER_IDENTITY), and no key recorded since.
         self._earlier_identity_keys: frozenset[str] = frozenset()
         self.execution_replays: dict[str, tuple[str, dict[str, Any]]] = {}
+        # The free structural budget, and the escrow committed actions filled for the
+        # actions that discharge their obligations; their sum never grows.
         self.structural_remaining = self.declaration["structural_budget"]["capacity"]
+        self.structural_escrow = 0
         self.committed_resources: list[tuple[datetime, dict[str, int]]] = []
+        # The window usage a successor took from its predecessor at activation, in the same
+        # form. It counts in every window as the commitments do and is never added to.
+        self.carried_resources: list[tuple[datetime, dict[str, int]]] = []
         self.receipt_hashes: list[str] = []
 
         self._actions = {
@@ -2954,7 +3656,6 @@ class UniversalConnectionLedger:
             )
             if persisted is not None:
                 self._restore_state(persisted)
-                self._assert_integrity()
 
     # ---- permit signing key custody (reference semantics) ------------------
     @staticmethod
@@ -2997,6 +3698,74 @@ class UniversalConnectionLedger:
         self._permit_signer = new_signer
 
     @_state_locked(ROLE_GOVERNANCE)
+    def rotate_event_signer(
+        self,
+        actor_scope: str | None = None,
+    ) -> str:
+        """Move the event chain to the next key of the configured history.
+
+        The engine is constructed with the chain's key history in order
+        (`event_signers`), the next key included, so the rotation needs no
+        repetition after a restart. The rotation event names that key and is
+        signed by the key in force; the new key signs the events after it, up to
+        and including the next rotation. Every check runs before the event is
+        appended. The new key must sign a probe that its own verifier accepts,
+        and no other key this engine holds may accept that signature under its
+        own key_id, a key held only for verifying included, since another key_id
+        over the same key retires nothing. Returns the rotation's event hash.
+
+        A key that can no longer sign, destroyed or held only as a public key,
+        cannot be rotated away from, since the rotation is signed by it; such a
+        chain needs a new declaration. Retirement holds for a verifier that
+        pinned a chain head from after the rotation. A chain cut off before the
+        rotation still verifies, and whoever holds the earlier key can extend it.
+        """
+        self._assert_integrity()
+        signers = self.ledger._event_signers
+        position = self.ledger._segment()
+        if position + 1 >= len(signers):
+            raise ContractViolation("EVENT_SIGNER_ROTATION_TARGET")
+        target = signers[position + 1]
+        identity = _declared_signer_identity(target)
+        if identity is None:
+            raise ContractViolation("EVENT_SIGNER_HISTORY")
+        connector_id = self.declaration["connector"]["connector_id"]
+        if self._lineage is not None and identity[1] in self._lineage.retired_event_key_ids(connector_id):
+            raise ContractViolation("EVENT_SIGNER_RETIRED", identity[1])
+        payload = {"key_id": identity[1], "algorithm": identity[0]}
+        # A key id the chain cannot record is refused here, before the registry is written.
+        canonical_json(payload)
+        try:
+            probe = _signed_envelope(target.sign(EVENT_SIGNER_PROBE))
+        except ContractViolation as exc:
+            raise ContractViolation("EVENT_SIGNER_POSSESSION", exc.code) from exc
+        if (
+            set(probe) != SIGNATURE_ENVELOPE_FIELDS
+            or (probe["algorithm"], probe["key_id"]) != identity
+            or not target.verify(EVENT_SIGNER_PROBE, probe)
+        ):
+            raise ContractViolation("EVENT_SIGNER_POSSESSION")
+        holders = [signer for index, signer in enumerate(signers) if index != position + 1]
+        holders += [HmacDetachedSigner(self._key, "engine-signing-key"), self._permit_signer]
+        holders += list(self._permit_verifiers.values())
+        for holder in holders:
+            # Whoever accepts the new key's signature under its own name holds the same key.
+            if holder.verify(EVENT_SIGNER_PROBE, {**probe, "key_id": getattr(holder, "key_id", None)}):
+                raise ContractViolation("EVENT_SIGNER_KEY_REUSED")
+        # Every key of a history of more than one declares an identity, the retiring one included.
+        retiring = _declared_signer_identity(signers[position])
+        if self._lineage is not None:
+            # Recorded before the event. In a registry of its own the key then stays retired when the
+            # append is lost; in working mode both belong to one bundle, stored together or not at all.
+            self._lineage.retire_event_key(connector_id, retiring[1])
+        return self.ledger.append(
+            EVENT_SIGNER_ROTATED,
+            ROLE_GOVERNANCE,
+            self.declaration["declaration_id"],
+            payload,
+        )
+
+    @_state_locked(ROLE_GOVERNANCE)
     def revoke_permit_key(
         self,
         key_id: str,
@@ -3018,7 +3787,9 @@ class UniversalConnectionLedger:
         process restart.
         """
         self._assert_integrity()
-        if key_id not in self._permit_verifiers:
+        # A key id of a str subclass can compare equal to a registered one while the revoked
+        # set stores its characters, and a restart would then admit the revoked key.
+        if type(key_id) is not str or key_id not in self._permit_verifiers:
             raise ContractViolation("PERMIT_KEY_NOT_REGISTERED")
         if key_id == self._permit_signer.key_id:
             raise ContractViolation("PERMIT_KEY_ACTIVE")
@@ -3054,10 +3825,55 @@ class UniversalConnectionLedger:
         if not verifier.verify(record.permit_hash.encode("ascii"), envelope):
             raise IntegrityViolation("PERMIT_SIGNATURE_FAILURE")
 
+    def _derived_key(self, label: str) -> bytes:
+        """A key for one purpose, derived from the constructor signing key under its own label.
+
+        The reference default uses the signing key itself for permits, events and the stored
+        state. A component that needs a MAC of its own derives its key here, so a MAC it
+        writes cannot be taken for one of those. The label names the purpose; it is a literal
+        of the calling module, never a value from outside.
+        """
+        return hmac.new(
+            self._key, b"nc25ol-derived-key/v1\x00" + label.encode("ascii"), hashlib.sha256
+        ).digest()
+
+    def _require_resolver_record(self, stored: Any) -> None:
+        """Refuse a stored resolver record that is malformed or names another wiring.
+
+        A process constructed with adopt_resolver_configuration accepts, besides its
+        own wiring, the first other record it finds, which is the wiring it replaces. Its next
+        write records its own, after which a process still wired the old way refuses the
+        state, unless that process was itself constructed to adopt and has adopted no other one.
+        So construct only the processes of the new wiring that way. A process that has adopted
+        one record refuses a third. The adoption ends once the store holds this process's own
+        record, by its own confirmed write or because it was there when the state was loaded,
+        and from then on another record is refused here too, the replaced one included. This
+        check changes nothing; _restore_checked_state takes the record over once the whole
+        state has passed.
+        """
+        if not isinstance(stored, Mapping):
+            raise IntegrityViolation("STATE_SHAPE", "resolver_configuration")
+        _require_exact_keys(stored, {"evidence_resolver", "control_resolver"}, "STATE_SHAPE")
+        for place in stored.values():
+            if not isinstance(place, Mapping):
+                raise IntegrityViolation("STATE_SHAPE", "resolver_configuration")
+            _require_exact_keys(place, {"wired", "configuration_id"}, "STATE_SHAPE")
+            if type(place["wired"]) is not bool or (
+                place["configuration_id"] is not None
+                and (not place["wired"] or not isinstance(place["configuration_id"], str)
+                     or not IDENTIFIER_RE.fullmatch(place["configuration_id"]))
+            ):
+                raise IntegrityViolation("STATE_SHAPE", "resolver_configuration")
+        if stored != self._resolver_configuration and not (
+            self._adopt_resolver_configuration and self._adopted_resolver_record in (None, stored)
+        ):
+            raise IntegrityViolation("STATE_RESOLVER_CONFIGURATION_MISMATCH")
+
     def _snapshot_state(self) -> dict[str, Any]:
         return {
             "state_version": STATE_VERSION,
             "earlier_identity_keys": sorted(self._earlier_identity_keys),
+            "resolver_configuration": copy.deepcopy(self._resolver_configuration),
             "profile_hash": self.profile_hash,
             "declaration_hash": self.declaration_hash,
             "permit_ttl_seconds": self.permit_ttl_seconds,
@@ -3094,9 +3910,14 @@ class UniversalConnectionLedger:
                 )
             },
             "structural_remaining": self.structural_remaining,
+            "structural_escrow": self.structural_escrow,
             "committed_resources": [
                 {"committed_at": utc_text(instant), "debits": copy.deepcopy(debits)}
                 for instant, debits in self.committed_resources
+            ],
+            "carried_resources": [
+                {"committed_at": utc_text(instant), "debits": copy.deepcopy(debits)}
+                for instant, debits in self.carried_resources
             ],
             "receipt_hashes": copy.deepcopy(self.receipt_hashes),
             "ledger_events": self.ledger.events_copy(),
@@ -3140,7 +3961,7 @@ class UniversalConnectionLedger:
         to the grant contract, less the expiry check that belongs to the moment of issue; a
         decision, a permit body, an idempotency result and a replay receipt to the fields
         their creation writes, the permit body and the receipt under their own hashes; and an
-        event the chain has verified to the fields `append` writes and, for the two payloads
+        event the chain has verified to the fields `append` writes and, for the three payloads
         an operation reads, to their form. A value nested deeper than any record admits is
         refused before anything copies it, and the store refuses text its parser cannot
         read. Each refusal is an IntegrityViolation: STATE_SHAPE, or for an idempotency
@@ -3148,8 +3969,9 @@ class UniversalConnectionLedger:
 
         Residual: the row has already passed the store's MAC check, so a snapshot shaped like
         that comes only from a holder of the keys or from a faulty writer. Each record is
-        checked on its own: whether records agree with one another - a decision's permit
-        present, a receipt among the receipt hashes, a permit's grant stored - is not checked,
+        checked on its own, except that a refused report is held to the permit it names.
+        Whether records agree with one another otherwise - a decision's permit present, a
+        receipt among the receipt hashes, a permit's grant stored - is not checked,
         nor are the payloads no operation reads, nor a permit's signature, which the reads
         that use a permit verify. A record that keeps its form and changes its content is
         restored without a refusal: on reopen no rollback check runs, and on the per-call
@@ -3192,8 +4014,12 @@ class UniversalConnectionLedger:
         if not isinstance(anchor, Mapping) or anchor.get("event_hash") != seen["head_hash"]:
             raise IntegrityViolation("STATE_ROLLBACK")
 
-    def _restore_state(self, state: Mapping[str, Any]) -> None:
+    def _restore_state(self, state: Mapping[str, Any], *, loaded: bool = True) -> None:
         """Validate and stage a stored representation before installing any of it.
+
+        `loaded` says that the state comes from the store. It is false for the snapshot that a
+        failed call puts back, which carries this process's resolver record although the store
+        does not, so that record ends no adoption.
 
         Stored contract faults are server-side integrity failures. Preserve
         their code and detail while keeping them off the client-error channel.
@@ -3201,13 +4027,13 @@ class UniversalConnectionLedger:
         historical grants: a grant may have expired since it was issued.
         """
         try:
-            self._restore_checked_state(state)
+            self._restore_checked_state(state, loaded)
         except IntegrityViolation:
             raise
         except ContractViolation as exc:
             raise IntegrityViolation(exc.code, exc.detail) from exc
 
-    def _restore_checked_state(self, state: Mapping[str, Any]) -> None:
+    def _restore_checked_state(self, state: Mapping[str, Any], loaded: bool) -> None:
         # First, before anything that copies or compares: a value nested past the
         # interpreter's recursion limit stops a deep copy as a bare RecursionError.
         # Nothing written honestly lies deeper than this. Events and grants sit two
@@ -3239,8 +4065,19 @@ class UniversalConnectionLedger:
         earlier = isinstance(state, Mapping) and state.get("state_version") == STATE_VERSION_EARLIER_IDENTITY
         if not earlier:
             required.add("earlier_identity_keys")
+        # A 2.1.0 or 2.0.0 state predates the resolver record and gains it at its next write. A state of
+        # any other version carries it, so a state of an unknown version still reaches the version check.
+        before_record = isinstance(state, Mapping) and state.get("state_version") in (
+            STATE_VERSION_BEFORE_RESOLVER_RECORD, STATE_VERSION_EARLIER_IDENTITY
+        )
+        if not before_record:
+            required.add("resolver_configuration")
+            required.add("structural_escrow")
+            required.add("carried_resources")
         _require_exact_keys(state, required, "STATE_FIELDS")
-        if state["state_version"] not in (STATE_VERSION, STATE_VERSION_EARLIER_IDENTITY):
+        if state["state_version"] not in (
+            STATE_VERSION, STATE_VERSION_BEFORE_RESOLVER_RECORD, STATE_VERSION_EARLIER_IDENTITY
+        ):
             raise IntegrityViolation("STATE_VERSION")
         if state["profile_hash"] != self.profile_hash:
             raise IntegrityViolation("STATE_PROFILE_MISMATCH")
@@ -3248,12 +4085,18 @@ class UniversalConnectionLedger:
             raise IntegrityViolation("STATE_DECLARATION_MISMATCH")
         if state["permit_ttl_seconds"] != self.permit_ttl_seconds:
             raise IntegrityViolation("STATE_PERMIT_TTL_MISMATCH")
+        if "resolver_configuration" in state:
+            self._require_resolver_record(state["resolver_configuration"])
         if not isinstance(state["status"], str) or state["status"] not in {"DRAFT", "ACTIVE", "SUPERSEDED"}:
             raise IntegrityViolation("STATE_STATUS")
         if state["activated_at"] is not None:
             parse_utc(state["activated_at"])
         _require_non_negative_int(state["structural_remaining"], "STATE_SHAPE")
-        if state["structural_remaining"] > self.declaration["structural_budget"]["capacity"]:
+        _require_non_negative_int(state.get("structural_escrow", 0), "STATE_SHAPE")
+        if (
+            state["structural_remaining"] + state.get("structural_escrow", 0)
+            > self.declaration["structural_budget"]["capacity"]
+        ):
             raise IntegrityViolation("STATE_SHAPE", "structural_remaining")
         if not isinstance(state["ledger_events"], list) or not all(
             isinstance(event, Mapping) for event in state["ledger_events"]
@@ -3280,11 +4123,6 @@ class UniversalConnectionLedger:
             _require_sha256(receipt_hash, "STATE_SHAPE")
         if not isinstance(state["grants"], dict):
             raise IntegrityViolation("STATE_GRANTS")
-        if not all(
-            isinstance(key, str) and isinstance(value, Mapping)
-            for key, value in state["grants"].items()
-        ):
-            raise IntegrityViolation("STATE_SHAPE", "grants")
         for grant_id, grant in state["grants"].items():
             try:
                 self._validate_grant(grant, issuing=False)
@@ -3309,7 +4147,6 @@ class UniversalConnectionLedger:
 
         permits: dict[str, PermitRecord] = {}
         for permit_hash, value in state["permits"].items():
-            _require_mapping(value, "STATE_PERMIT_FIELDS")
             _require_exact_keys(
                 value,
                 {
@@ -3326,7 +4163,12 @@ class UniversalConnectionLedger:
                 raise IntegrityViolation("STATE_PERMIT_KEY_MISMATCH")
             _require_sha256(permit_hash, "STATE_SHAPE")
             _require_mapping(value["body"], "STATE_SHAPE")
-            if type(value["consumed"]) is not bool or type(value["reservation_active"]) is not bool:
+            if (
+                type(value["consumed"]) is not bool
+                or type(value["reservation_active"]) is not bool
+                # The commit that consumes a permit ends its reservation with it.
+                or (value["consumed"] and value["reservation_active"])
+            ):
                 raise IntegrityViolation("STATE_SHAPE", "permit flags")
             if value["invalidated_reason"] is not None:
                 _require_identifier(value["invalidated_reason"], "STATE_SHAPE")
@@ -3359,8 +4201,7 @@ class UniversalConnectionLedger:
             restored: dict[str, tuple[str, dict[str, Any]]] = {}
             for key, pair in source.items():
                 if (
-                    not isinstance(key, str)
-                    or not isinstance(pair, list)
+                    not isinstance(pair, list)
                     or len(pair) != 2
                     or not isinstance(pair[0], str)
                     or not SHA256_RE.fullmatch(pair[0])
@@ -3374,7 +4215,6 @@ class UniversalConnectionLedger:
         if not isinstance(state["committed_resources"], list):
             raise IntegrityViolation("STATE_COMMITTED_RESOURCES")
         for item in state["committed_resources"]:
-            _require_mapping(item, "STATE_COMMITTED_RESOURCE_FIELDS")
             _require_exact_keys(
                 item,
                 {"committed_at", "debits"},
@@ -3385,6 +4225,19 @@ class UniversalConnectionLedger:
                 _require_identifier(resource_id, "STATE_SHAPE")
                 _require_non_negative_int(amount, "STATE_SHAPE")
             committed_resources.append(
+                (parse_utc(item["committed_at"]), copy.deepcopy(item["debits"]))
+            )
+        # The window usage taken from a predecessor, in the same form. A state before 2.2.0
+        # predates the carry and loads with none.
+        carried_resources: list[tuple[datetime, dict[str, int]]] = []
+        carried_items = state.get("carried_resources", [])
+        if not isinstance(carried_items, list):
+            raise IntegrityViolation("STATE_SHAPE", "carried_resources")
+        for item in carried_items:
+            _require_exact_keys(item, {"committed_at", "debits"}, "STATE_SHAPE")
+            _stored_amounts(item["debits"], "carried_resources")
+            _stored_time(item["committed_at"], "carried_resources")
+            carried_resources.append(
                 (parse_utc(item["committed_at"]), copy.deepcopy(item["debits"]))
             )
 
@@ -3413,7 +4266,6 @@ class UniversalConnectionLedger:
             try:
                 _check_receipt_fields(receipt, RECEIPT_FIELDS)
                 _require_sha256(receipt["ledger_event_hash"], "STATE_SHAPE")
-                _require_sha256(receipt["receipt_hash"], "STATE_SHAPE")
                 # Stored under its permit, and sealed by its own hash as issued.
                 if receipt["permit_hash"] != key or receipt["receipt_hash"] != sha256_hex(
                     {field: item for field, item in receipt.items() if field != "receipt_hash"}
@@ -3435,15 +4287,33 @@ class UniversalConnectionLedger:
             if key_id not in revoked_keys
         }
         events = copy.deepcopy(state["ledger_events"])
-        candidate_chain = AppendOnlyLedger(self._key, self.clock, self.ledger._event_signer)
+        candidate_chain = AppendOnlyLedger(self._key, self.clock, event_signers=self.ledger._event_signers)
         candidate_chain._restore_events(events)
         if not candidate_chain.verify():
             raise IntegrityViolation("LEDGER_CHAIN_FAILURE")
         # After the chain: an event the chain refuses is a chain failure, and only an
         # event it admits is held to the form `append` writes.
+        # A refused report is also held to the permit it names. That permit is one this state
+        # holds, unconsumed and invalidated for the code the event names, its intent is the
+        # event's subject, and no permit is named twice with one outcome. The commit appends the
+        # event only for such a permit, an invalidation is never replaced, and the commit reads
+        # the event as the fact that the permit's report of that outcome is recorded.
+        reported: set[tuple[str, str]] = set()
         for event in events:
             try:
                 _check_stored_event(event)
+                if event["event_type"] == EXECUTION_REPORT_REFUSED:
+                    named = permits.get(event["payload"]["permit_hash"])
+                    report = (event["payload"]["permit_hash"], event["payload"]["outcome"])
+                    if (
+                        report in reported
+                        or named is None
+                        or named.consumed
+                        or named.invalidated_reason != event["payload"]["refusal_code"]
+                        or event["subject_ref"] != named.body["intent_id"]
+                    ):
+                        raise ContractViolation("STATE_SHAPE", "refused report permit")
+                    reported.add(report)
             except ContractViolation as exc:
                 raise IntegrityViolation("STATE_SHAPE", f"event: {exc.detail}") from exc
 
@@ -3459,9 +4329,17 @@ class UniversalConnectionLedger:
         self._earlier_identity_keys = earlier_keys
         self.execution_replays = execution_replays
         self.structural_remaining = state["structural_remaining"]
+        self.structural_escrow = state.get("structural_escrow", 0)
         self.committed_resources = committed_resources
+        self.carried_resources = carried_resources
         self.receipt_hashes = receipts
         self.ledger._restore_events(events)
+        wiring = state.get("resolver_configuration")
+        if wiring == self._resolver_configuration:
+            if loaded:
+                self._adopt_resolver_configuration = False
+        elif wiring is not None:
+            self._adopted_resolver_record = copy.deepcopy(dict(wiring))
 
     def _check_stored_permit_body(self, body: Mapping[str, Any], permit_hash: str) -> None:
         """A permit body in the form `evaluate_intent` issues it, under its own hash.
@@ -3469,7 +4347,15 @@ class UniversalConnectionLedger:
         Its signature is not checked here: a permit signed under a key revoked since is
         a legitimate record, and the reads that use a permit verify it themselves.
         """
-        _require_exact_keys(body, PERMIT_BODY_FIELDS, "STATE_SHAPE")
+        # A permit body of the earlier form seals no payload hash and is the field set without
+        # one. The state format admits it under its own hash like any other body. A body issued
+        # with the field and stored without it hashes to another value and is refused below.
+        earlier = "payload_hash" not in body
+        _require_exact_keys(
+            body,
+            PERMIT_BODY_FIELDS_BEFORE_PAYLOAD_HASH if earlier else PERMIT_BODY_FIELDS,
+            "STATE_SHAPE",
+        )
         if body["message_type"] != "execution_permit":
             raise ContractViolation("STATE_SHAPE", "message_type")
         for key in (
@@ -3479,9 +4365,16 @@ class UniversalConnectionLedger:
             _require_identifier(body[key], "STATE_SHAPE")
         _require_sha256(body["request_hash"], "STATE_SHAPE")
         _require_sha256(body["state_anchor_hash"], "STATE_SHAPE")
+        if not earlier:
+            _require_sha256(body["payload_hash"], "STATE_SHAPE")
         if not self._binding_matches(body["binding"]):
             raise ContractViolation("STATE_SHAPE", "binding")
         _require_non_negative_int(body["structural_cost"], "STATE_SHAPE")
+        # A live permit's hold is read through its action in the profile, so the action
+        # must be the profile's, at the cost the profile gives it.
+        action = self._actions.get(body["action_id"])
+        if action is None or body["structural_cost"] != action["structural_cost"]:
+            raise ContractViolation("STATE_SHAPE", "action")
         _stored_amounts(body["resource_claims"], "resource_claims")
         if not (
             body["gate_engaged"] is True
@@ -3515,7 +4408,7 @@ class UniversalConnectionLedger:
         if not self.ledger.verify():
             raise IntegrityViolation("LEDGER_CHAIN_FAILURE")
 
-    def _assert_active(self, *, superseded_commit: bool = False) -> datetime:
+    def _assert_active(self, *, superseded_commit: bool = False, now: datetime | None = None) -> datetime:
         # A superseded declaration admits no new work. Only the commit of a permit
         # issued before the supersession is still accepted: its reservation was left
         # out of the capacity carried to the successor, so its debit stays here.
@@ -3523,7 +4416,7 @@ class UniversalConnectionLedger:
             raise ContractViolation("DECLARATION_SUPERSEDED")
         if self.status not in {"ACTIVE", "SUPERSEDED"}:
             raise ContractViolation("DECLARATION_NOT_ACTIVE")
-        now = self._now()
+        now = self._now() if now is None else now
         if not (
             parse_utc(self.declaration["effective_from"])
             <= now
@@ -3568,10 +4461,19 @@ class UniversalConnectionLedger:
         if activated_by != self.declaration["governance"]["approval_owner_id"]:
             raise ContractViolation("ACTIVATION_ACTOR_UNAUTHORIZED")
         if (
-            not isinstance(approval_evidence_ref, str)
+            type(approval_evidence_ref) is not str
             or not approval_evidence_ref
         ):
             raise ContractViolation("ACTIVATION_EVIDENCE_REQUIRED")
+        # Text the chain cannot record is refused here, before the lineage is asked.
+        canonical_json(approval_evidence_ref)
+        # An earlier DOI of the core opens a stored state and starts no new one, except for the
+        # declaration the lineage already names, since the close that named it is final.
+        if (
+            not self.profile["core_anchor"] == self.declaration["core_anchor"] == CORE_ANCHOR
+            and not self._named_by_the_lineage()
+        ):
+            raise ContractViolation("CORE_ANCHOR_MISMATCH")
         now = self._now()
         if not (
             parse_utc(self.declaration["effective_from"])
@@ -3579,7 +4481,8 @@ class UniversalConnectionLedger:
             < parse_utc(self.declaration["expires_at"])
         ):
             raise ContractViolation("DECLARATION_OUTSIDE_VALIDITY")
-        # Last before the event, so a refused activation never moves the lineage.
+        # Last before the event, so no refusal above moves the lineage. When the append below fails
+        # after a registry of its own was written, the same declaration activates again.
         if self._lineage is None:
             # Without the lineage registry nothing can show a predecessor was closed
             # or that its capacity is not being replenished, so only a genesis
@@ -3588,35 +4491,95 @@ class UniversalConnectionLedger:
             if self.declaration["revision"]["revision_index"] != 0:
                 raise ContractViolation("REVISION_LINEAGE_REQUIRED")
             structural_capacity = self.declaration["structural_budget"]["capacity"]
+            structural_escrow = 0
+            taken_usage: dict[str, Any] = {}
         else:
-            structural_capacity = self._lineage.admit(
+            genesis = _declared_signer_identity(self.ledger._event_signers[0])
+            admitted = self._lineage.admit_with_carry(
                 self.declaration["connector"]["connector_id"],
                 self.declaration_hash,
                 self.declaration["revision"]["revision_index"],
                 self.declaration["revision"]["revision_budget"],
                 self.declaration["revision"]["predecessor_declaration_hash"],
                 self.declaration["structural_budget"]["capacity"],
+                event_key_id=genesis[1] if genesis is not None else None,
             )
+            structural_capacity = admitted["effective_capacity"]
+            structural_escrow = admitted["effective_escrow"]
+            # The window usage of the resources this declaration limits. Usage of a
+            # resource it does not limit is left behind and counts nowhere.
+            taken_usage = {
+                resource_id: entries
+                for resource_id, entries in sorted(admitted["effective_usage"].items())
+                if resource_id in self._limits
+            }
+        payload = {
+            "activated_by": activated_by,
+            "approval_evidence_ref": approval_evidence_ref,
+            "profile_hash": self.profile_hash,
+            "declaration_hash": self.declaration_hash,
+            "revision_index": self.declaration["revision"]["revision_index"],
+            "predecessor_declaration_hash": self.declaration["revision"][
+                "predecessor_declaration_hash"
+            ],
+            "structural_capacity": structural_capacity,
+            "structural_escrow": structural_escrow,
+        }
+        # A successor records the window usage it takes, per resource the amount and the hash
+        # of its entries. A genesis takes none and its activation records none. The keys are the
+        # profile's resource ids, which name resources and not fields.
+        carried_window_usage = _usage_summary(taken_usage)
+        if self.declaration["revision"]["revision_index"] != 0:
+            payload["carried_window_usage"] = carried_window_usage
         self.ledger.append(
             "DECLARATION_ACTIVATED",
             ROLE_GOVERNANCE,
             self.declaration["declaration_id"],
-            {
-                "activated_by": activated_by,
-                "approval_evidence_ref": approval_evidence_ref,
-                "profile_hash": self.profile_hash,
-                "declaration_hash": self.declaration_hash,
-                "revision_index": self.declaration["revision"]["revision_index"],
-                "predecessor_declaration_hash": self.declaration["revision"][
-                    "predecessor_declaration_hash"
-                ],
-                "structural_capacity": structural_capacity,
-            },
+            payload,
+            declared_keys={id(carried_window_usage): frozenset(self._resources)},
         )
         self.status = "ACTIVE"
         self.activated_at = utc_text(now)
         self.structural_remaining = structural_capacity
+        self.structural_escrow = structural_escrow
+        self.carried_resources = [
+            (parse_utc(entry["at"]), {resource_id: entry["amount"]})
+            for resource_id, entries in taken_usage.items()
+            for entry in entries
+        ]
         return self.declaration_hash
+
+    def _named_by_the_lineage(self) -> bool:
+        """Whether the lineage names this declaration, as the successor of its closed head or as its open head."""
+        if self._lineage is None:
+            return False
+        record = self._lineage.record(self.declaration["connector"]["connector_id"])
+        return record is not None and self.declaration_hash == (
+            record["successor_declaration_hash"] or record["head_declaration_hash"]
+        )
+
+    def _window_usage_to_carry(self) -> dict[str, list[dict[str, Any]]]:
+        """The window usage this declaration carries to a successor, per resource it limits.
+
+        Every commitment and every entry this declaration itself took from its predecessor
+        counts at its instant. Every claim of a live permit counts at the permit's expires_at,
+        the latest moment it could still commit here, whatever the resource's
+        reservation_required says. Nothing is dropped by age, since the successor's windows
+        are not known here; the compaction bounds the size instead. The close reads the holds
+        of the live permits first, which settles the expired ones.
+        """
+        used = [*self.committed_resources, *self.carried_resources]
+        used += [
+            (parse_utc(record.body["expires_at"]), record.body["resource_claims"])
+            for record in self.permits.values()
+            if record.reservation_active
+        ]
+        usage = {
+            resource_id: _compacted_usage(
+                [(instant, claims[resource_id]) for instant, claims in used if resource_id in claims])
+            for resource_id in sorted(self._limits)
+        }
+        return {resource_id: found for resource_id, found in usage.items() if found}
 
     def _assert_revision_head(self) -> None:
         """With a lineage registry, only its open head admits new work.
@@ -3634,14 +4597,62 @@ class UniversalConnectionLedger:
         self,
         successor_declaration_hash: str,
         actor_scope: str | None = None,
+        *,
+        successor_declaration: Mapping[str, Any] | None = None,
+        successor_profile: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Close this declaration for one named successor in the lineage registry.
 
         Records DECLARATION_SUPERSEDED with the structural capacity carried to the
-        successor: the remaining capacity less the active reservations, whose permits
-        may still commit here. From then on this declaration admits no new grant or
-        evaluation; the successor activates only as the next revision, under the same
-        revision budget, with at most the carried capacity.
+        successor, the free budget less what the live permits hold (they may still commit
+        here), and the escrow carried apart from it, the escrow plus the escrow the live
+        holding permits would add. It records the window usage it carries as well, per
+        resource the amount and the hash of its entries (_window_usage_to_carry). From
+        then on this declaration admits no new grant or evaluation; the successor
+        activates only as the next revision, under the same revision budget, with the
+        carried escrow, at most the carried capacity, and the carried window usage
+        counting in its windows.
+
+        A close is final, so give the approved successor document as
+        `successor_declaration`, and its profile as `successor_profile` when it names
+        another one than this declaration. A document given here must hash to
+        `successor_declaration_hash`, and a profile to the hash the document names, and a
+        document that names another profile is refused without it (REVISION_SUCCESSOR_HASH).
+        The document must name the current core anchor (CORE_ANCHOR_MISMATCH), and it is held
+        to the declaration contract, to its place as the next revision of this connector and
+        to an end still ahead at the close, with the codes its construction and activation
+        would answer. A successor that is not activated before that end cannot be activated
+        later, and no other can take its place, so no declaration is then left that could
+        discharge the obligations still open. Without the document none of this is known
+        here. A close without escrow is then recorded all the same, and the connector waits
+        for a successor nobody has checked.
+
+        A close is refused with REVISION_ESCROW_IN_FLIGHT while a live permit of an action that
+        draws on the escrow could still commit here, because the escrow that permit holds would
+        be spent by neither declaration if it then ended without committing. A close that
+        carries escrow passes it to the successor whole, and it is refused with
+        REVISION_ESCROW_NOT_COVERED unless the successor document is given, declares a
+        structural capacity of at least the escrow carried, and selects an action that draws on
+        the escrow at a cost no higher than here. Each open obligation then keeps the budget for
+        one discharge, and a discharge that costs less in the successor leaves the rest of its
+        hold in the escrow. A declaration that draws on no escrow has no cost of its own to
+        compare, and it carries escrow only after a direct call of the registry, which none of
+        these checks hold. So open obligations delay a revision to a successor that could not
+        discharge them, and a discharge permit that is live at the close must end first, by its
+        commit, its expiry or its invalidation. The escrow a live holding permit would add is
+        carried as well, because it may still commit here. If that permit ends without
+        committing, its amount stays in the successor's escrow, so let holding permits end
+        before the close to avoid that price. Escrow that covers no obligation, this amount and
+        the rest that a cheaper discharge leaves, never returns to the free budget, and every
+        later close has to carry it to a successor that meets the same conditions.
+
+        The hash of the declaration given and its core anchor are checked before the registry
+        is asked. The hash of its profile, the other checks of the successor and those of the
+        escrow run inside the registry's close, after its own answers (a head already closed, a
+        repeated close, a former head, an exhausted revision budget) and before it writes, so a
+        close they refuse leaves this declaration the open head and the registry record unchanged.
+        Once this declaration is superseded, a repeat for the same successor returns the event
+        it recorded, and of these checks only the hash of the declaration given is made again.
         """
         self._assert_integrity()
         if self._lineage is None:
@@ -3649,6 +4660,12 @@ class UniversalConnectionLedger:
         successor = _require_sha256(successor_declaration_hash, "REVISION_SUCCESSOR_HASH")
         if successor == self.declaration_hash:
             raise ContractViolation("REVISION_SUCCESSOR_HASH", "a declaration cannot succeed itself")
+        successor_declaration = _native_copy(successor_declaration)
+        _require_native_text(successor_declaration, "DECLARATION_FIELDS")
+        successor_profile = _native_copy(successor_profile)
+        _require_native_text(successor_profile, "PROFILE_FIELDS")
+        if successor_declaration is not None and sha256_hex(successor_declaration) != successor:
+            raise ContractViolation("REVISION_SUCCESSOR_HASH", "the successor declaration has another hash")
         if self.status == "DRAFT":
             raise ContractViolation("DECLARATION_NOT_ACTIVE")
         if self.status == "SUPERSEDED":
@@ -3665,27 +4682,140 @@ class UniversalConnectionLedger:
             if recorded.get("successor_declaration_hash") == successor:
                 return copy.deepcopy(recorded)
             raise ContractViolation("REVISION_ALREADY_CLOSED")
-        carried = self.structural_remaining - self._active_structural_reserved(self._now())
-        carried = self._lineage.close(
+        if (
+            successor_declaration is not None
+            and _require_mapping(successor_declaration, "DECLARATION_FIELDS").get("core_anchor") != CORE_ANCHOR
+        ):
+            # A close is final, and what it names is a new activation, which names the current anchor.
+            raise ContractViolation("CORE_ANCHOR_MISMATCH", "the successor declaration names another anchor")
+        now = self._now()
+        _free_hold, draw_hold, escrow_hold = self._live_permit_holds(now)
+        carried = self.structural_remaining - self._active_structural_reserved(now)
+        # The escrow, and the escrow the live permits that hold it would move into this
+        # declaration, where nothing could draw it any more. The close is written only while
+        # no live permit draws on the escrow, so the first term is then the whole escrow.
+        carried_escrow = self._escrow_available(now) + escrow_hold
+
+        def refuse_a_successor_that_could_not_go_on() -> None:
+            # Run by the registry after its own checks and before it writes the close.
+            if draw_hold:
+                raise ContractViolation("REVISION_ESCROW_IN_FLIGHT", "a live permit may still draw on the escrow")
+            if carried_escrow:
+                capacity = (
+                    None if successor_declaration is None
+                    else _declared_structural_capacity(successor_declaration)
+                )
+                if capacity is None or capacity < carried_escrow:
+                    raise ContractViolation(
+                        "REVISION_ESCROW_NOT_COVERED",
+                        "the successor declaration is required while escrow is carried" if capacity is None
+                        else f"the successor declares a capacity of {capacity} and {carried_escrow} of escrow is carried",
+                    )
+            profile = self._successor_profile(successor_declaration, successor_profile)
+            if profile is None:
+                return
+            validate_declaration(successor_declaration, profile)
+            self._require_next_revision(successor_declaration, now)
+            if carried_escrow:
+                self._require_discharge(successor_declaration, profile)
+
+        closed = self._lineage.close_with_carry(
             self.declaration["connector"]["connector_id"],
             self.declaration_hash,
             successor,
             carried,
+            carried_escrow,
+            self._window_usage_to_carry(),
+            before_write=refuse_a_successor_that_could_not_go_on,
         )
+        carried_window_usage = _usage_summary(closed["carried_usage"])
         payload = {
             "declaration_hash": self.declaration_hash,
             "revision_index": self.declaration["revision"]["revision_index"],
             "successor_declaration_hash": successor,
-            "carried_capacity": carried,
+            "carried_capacity": closed["carried_capacity"],
+            "carried_escrow": closed["carried_escrow"],
+            "carried_window_usage": carried_window_usage,
         }
+        # The registry is closed by now, and it takes only figures the chain can record. The keys
+        # of the usage are the profile's resource ids, which name resources and not fields.
         self.ledger.append(
             "DECLARATION_SUPERSEDED",
             ROLE_GOVERNANCE,
             self.declaration["declaration_id"],
             payload,
+            declared_keys={id(carried_window_usage): frozenset(self._resources)},
         )
         self.status = "SUPERSEDED"
         return copy.deepcopy(payload)
+
+    def _successor_profile(
+        self, successor: Mapping[str, Any] | None, given: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        """The profile the successor document names, or None for a close that is given no document."""
+        if successor is None:
+            if given is not None:
+                raise ContractViolation("REVISION_SUCCESSOR_HASH", "a successor profile needs its declaration")
+            return None
+        binding = _require_mapping(successor.get("profile_binding"), "PROFILE_BINDING")
+        named = _require_sha256(binding.get("profile_hash"), "PROFILE_HASH")
+        if given is not None:
+            if sha256_hex(given) != named:
+                raise ContractViolation("REVISION_SUCCESSOR_HASH", "the successor profile has another hash")
+            validate_profile(given)
+            return given
+        if named != self.profile_hash:
+            raise ContractViolation(
+                "REVISION_SUCCESSOR_HASH", "the successor names another profile, which the close was not given"
+            )
+        return self.profile
+
+    def _require_next_revision(self, successor: Mapping[str, Any], now: datetime) -> None:
+        """Hold a successor document to its place in this connector's lineage and to an end after `now`."""
+        own, revision = self.declaration["revision"], successor["revision"]
+        if successor["connector"]["connector_id"] != self.declaration["connector"]["connector_id"]:
+            raise ContractViolation("REVISION_LINEAGE_UNKNOWN", "the successor declares another connector")
+        if revision["revision_budget"] != own["revision_budget"]:
+            raise ContractViolation(
+                "REVISION_BUDGET_CHANGED", f"{revision['revision_budget']} != {own['revision_budget']}"
+            )
+        if revision["revision_index"] != own["revision_index"] + 1:
+            raise ContractViolation(
+                "REVISION_INDEX_NOT_NEXT", f"{revision['revision_index']} after {own['revision_index']}"
+            )
+        if revision["predecessor_declaration_hash"].upper() != self.declaration_hash:
+            raise ContractViolation("REVISION_PREDECESSOR_NOT_HEAD")
+        if now >= parse_utc(successor["expires_at"]):
+            raise ContractViolation("DECLARATION_OUTSIDE_VALIDITY", "the validity of the successor has ended")
+
+    def _require_discharge(self, successor: Mapping[str, Any], profile: Mapping[str, Any]) -> None:
+        """Hold a successor that takes escrow to a discharge that one obligation's hold still pays for.
+
+        Every drawing action of one declaration costs the same (_check_escrow_pairing), so one
+        cost stands for them. A hold never pays for less than the discharge of the declaration it
+        was made under. Between two declarations that draw, no close this engine makes with
+        escrow to carry lets that cost rise, so the hold of an obligation opened under an earlier
+        revision pays as well. A
+        close recorded by a direct call of the registry can bring escrow to a declaration that
+        draws none. There is then no cost here to compare, and a dearer discharge of the successor
+        takes its rest from the other holds or from the free budget.
+        """
+        costs = [
+            [
+                action["structural_cost"] for action in document["action_alphabet"]
+                if action["action_id"] in declaration["instance_scope"]["action_ids"] and _draws_on_escrow(action)
+            ]
+            for document, declaration in ((profile, successor), (self.profile, self.declaration))
+        ]
+        if not costs[0]:
+            raise ContractViolation(
+                "REVISION_ESCROW_NOT_COVERED", "the successor selects no action that draws on the escrow"
+            )
+        if costs[1] and costs[0][0] > costs[1][0]:
+            raise ContractViolation(
+                "REVISION_ESCROW_NOT_COVERED",
+                f"a discharge costs {costs[0][0]} in the successor and {costs[1][0]} in this declaration",
+            )
 
     def _validate_grant(self, grant: Mapping[str, Any], *, issuing: bool = True) -> None:
         """The grant contract, at issue and on restore.
@@ -3743,7 +4873,6 @@ class UniversalConnectionLedger:
             or not grant["approval_evidence_ref"]
         ):
             raise ContractViolation("AUTHORITY_EVIDENCE_REQUIRED")
-        _deep_secret_scan(grant)
 
     def _grant_validity(
         self,
@@ -3760,6 +4889,16 @@ class UniversalConnectionLedger:
         if now >= parse_utc(grant["valid_until"]):
             return grant, "AUTHORITY_EXPIRED"
         return grant, None
+
+    @staticmethod
+    def _since_issue(record: PermitRecord, now: datetime) -> datetime:
+        """The time at which the declaration and the grant of an issued permit are judged.
+
+        Both were in force when the permit was issued. A clock that reads before one of them began is
+        therefore behind, which says nothing against the permit, so neither is asked about a time
+        before the issue. Their ends are asked of the clock as it reads.
+        """
+        return max(now, parse_utc(record.body["issued_at"]))
 
     @overload
     def issue_grant(self, grant: Mapping[str, Any], actor_scope: str | None = None,
@@ -3790,7 +4929,9 @@ class UniversalConnectionLedger:
         self._assert_integrity()
         self._assert_active()
         self._assert_revision_head()
+        grant = _native_copy(grant)
         self._validate_grant(grant)
+        _require_native_text(grant, "AUTHORITY_GRANT_FIELDS")
         grant_id = grant["grant_id"]
         grant_hash = sha256_hex(grant)
         if grant_id in self.grants:
@@ -3811,9 +4952,9 @@ class UniversalConnectionLedger:
             "AUTHORITY_GRANTED",
             ROLE_GOVERNANCE,
             grant_id,
-            {"grant": copy.deepcopy(dict(grant)), "grant_hash": grant_hash},
+            {"grant": grant, "grant_hash": grant_hash},
         )
-        self.grants[grant_id] = copy.deepcopy(dict(grant))
+        self.grants[grant_id] = grant
         return (grant_hash, True) if with_status else grant_hash
 
     @_state_locked(ROLE_GOVERNANCE)
@@ -3832,6 +4973,7 @@ class UniversalConnectionLedger:
             "reason_code",
             "evidence_ref",
         }
+        revocation = _native_copy(revocation)
         _require_exact_keys(revocation, required, "REVOCATION_FIELDS")
         if revocation["message_type"] != "authority_revocation":
             raise ContractViolation("REVOCATION_MESSAGE_TYPE")
@@ -3862,6 +5004,7 @@ class UniversalConnectionLedger:
             or not revocation["evidence_ref"]
         ):
             raise ContractViolation("REVOCATION_EVIDENCE_REQUIRED")
+        _require_native_text(revocation, "REVOCATION_FIELDS")
         # Idempotent by STATE, the way a consumed permit's exact replay is:
         # the grant is already revoked, so the caller's request is already
         # true and nothing is recorded again. Every field was still validated
@@ -3875,7 +5018,7 @@ class UniversalConnectionLedger:
             "AUTHORITY_REVOKED",
             ROLE_GOVERNANCE,
             grant_id,
-            copy.deepcopy(dict(revocation)),
+            revocation,
         )
         self.revoked_grants.add(grant_id)
         self._release_reservations(
@@ -3914,7 +5057,7 @@ class UniversalConnectionLedger:
         # refusal with an event, decided later. A non-object binding that fell
         # through to that refusal would make malformed input a permanent
         # decision in the signed chain and burn the caller's key.
-        binding = _require_mapping(intent["binding"], "INTENT_BINDING")
+        binding = intent["binding"]
         _require_exact_keys(binding, set(self._binding()), "INTENT_BINDING")
         # The VALUES' forms are shape too. The wire schema's patterns end in `$`, which
         # `re.search` also lets match before a trailing newline, so a value such as
@@ -3937,7 +5080,6 @@ class UniversalConnectionLedger:
             "target_system_id",
         ):
             _require_identifier(intent[key], "INTENT_IDENTIFIER")
-        parse_utc(intent["received_at"])
         for key in ("payload_hash", "history_summary_hash", "state_anchor_hash"):
             _require_sha256(intent[key], "INTENT_HASH")
         scope = _require_mapping(intent["scope"], "INTENT_SCOPE")
@@ -4020,28 +5162,25 @@ class UniversalConnectionLedger:
         except Exception as exc:
             raise ContractViolation("CONTROL_RESOLUTION_FAILED") from exc
         try:
-            if not isinstance(derived, Mapping) or set(derived) != set(
-                CONTROL_FIELDS
-            ):
+            derived = _native_copy(derived)
+            _require_native_text(derived, "CONTROL_RESOLUTION_INVALID")
+            if set(derived) != set(CONTROL_FIELDS):
                 raise ContractViolation("CONTROL_RESOLUTION_INVALID")
             resolved: dict[str, Any] = {}
             for field in CONTROL_BOOLEAN_FIELDS:
                 value = derived[field]
-                if not isinstance(value, Mapping) or set(value) != set(
-                    intent[field]
-                ):
+                if set(value) != set(intent[field]):
                     raise ContractViolation("CONTROL_RESOLUTION_INVALID")
                 if not all(isinstance(flag, bool) for flag in value.values()):
                     raise ContractViolation("CONTROL_RESOLUTION_INVALID")
                 resolved[field] = dict(value)
             ambiguity = derived[CONTROL_AMBIGUITY_FIELD]
-            if not isinstance(ambiguity, list):
-                raise ContractViolation("CONTROL_RESOLUTION_INVALID")
             _unique_ids(ambiguity, "AMBIGUITY_FLAGS", allow_empty=True)
             resolved[CONTROL_AMBIGUITY_FIELD] = list(ambiguity)
         except Exception as exc:
-            # Output the checks cannot read (a mapping that raises on access or
-            # iteration) is malformed like output they can read and refuse.
+            # Output the checks cannot read (a list or a null where a mapping belongs, a
+            # mapping that raises on access or iteration) is malformed like output they
+            # can read and refuse.
             raise ContractViolation("CONTROL_RESOLUTION_INVALID") from exc
         return resolved
 
@@ -4051,7 +5190,6 @@ class UniversalConnectionLedger:
         evidence: Mapping[str, Any],
         resolved_at: datetime,
     ) -> dict[str, Any]:
-        _deep_secret_scan(evidence)
         if self._evidence_resolver is None:
             return copy.deepcopy(dict(evidence))
         try:
@@ -4101,15 +5239,13 @@ class UniversalConnectionLedger:
             raise ContractViolation("EVIDENCE_MESSAGE_TYPE")
         if type(evidence["intent_id"]) is not str or evidence["intent_id"] != intent_id:
             raise ContractViolation("EVIDENCE_INTENT_MISMATCH")
-        parse_utc(evidence["collected_at"])
         if not isinstance(evidence["items"], list) or not evidence["items"]:
             raise ContractViolation("EVIDENCE_ITEMS")
         seen_types: set[str] = set()
         valid_types: set[str] = set()
         invalid_types: set[str] = set()
         allowed_statuses = {"VALID", "INVALID", "REVOKED", "EXPIRED"}
-        for raw in evidence["items"]:
-            item = _require_mapping(raw, "EVIDENCE_ITEM")
+        for item in evidence["items"]:
             _require_exact_keys(
                 item,
                 {"evidence_type", "ref", "sha256", "status"},
@@ -4134,7 +5270,6 @@ class UniversalConnectionLedger:
                 valid_types.add(evidence_type)
             else:
                 invalid_types.add(evidence_type)
-        _deep_secret_scan(evidence)
         return valid_types, invalid_types
 
     def _required_evidence_types(self, action_id: str) -> set[str]:
@@ -4149,7 +5284,7 @@ class UniversalConnectionLedger:
         selects: Callable[["PermitRecord"], bool],
         reason: str,
     ) -> None:
-        """Kill the selected unconsumed permits and free their capacity.
+        """Kill the selected permits that still hold a reservation and free their capacity.
 
         Every revocation path shares this: once a permit provably can never
         commit, the structure reserved for it must come back immediately
@@ -4162,44 +5297,66 @@ class UniversalConnectionLedger:
         """
         self._purge_expired_reservations(self._now())
         for record in self.permits.values():
-            # Only a permit that is still live is killed here. One whose
-            # reservation was already released keeps the reason it was
-            # released for: a permit that expired before its grant was revoked
-            # stays expired, rather than being rewritten as revoked with the
-            # first cause lost.
-            if selects(record) and not record.consumed and record.reservation_active:
+            # Only a permit that is still live is killed here. A consumed one holds
+            # no reservation, and one whose reservation was already released keeps
+            # the reason it was released for: a permit that expired before its grant
+            # was revoked stays expired, rather than being rewritten as revoked with
+            # the first cause lost.
+            if selects(record) and record.reservation_active:
                 record.reservation_active = False
                 record.invalidated_reason = reason
 
     def _purge_expired_reservations(self, now: datetime) -> None:
         for record in self.permits.values():
-            if (
-                record.reservation_active
-                and not record.consumed
-                and parse_utc(record.body["expires_at"]) <= now
-            ):
+            if record.reservation_active and parse_utc(record.body["expires_at"]) <= now:
                 record.reservation_active = False
                 record.invalidated_reason = "PERMIT_EXPIRED"
 
-    def _active_structural_reserved(self, now: datetime) -> int:
-        self._purge_expired_reservations(now)
-        return sum(
-            record.body["structural_cost"]
-            for record in self.permits.values()
-            if record.reservation_active and not record.consumed
-        )
+    def _live_permit_holds(self, now: datetime) -> tuple[int, int, int]:
+        """What the permits issued and not yet consumed hold, by their actions.
 
-    def _active_resource_reserved(self, resource_id: str, now: datetime) -> int:
+        Returns the free budget the permits that do not draw will debit (their cost and
+        the escrow they hold), the cost the drawing permits will take, escrow first, and
+        the escrow the first ones will move into the escrow.
+        """
         self._purge_expired_reservations(now)
+        free_hold = draw_hold = escrow_hold = 0
+        for record in self.permits.values():
+            if not record.reservation_active:
+                continue
+            action = self._actions[record.body["action_id"]]
+            if _draws_on_escrow(action):
+                draw_hold += record.body["structural_cost"]
+            else:
+                free_hold += record.body["structural_cost"] + _escrow_held(action)
+                escrow_hold += _escrow_held(action)
+        return free_hold, draw_hold, escrow_hold
+
+    def _active_structural_reserved(self, now: datetime) -> int:
+        """The free budget the live permits hold, including the part of the drawing
+        permits' cost the escrow does not cover."""
+        free_hold, draw_hold, _escrow_hold = self._live_permit_holds(now)
+        return free_hold + max(0, draw_hold - self.structural_escrow)
+
+    def _escrow_available(self, now: datetime) -> int:
+        """The escrow the live drawing permits leave."""
+        _free_hold, draw_hold, _escrow_hold = self._live_permit_holds(now)
+        return max(0, self.structural_escrow - draw_hold)
+
+    def _active_resource_reserved(self, resource_id: str) -> int:
+        """What the live permits claim of a resource, once the structural gate has settled the expired ones."""
         if not self._resources[resource_id]["reservation_required"]:
             # The profile declares that this resource holds no capacity between
-            # permit issue and commit. Only committed amounts count against its
-            # window limit; an outstanding permit reserves nothing.
+            # permit issue and commit, so an outstanding permit of this declaration
+            # reserves nothing and, of its own usage, only committed amounts count
+            # against the window limit. The usage carried from a predecessor counts
+            # as well, the claims of its live permits included whatever this flag
+            # says; _committed_resource_in_window adds it.
             return 0
         return sum(
             record.body["resource_claims"].get(resource_id, 0)
             for record in self.permits.values()
-            if record.reservation_active and not record.consumed
+            if record.reservation_active
         )
 
     def _committed_resource_in_window(
@@ -4209,22 +5366,42 @@ class UniversalConnectionLedger:
         window_seconds: int,
     ) -> int:
         window_microseconds = window_seconds * 1_000_000
+        # The usage carried from a predecessor counts as this declaration's own commitments do.
         return sum(
             claims.get(resource_id, 0)
-            for committed_at, claims in self.committed_resources
+            for committed_at, claims in (*self.committed_resources, *self.carried_resources)
             if (now - committed_at) // timedelta(microseconds=1) <= window_microseconds
         )
 
-    def _effect_gate(
+    @staticmethod
+    def _effect_gate(failures: list[dict[str, Any]]) -> tuple[bool, str]:
+        """The effect gate's verdict and the code it records, which is the first failure or the pass."""
+        if failures:
+            return False, failures[0]["code"]
+        return True, "EFFECT_GATE_PASS"
+
+    def _effect_failures(
         self,
         action: Mapping[str, Any],
         claims: Mapping[str, Any],
         now: datetime,
-    ) -> tuple[bool, str]:
+    ) -> list[dict[str, Any]]:
+        """Every failing check of the effect gate in the order the gate reads them, and none for a pass.
+
+        Each failure is its code and the resource it concerns, null for the claim set. The
+        first failure names the refusal and the architect reads the whole list. A claim set
+        that differs from the action's resources stops the reading, since every later check
+        reads a claim for each required resource. A claim that breaks its resource's claim
+        rule ends that resource's checks, so no limit is read for a forbidden amount. The
+        window of a resource whose per-intent limit failed is read with the most that limit
+        admits, so a window refusal is listed only where a lawful claim of the same resource
+        would meet it too.
+        """
         required_resources = set(action["required_resource_ids"])
         if set(claims) != required_resources:
-            return False, "RESOURCE_CLAIM_SET"
+            return [{"code": "RESOURCE_CLAIM_SET", "resource_id": None}]
         effect = self._effects[action["effect_class_id"]]
+        failures: list[dict[str, Any]] = []
         # Ascending resource_id, the order of the commit-time window check: when checks of
         # several resources fail, the first in this order names the refusal, so the reason
         # an architect reads is the same under every hash seed.
@@ -4233,15 +5410,18 @@ class UniversalConnectionLedger:
             resource = self._resources[resource_id]
             rule = resource["claim_rule"]
             if rule == "POSITIVE" and amount <= 0:
-                return False, "RESOURCE_MUST_BE_POSITIVE"
+                failures.append({"code": "RESOURCE_MUST_BE_POSITIVE", "resource_id": resource_id})
+                continue
             if rule == "ZERO" and amount != 0:
-                return False, "RESOURCE_MUST_BE_ZERO"
+                failures.append({"code": "RESOURCE_MUST_BE_ZERO", "resource_id": resource_id})
+                continue
             if (
                 rule == "POSITIVE_IF_EFFECTFUL"
                 and effect["mutates_external_state"]
                 and amount <= 0
             ):
-                return False, "EFFECTFUL_RESOURCE_MUST_BE_POSITIVE"
+                failures.append({"code": "EFFECTFUL_RESOURCE_MUST_BE_POSITIVE", "resource_id": resource_id})
+                continue
             # No missing-limit branch: the declaration validator requires a
             # limit for every resource an in-scope action can claim, and only
             # in-scope actions reach this gate, so the lookup cannot miss on
@@ -4251,19 +5431,20 @@ class UniversalConnectionLedger:
             # itself regressed, which its own sweep reports by name.
             limit = self._limits[resource_id]
             if amount > limit["max_per_intent"]:
-                return False, "RESOURCE_PER_INTENT_LIMIT"
+                failures.append({"code": "RESOURCE_PER_INTENT_LIMIT", "resource_id": resource_id})
+                amount = limit["max_per_intent"]
             committed = self._committed_resource_in_window(
                 resource_id,
                 now,
                 limit["window_seconds"],
             )
-            reserved = self._active_resource_reserved(resource_id, now)
+            reserved = self._active_resource_reserved(resource_id)
             if (
                 committed + reserved + amount
                 > limit["max_committed_per_window"]
             ):
-                return False, "RESOURCE_WINDOW_LIMIT"
-        return True, "EFFECT_GATE_PASS"
+                failures.append({"code": "RESOURCE_WINDOW_LIMIT", "resource_id": resource_id})
+        return failures
 
     @staticmethod
     def _public_message_code(disposition: str) -> str:
@@ -4317,6 +5498,7 @@ class UniversalConnectionLedger:
         gate_engaged: bool,
         structural_gate: bool | None = None,
         effect_gate: bool | None = None,
+        failed_checks: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         result = self._operator_result(
             intent["intent_id"],
@@ -4335,6 +5517,10 @@ class UniversalConnectionLedger:
             "effect_gate": effect_gate,
             "recorded_at": utc_text(self._now()),
         }
+        # A refusal at the gate lists every check that failed. No other decision carries the
+        # list, and a refusal written before this release lacks it, which reads as not recorded.
+        if failed_checks is not None:
+            decision["failed_checks"] = [dict(check) for check in failed_checks]
         self.ledger.append(
             "INTENT_NON_EXECUTABLE",
             ROLE_ARCHITECT,
@@ -4354,6 +5540,8 @@ class UniversalConnectionLedger:
         self._assert_integrity()
         self._assert_active()
         self._assert_revision_head()
+        intent = _native_copy(intent)
+        evidence_bundle = _native_copy(evidence_bundle)
         self._validate_intent(intent)
         now = self._now()
         if parse_utc(intent["received_at"]) - now > timedelta(seconds=5):
@@ -4368,6 +5556,8 @@ class UniversalConnectionLedger:
         self._validate_evidence_bundle(evidence_bundle, intent["intent_id"])
         if parse_utc(evidence_bundle["collected_at"]) - now > timedelta(seconds=5):
             raise ContractViolation("EVIDENCE_TIME_IN_FUTURE")
+        _require_native_text(intent, "INTENT_FIELDS")
+        _require_native_text(evidence_bundle, "EVIDENCE_BUNDLE_FIELDS")
         # Case-normalized on the DECLARED hash fields, exactly as the executor
         # replay identity is: the wire rule accepts a SHA-256 in either case,
         # so two submissions differing only in the case of a hash are the same
@@ -4377,15 +5567,8 @@ class UniversalConnectionLedger:
         # different principals never share one identity; so are the scope
         # values, whatever their dimensions are called. Normalizing a copy
         # leaves the intent itself untouched for the permit body.
-        submitted_request_hash = sha256_hex(
-            _normalize_declared_hash_case(
-                {
-                    "intent": dict(intent),
-                    "evidence_bundle": dict(evidence_bundle),
-                }
-            )
-        )
-        request_hash = submitted_request_hash
+        submitted_hash = submitted_request_hash(intent, evidence_bundle)
+        request_hash = submitted_hash
         idempotency_key = intent["idempotency_key"]
         if idempotency_key in self.idempotency:
             old_submitted_hash, old_result = self.idempotency[idempotency_key]
@@ -4393,7 +5576,7 @@ class UniversalConnectionLedger:
             # only in the case of a hash under a hash-named key below a map keyed by data:
             # that rule folded it. On such a key, such a request is a conflict, never the
             # stored decision; any other is treated alike by both rules and compares as it did.
-            if old_submitted_hash != submitted_request_hash or (
+            if old_submitted_hash != submitted_hash or (
                 idempotency_key in self._earlier_identity_keys
                 and _earlier_rule_folds_data(
                     {"intent": dict(intent), "evidence_bundle": dict(evidence_bundle)}
@@ -4429,16 +5612,18 @@ class UniversalConnectionLedger:
                     if record.invalidated_reason == "PERMIT_EXPIRED":
                         raise ContractViolation("PERMIT_EXPIRED") from exc
                     return replay_refusal(exc.code)
-                self._purge_expired_reservations(self._now())
+                self._purge_expired_reservations(now)
                 if record.consumed:
                     raise ContractViolation("PERMIT_ALREADY_CONSUMED")
                 if record.invalidated_reason:
                     if record.invalidated_reason == "PERMIT_EXPIRED":
                         raise ContractViolation("PERMIT_EXPIRED")
                     return replay_refusal(record.invalidated_reason)
+                # A permit ends with its grant and with a revocation of it, so this finds one only in
+                # a stored state that says otherwise.
                 _, authority_failure = self._grant_validity(
                     record.body["authority_grant_id"],
-                    self._now(),
+                    self._since_issue(record, now),
                 )
                 if authority_failure is not None:
                     record.reservation_active = False
@@ -4448,7 +5633,7 @@ class UniversalConnectionLedger:
 
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             self.idempotency[idempotency_key] = (
-                submitted_request_hash,
+                submitted_hash,
                 copy.deepcopy(result),
             )
             return result
@@ -4600,7 +5785,7 @@ class UniversalConnectionLedger:
             # inputs from here on, and they are bound into the PERMIT request hash
             # so the issued permit commits to what was actually gated on. This hash
             # stays internal to the permit body; the operator-facing result and the
-            # architect decision are keyed on submitted_request_hash instead, so an
+            # architect decision are keyed on the submitted hash instead, so an
             # operator cannot tell an authorization-stage refusal (which carries the
             # submitted hash) from a control-stage refusal or an ALLOW by comparing
             # the returned request_hash to a locally computed submitted hash.
@@ -4687,22 +5872,28 @@ class UniversalConnectionLedger:
             )
 
         structural_cost = action["structural_cost"]
-        structural_gate = (
-            self.structural_remaining
-            - self._active_structural_reserved(now)
-            >= structural_cost
-        )
-        effect_gate, effect_code = self._effect_gate(
+        free_available = self.structural_remaining - self._active_structural_reserved(now)
+        if _draws_on_escrow(action):
+            # Escrow first, then the free budget for what the escrow does not cover.
+            structural_gate = free_available + self._escrow_available(now) >= structural_cost
+        else:
+            structural_gate = free_available >= structural_cost + _escrow_held(action)
+        effect_failures = self._effect_failures(
             action,
             intent["resource_claims"],
             now,
         )
+        effect_gate, effect_code = self._effect_gate(effect_failures)
         if not (structural_gate and effect_gate):
             code = (
                 "STRUCTURAL_BUDGET_EXHAUSTED"
                 if not structural_gate
                 else effect_code
             )
+            # Every failing check of the gate, the structural one first, for the architect only.
+            # The code above is the first of them.
+            structural_failure = {"code": "STRUCTURAL_BUDGET_EXHAUSTED", "resource_id": None}
+            failed_checks = ([structural_failure] if not structural_gate else []) + effect_failures
             return finish(
                 self._record_non_executable(
                     intent,
@@ -4712,6 +5903,7 @@ class UniversalConnectionLedger:
                     True,
                     structural_gate,
                     effect_gate,
+                    failed_checks,
                 )
             )
 
@@ -4742,6 +5934,7 @@ class UniversalConnectionLedger:
             "effect_class_id": action["effect_class_id"],
             "target_system_id": target_id,
             "state_anchor_hash": intent["state_anchor_hash"].upper(),
+            "payload_hash": intent["payload_hash"].upper(),
             "structural_cost": structural_cost,
             "resource_claims": copy.deepcopy(dict(intent["resource_claims"])),
             "reservation_id": f"reservation-{permit_request_hash[:20]}",
@@ -4757,10 +5950,16 @@ class UniversalConnectionLedger:
         record = PermitRecord(
             body=permit_body,
             permit_hash=permit_hash,
-            signature=dict(
+            signature=_signed_envelope(
                 self._permit_signer.sign(permit_hash.encode("ascii"))
             ),
         )
+        # Held to all that its execution and a restored state ask of a stored permit, under the key
+        # in force. One that they refuse could never be used, and one of another form would close
+        # the state for good.
+        if record.signature.get("key_id", self._permit_signer.key_id) != self._permit_signer.key_id:
+            raise IntegrityViolation("PERMIT_KEY_UNKNOWN")
+        self._verify_permit_signature(record)
         decision = {
             "intent_id": intent["intent_id"],
             "request_hash": request_hash,
@@ -4796,9 +5995,7 @@ class UniversalConnectionLedger:
         # leaves an architect who holds only the permit unable to reach its
         # decision, since permit_body.request_hash is the resolved hash. The two
         # hashes never collide (submitted binds two keys, the permit hash three).
-        self.decisions[request_hash] = decision
-        if permit_request_hash != request_hash:
-            self.decisions[permit_request_hash] = decision
+        self.decisions[request_hash] = self.decisions[permit_request_hash] = decision
         return finish(
             self._operator_result(
                 intent["intent_id"],
@@ -4827,14 +6024,12 @@ class UniversalConnectionLedger:
         _require_sha256(value["permit_hash"], "EXECUTION_PERMIT_HASH")
         _require_identifier(value["connector_id"], "EXECUTION_CONNECTOR")
         _require_sha256(value["state_anchor_hash"], "EXECUTION_STATE_ANCHOR")
-        # Membership first requires a string. A list or a mapping is
-        # unhashable, and testing it against a set raises TypeError before the
-        # declared refusal can be reached - the same escape as a non-string
-        # timestamp, in the other idiom this file uses to validate a value.
-        if (
-            not isinstance(value["outcome"], str)
-            or value["outcome"] not in EXECUTION_OUTCOMES
-        ):
+        # Membership first requires a native str, as _require_identifier does. A list
+        # or a mapping is unhashable, and testing it against a set raises TypeError
+        # before the declared refusal can be reached. An object of a str subclass can
+        # answer each comparison differently, and the outcome is read again for the
+        # receipt and the recorded event, so it is refused before any other read.
+        if type(value["outcome"]) is not str or value["outcome"] not in EXECUTION_OUTCOMES:
             raise ContractViolation("EXECUTION_OUTCOME")
         # A downstream receipt exists only for a COMMITTED execution. FAILED
         # and ABORTED carry an explicit null: forcing a well-formed hash there
@@ -4849,6 +6044,85 @@ class UniversalConnectionLedger:
         parse_utc(value["committed_at"])
         _deep_secret_scan(value)
 
+    def _refused_report_recorded(self, permit_hash: str, outcome: str) -> bool:
+        """Whether the chain holds an EXECUTION_REPORT_REFUSED event of this permit and outcome, read in place.
+
+        The chain is the one record of the fact. Restore holds each such event to the permit it
+        names, so the state needs no field of its own for it. The price is a walk of the chain,
+        to its end when the outcome is new, under the lock of the commit.
+        """
+        return any(
+            event["event_type"] == EXECUTION_REPORT_REFUSED
+            and (event["payload"]["permit_hash"], event["payload"]["outcome"]) == (permit_hash, outcome)
+            for event in self.ledger._events
+        )
+
+    def _record_refused_report(
+        self,
+        record: PermitRecord,
+        execution_request: Mapping[str, Any],
+        execution_request_hash: str,
+    ) -> Exception | None:
+        """Append EXECUTION_REPORT_REFUSED for the first refused report of each outcome of an invalidated permit.
+
+        The commit calls this after it has stored the invalidation it refuses the report for and
+        before it raises that refusal, outside the transaction whose failure restores the events,
+        so the event stays when the refusal leaves. The permit it passes carries its invalidation
+        reason. The event is appended when the permit is not consumed, which a clock that calls the
+        engine back can have done meanwhile, and still hashes to its permit hash, when the
+        report names the permit's own connector and this engine's binding, and when the chain
+        holds no such event for the permit with the same outcome yet. A report of a release after
+        a refused report of a failure is another fact and is recorded beside it. A report that
+        names another connection, a later report of the same outcome and a permit whose body no
+        longer hashes to its permit hash append nothing. This method does not verify the
+        permit's signature. The commit has
+        verified it only where it refuses for the state anchor or a resource window; the other
+        refusals come before that check, and a permit invalidated by a key revocation has no
+        verifier left.
+
+        `execution_request` is the request with its declared hash fields in canonical case. The
+        payload carries the permit hash, the request hash, the outcome, which the request check
+        holds to a native str of the outcome set, the downstream receipt hash and the refusal
+        code. The commit has held the request's field names to native str, so the outcome and
+        the receipt hash are the values the check read. The reported state anchor and
+        committed_at enter the record only through the request hash.
+
+        Returns the Exception that deciding or appending raised, which the commit chains to its
+        refusal, so the refusal keeps its class and code, and None otherwise. A refused report
+        whose event could not be appended is not recorded, and the next refused report of that
+        outcome tries again. Two failures still replace the refusal. In working mode the event
+        changes the state, the state store confirms the change with the witness, and a witness
+        failure, such as WITNESS_UNAVAILABLE, reaches the caller instead; when the change was
+        stored as pending, the next call that reaches the witness promotes it with the event. An
+        exception that is not an Exception, such as KeyboardInterrupt or asyncio.CancelledError
+        raised by the event signer, is not caught here, and a state store then undoes the whole
+        call, the invalidation this call made included.
+        """
+        try:
+            if (
+                record.consumed
+                or sha256_hex(record.body) != record.permit_hash
+                or execution_request["connector_id"] != record.body["connector_id"]
+                or not self._binding_matches(execution_request["binding"])
+                or self._refused_report_recorded(record.permit_hash, execution_request["outcome"])
+            ):
+                return None
+            self.ledger.append(
+                EXECUTION_REPORT_REFUSED,
+                ROLE_EXECUTOR,
+                record.body["intent_id"],
+                {
+                    "permit_hash": record.permit_hash,
+                    "execution_request_hash": execution_request_hash,
+                    "outcome": execution_request["outcome"],
+                    "downstream_receipt_hash": execution_request["downstream_receipt_hash"],
+                    "refusal_code": record.invalidated_reason,
+                },
+            )
+        except Exception as exc:
+            return exc
+        return None
+
     @_state_locked(ROLE_EXECUTOR)
     def commit_execution(
         self,
@@ -4862,7 +6136,16 @@ class UniversalConnectionLedger:
         # adapter passes the URL {permit_hash}; a direct caller passes the
         # request's own permit_hash. Omission is a caller error, not fail-open.
         self._assert_integrity()
+        # Each part of the caller's request is read once, its binding included, and each field
+        # name must be a native str. An object of a str subclass can change its hash and its
+        # equality after the checks, and the rebuild of the request below would then file
+        # another value under a declared name. The permit hash, the outcome and the receipt
+        # hash that the checks accept are therefore the values that are recorded and returned.
+        execution_request = _native_copy(execution_request)
+        if isinstance(execution_request, Mapping) and any(type(key) is not str for key in execution_request):
+            raise ContractViolation("EXECUTION_FIELDS", "a field name is not a native string")
         self._validate_execution_request(execution_request)
+        _require_native_text(execution_request, "EXECUTION_FIELDS")
         _require_sha256(route_permit_hash, "EXECUTION_ROUTE_PERMIT_HASH")
         if route_permit_hash.upper() != execution_request["permit_hash"].upper():
             raise ContractViolation("EXECUTION_PERMIT_MISMATCH")
@@ -4889,26 +6172,47 @@ class UniversalConnectionLedger:
             if old_hash != execution_request_hash:
                 raise ContractViolation("EXECUTION_REPLAY_CONFLICT")
             return copy.deepcopy(old_receipt)
-        self._assert_active(superseded_commit=True)
+        # One reading of the clock decides everything below, so a report cannot fall between two.
+        now = self._now()
+        if record is not None and now >= parse_utc(self.declaration["expires_at"]):
+            # No permit outlives its declaration, so a report that comes after the end finds the
+            # permit expired. _record_refused_report records it under the reason the permit
+            # carries when it is a report that method records, and the caller reads the code of
+            # the declaration in every case.
+            record.reservation_active = False
+            if not record.invalidated_reason:
+                record.invalidated_reason = "PERMIT_EXPIRED"
+            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)
+            raise ContractViolation("DECLARATION_OUTSIDE_VALIDITY") from failure
+        self._assert_active(
+            superseded_commit=True, now=now if record is None else self._since_issue(record, now)
+        )
         if record is None:
             raise ContractViolation("PERMIT_UNKNOWN")
+        # From here on, each refusal that leaves the permit invalidated first hands the report
+        # to _record_refused_report, which appends the first report of each outcome, and then
+        # raises the refusal. An Exception that recording raises travels as the refusal's cause.
+        # A witness failure in working mode, or an exception that is not an Exception, reaches
+        # the caller in its place.
         if record.invalidated_reason:
-            raise ContractViolation(record.invalidated_reason)
+            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)
+            raise ContractViolation(record.invalidated_reason) from failure
         if not record.reservation_active:
             raise ContractViolation("RESERVATION_INACTIVE")
-        now = self._now()
         _, authority_failure = self._grant_validity(
             record.body["authority_grant_id"],
-            now,
+            self._since_issue(record, now),
         )
         if authority_failure is not None:
             record.reservation_active = False
             record.invalidated_reason = authority_failure
-            raise ContractViolation(authority_failure)
+            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)
+            raise ContractViolation(authority_failure) from failure
         if now >= parse_utc(record.body["expires_at"]):
             record.reservation_active = False
             record.invalidated_reason = "PERMIT_EXPIRED"
-            raise ContractViolation("PERMIT_EXPIRED")
+            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)
+            raise ContractViolation("PERMIT_EXPIRED") from failure
         if sha256_hex(record.body) != record.permit_hash:
             raise IntegrityViolation("PERMIT_HASH_FAILURE")
         self._verify_permit_signature(record)
@@ -4922,7 +6226,8 @@ class UniversalConnectionLedger:
         ):
             record.reservation_active = False
             record.invalidated_reason = "STATE_ANCHOR_CHANGED"
-            raise ContractViolation("STATE_ANCHOR_CHANGED")
+            failure = self._record_refused_report(record, canonical_execution_request, execution_request_hash)
+            raise ContractViolation("STATE_ANCHOR_CHANGED") from failure
         committed_at = parse_utc(execution_request["committed_at"])
         if committed_at - now > timedelta(seconds=5):
             raise ContractViolation("EXECUTION_TIME_IN_FUTURE")
@@ -4930,14 +6235,23 @@ class UniversalConnectionLedger:
             raise ContractViolation("EXECUTION_TIME_PRECEDES_PERMIT")
 
         outcome = execution_request["outcome"]
-        structural_debit = record.body["structural_cost"] if outcome == "COMMITTED" else 0
-        resource_debits = (
-            copy.deepcopy(record.body["resource_claims"])
-            if outcome == "COMMITTED"
-            else {key: 0 for key in record.body["resource_claims"]}
+        # The receipt's debit is the action's cost, what the free budget and the escrow
+        # lose together; which of the two it comes from follows from the profile action.
+        committed_action = self._actions[record.body["action_id"]]
+        structural_debit, escrow_in = 0, 0
+        resource_debits = dict.fromkeys(record.body["resource_claims"], 0)
+        if outcome == "COMMITTED":
+            structural_debit, escrow_in = record.body["structural_cost"], _escrow_held(committed_action)
+            resource_debits = copy.deepcopy(record.body["resource_claims"])
+        escrow_out = (
+            min(structural_debit, self.structural_escrow)
+            if _draws_on_escrow(committed_action)
+            else 0
         )
-        if structural_debit > self.structural_remaining:
+        free_debit = structural_debit - escrow_out + escrow_in
+        if free_debit > self.structural_remaining:
             raise IntegrityViolation("STRUCTURAL_DEBIT_UNAVAILABLE")
+        # A report that moves nothing is taken whatever the window holds.
         if outcome == "COMMITTED":
             for resource_id, amount in sorted(resource_debits.items()):
                 limit = self._limits.get(resource_id)
@@ -4951,7 +6265,10 @@ class UniversalConnectionLedger:
                 if committed + amount > limit["max_committed_per_window"]:
                     record.reservation_active = False
                     record.invalidated_reason = "RESOURCE_WINDOW_LIMIT"
-                    raise ContractViolation("RESOURCE_WINDOW_LIMIT")
+                    failure = self._record_refused_report(
+                        record, canonical_execution_request, execution_request_hash
+                    )
+                    raise ContractViolation("RESOURCE_WINDOW_LIMIT") from failure
         receipt_seed = {
             "message_type": "execution_receipt",
             "receipt_id": f"receipt-{permit_hash[:24]}",
@@ -4970,10 +6287,10 @@ class UniversalConnectionLedger:
         transaction_state = {
             "ledger_events": self.ledger.events_copy(),
             "structural_remaining": self.structural_remaining,
+            "structural_escrow": self.structural_escrow,
             "committed_resources": copy.deepcopy(list(self.committed_resources)),
             "record_consumed": record.consumed,
             "reservation_active": record.reservation_active,
-            "invalidated_reason": record.invalidated_reason,
             "receipt_hashes": copy.deepcopy(list(self.receipt_hashes)),
             "execution_replays": copy.deepcopy(dict(self.execution_replays)),
         }
@@ -4987,7 +6304,8 @@ class UniversalConnectionLedger:
             receipt["ledger_event_hash"] = event_hash
             receipt["receipt_hash"] = sha256_hex(receipt)
             if outcome == "COMMITTED":
-                self.structural_remaining -= structural_debit
+                self.structural_remaining -= free_debit
+                self.structural_escrow += escrow_in - escrow_out
                 self.committed_resources.append((now, copy.deepcopy(resource_debits)))
             record.consumed = True
             record.reservation_active = False
@@ -4997,10 +6315,10 @@ class UniversalConnectionLedger:
         except BaseException:
             self.ledger._restore_events(transaction_state["ledger_events"])
             self.structural_remaining = transaction_state["structural_remaining"]
+            self.structural_escrow = transaction_state["structural_escrow"]
             self.committed_resources = transaction_state["committed_resources"]
             record.consumed = transaction_state["record_consumed"]
             record.reservation_active = transaction_state["reservation_active"]
-            record.invalidated_reason = transaction_state["invalidated_reason"]
             self.receipt_hashes = transaction_state["receipt_hashes"]
             self.execution_replays = transaction_state["execution_replays"]
             raise
@@ -5024,22 +6342,104 @@ class UniversalConnectionLedger:
             "invalidated_reason": record.invalidated_reason,
         }
 
+    @_state_read_locked(ROLE_ARCHITECT)
+    def architect_execution(
+        self,
+        permit_hash: str,
+        actor_scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Read the recorded execution of one permit.
+
+        Returns the execution request hash commit_execution recorded, the receipt
+        it returned, and the EXECUTION_RECORDED event the receipt names, all read
+        under one lock after the chain is verified. A permit the engine never
+        issued is PERMIT_UNKNOWN; an issued permit without a recorded execution
+        is EXECUTION_UNKNOWN. That code says that no execution is recorded and
+        not that none was reported, since a refused report stands in the chain
+        as EXECUTION_REPORT_REFUSED and is no execution.
+        """
+        self._assert_integrity()
+        permit_hash = _require_sha256(permit_hash, "PERMIT_HASH")
+        if permit_hash not in self.permits:
+            raise ContractViolation("PERMIT_UNKNOWN")
+        view = self._recorded_execution(permit_hash, self._events_by_hash())
+        if view is None:
+            raise ContractViolation("EXECUTION_UNKNOWN")
+        return view
+
+    @_state_read_locked(ROLE_ARCHITECT)
+    def architect_executions(
+        self,
+        permit_hashes: list[str] | tuple[str, ...],
+        actor_scope: str | None = None,
+    ) -> dict[str, dict[str, Any] | None]:
+        """Read the recorded executions of several permits under one lock.
+
+        The chain is verified once and each permit is then read as
+        architect_execution reads one. The answer maps each permit hash, in
+        upper case, to the view architect_execution returns, or to None for an
+        issued permit without a recorded execution. The hashes come as a list
+        or a tuple, and anything else is PERMIT_HASH. A permit the engine never
+        issued is PERMIT_UNKNOWN for the whole call, as for the single read. A
+        caller reconciling several permits of one task reads them in one call
+        rather than one call each.
+        """
+        self._assert_integrity()
+        if not isinstance(permit_hashes, (list, tuple)):
+            raise ContractViolation("PERMIT_HASH", _short_detail(permit_hashes))
+        wanted = [_require_sha256(value, "PERMIT_HASH") for value in permit_hashes]
+        for permit_hash in wanted:
+            if permit_hash not in self.permits:
+                raise ContractViolation("PERMIT_UNKNOWN")
+        events = self._events_by_hash()
+        return {permit_hash: self._recorded_execution(permit_hash, events) for permit_hash in wanted}
+
+    def _events_by_hash(self) -> dict[str, list[dict[str, Any]]]:
+        """The store's own events by their hash, read in place under the caller's lock."""
+        events: dict[str, list[dict[str, Any]]] = {}
+        for event in self.ledger._events:
+            events.setdefault(event["event_hash"], []).append(event)
+        return events
+
+    def _recorded_execution(
+        self,
+        permit_hash: str,
+        events: Mapping[str, list[dict[str, Any]]],
+    ) -> dict[str, Any] | None:
+        """The recorded execution of one issued permit, or None when none is recorded.
+
+        The caller verified the chain under the same lock; only the matching
+        event is copied.
+        """
+        execution = self.execution_replays.get(permit_hash)
+        if execution is None:
+            return None
+        request_hash, receipt = execution
+        matches = events.get(receipt["ledger_event_hash"], [])
+        if len(matches) != 1 or matches[0]["event_type"] != "EXECUTION_RECORDED":
+            raise IntegrityViolation("EXECUTION_EVENT_MISSING")
+        return {
+            "request_hash": request_hash,
+            "receipt": copy.deepcopy(receipt),
+            "event": copy.deepcopy(matches[0]),
+        }
+
     def _transport_retry_refusal(self, record: PermitRecord, state_anchor_hash: str) -> str | None:
-        observed_at = self._assert_active()
+        observed_at = self._now()
+        judged_at = self._since_issue(record, observed_at)
+        self._assert_active(now=judged_at)
         if record.consumed:
             return "PERMIT_ALREADY_CONSUMED"
         if record.invalidated_reason:
             return record.invalidated_reason
         if not record.reservation_active:
             return "RESERVATION_INACTIVE"
-        _, authority_failure = self._grant_validity(record.body["authority_grant_id"], observed_at)
+        _, authority_failure = self._grant_validity(record.body["authority_grant_id"], judged_at)
         if authority_failure is not None:
             return authority_failure
         time_refusal = _permit_time_refusal(record.body, observed_at)
         if time_refusal is not None:
             return time_refusal
-        if type(state_anchor_hash) is not str:
-            return "STATE_ANCHOR_CHANGED"
         try:
             anchor = _require_sha256(state_anchor_hash, "STATE_ANCHOR_CHANGED")
         except ContractViolation as error:
@@ -5203,7 +6603,7 @@ class UniversalConnectionLedger:
                 "REGISTRY_CORE_ANCHOR",
             )
             expected_core_anchor = {
-                key: CORE_ANCHOR[key]
+                key: self.declaration["core_anchor"][key]
                 for key in ("core_version", "doi", "sha256")
             }
             if dict(registry_core_anchor) != expected_core_anchor:
@@ -5249,9 +6649,9 @@ class UniversalConnectionLedger:
             "declaration_version": self.declaration["declaration_version"],
             "declaration_hash": self.declaration_hash,
             "core_anchor": {
-                "core_version": CORE_ANCHOR["core_version"],
-                "doi": CORE_ANCHOR["doi"],
-                "sha256": CORE_ANCHOR["sha256"],
+                "core_version": self.declaration["core_anchor"]["core_version"],
+                "doi": self.declaration["core_anchor"]["doi"],
+                "sha256": self.declaration["core_anchor"]["sha256"],
             },
             "status": self.status,
             "activated_at": self.activated_at,

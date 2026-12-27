@@ -62,8 +62,8 @@ def main() -> None:
     cases = (
         ("integer_parser_limit", replace_once(
             source,
-            "    except (UnicodeError, ValueError, RecursionError) as exc:",
-            "    except (UnicodeError, json.JSONDecodeError) as exc:",
+            "    except (ValueError, RecursionError) as exc:",
+            "    except json.JSONDecodeError as exc:",
         ), "large_integer"),
         ("specific_json_codes", replace_once(
             source, "    except ReaderError:\n        raise\n", "",

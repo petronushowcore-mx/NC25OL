@@ -85,7 +85,9 @@ def repacked(raw):
     return stream.getvalue()
 
 
-class Cases(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """Synthetic repositories, and the output their launcher would print."""
+
     def setUp(self):
         scratch = Path(os.environ.get('SPECTRUM_RELEASE_TEST_SCRATCH', tempfile.gettempdir())).resolve()
         if not scratch.is_dir() or scratch.is_relative_to(s.ROOT):
@@ -204,6 +206,8 @@ class Cases(unittest.TestCase):
     def refused(self, code):
         return self.assertRaisesRegex(s.observation.Refusal, '^'+code+'$')
 
+
+class Cases(Fixture):
     def test_01_git_exit_and_batch_command(self):
         good = subprocess.CompletedProcess([], 0, b'exact\0bytes', b'')
         with patch.object(s.subprocess, 'run', return_value=good) as run:
@@ -773,6 +777,177 @@ class Cases(unittest.TestCase):
         (self.root/'layers/Identity/harness/switch_transport.py').unlink()
         with self.synthetic(), self.refused('SOURCE_FILE_PATH'):
             s.source_files(self.root, self.revision)
+
+
+class ContractCases(Fixture):
+    """Single parts of the source, archive and recovery checks."""
+
+    def test_git_that_does_not_answer_has_a_name(self):
+        for error in (OSError('no git'), subprocess.TimeoutExpired('git', 30)):
+            with self.subTest(error=type(error).__name__), patch.object(s.subprocess, 'run', side_effect=error), \
+                 self.refused('SOURCE_UNAVAILABLE'):
+                s.git_bytes(self.root, 'ls-tree', 'HEAD')
+
+    def test_paths_no_other_platform_could_hold_are_refused(self):
+        original = list(self.trees['spectrum'])
+        for path in ('docs\\notes.md', 'C:notes.md', 'docs/a:stream'):
+            self.trees['spectrum'] = original + [('100644', 'blob', original[0][2], path)]
+            with self.subTest(path=path), self.synthetic(), self.refused('SOURCE_PATH'):
+                s.source_files(self.root, self.revision)
+        self.trees['spectrum'] = original
+        def not_utf8(*args, **kwargs):
+            return self.git_bytes(*args, **kwargs).replace(b'\tREADME.md\0', b'\tREAD\xff.md\0')
+        with self.synthetic(), patch.object(s, 'git_bytes', side_effect=not_utf8), self.refused('SOURCE_PATH'):
+            s.source_files(self.root, self.revision)
+
+    def test_only_the_layers_folder_holds_the_known_layers(self):
+        # A gitlink with a layer's name in another place is one the Ledger does not know.
+        elsewhere = [('160000', 'commit', 'e'*40, 'NCNC'), ('160000', 'commit', 'f'*40, 'vendor/layers/XIV')]
+        self.trees['spectrum'] += elsewhere
+        with self.synthetic():
+            _, inventory, members = s.source_files(self.root, self.revision)
+        self.assertEqual(inventory['pinned_layers_not_packaged'],
+                         [{'path': path, 'commit': commit} for _, _, commit, path in elsewhere])
+        self.assertEqual(members, self.members)
+
+    def test_objects_git_cannot_supply_are_refused_by_name(self):
+        oid = self.trees['spectrum'][0][2].encode()
+        for name, change in (('missing', lambda raw: oid + b' missing\n'), ('nothing', lambda raw: b''),
+                             ('cut in the last blob', lambda raw: raw[:-3])):
+            self.batch_change = change
+            with self.subTest(name=name), self.synthetic(), self.refused('SOURCE_BLOB'):
+                s.source_files(self.root, self.revision)
+
+    def test_a_committed_file_of_sixteen_mebibytes_is_the_largest(self):
+        for size, refused in ((16 * 1024 * 1024, False), (16 * 1024 * 1024 + 1, True)):
+            self.commit('docs/large.bin', bytes(size))
+            with self.subTest(size=size), self.synthetic():
+                if refused:
+                    with self.refused('SOURCE_BLOB'):
+                        s.source_files(self.root, self.revision)
+                else:
+                    self.assertEqual(len(s.source_files(self.root, self.revision)[2]['docs/large.bin']), size)
+
+    def test_a_checkout_folder_that_leads_outside_the_root_is_refused(self):
+        outside = self.folder/'outside'
+        (self.root/'docs').rename(outside)
+        try:
+            (self.root/'docs').symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest('symlink creation is not permitted on this system')
+        with self.synthetic(), self.refused('SOURCE_FILE_PATH'):
+            s.source_files(self.root, self.revision)
+
+    def test_a_measured_module_must_be_committed(self):
+        path = s.observation.MODULES['finite']
+        name, relative = path.split('/')[1], '/'.join(path.split('/')[2:])
+        self.trees[name] = [row for row in self.trees[name] if row[3] != relative]
+        with self.synthetic(), self.refused('SOURCE_MODULE_BINDING'):
+            s.source_files(self.root, self.revision)
+
+    def test_the_archive_does_not_depend_on_the_platform(self):
+        expected = s.zip_bytes(self.members, {})
+        with patch.object(zipfile.sys, 'platform', 'win32'):
+            self.assertEqual(s.zip_bytes(self.members, {}), expected)
+
+    def test_archive_members_no_reader_could_open_are_refused(self):
+        expected, raw = {'a': b'A'}, archive([('a', b'A')])
+        central = raw.index(b'PK\x01\x02')
+        def changed(offset, value):
+            # The same two-byte field of the local header and of the central directory.
+            data = bytearray(raw)
+            data[offset:offset + 2] = data[central + offset + 2:central + offset + 4] = value
+            return bytes(data)
+        s.verify_archive(raw, expected)
+        with self.subTest(case='encrypted'), self.refused('ARCHIVE_FILE_TYPE'):
+            s.verify_archive(changed(6, b'\x01\x00'), expected)
+        with self.subTest(case='unknown compression'), self.refused('ARCHIVE_FORMAT'):
+            s.verify_archive(changed(8, b'\x63\x00'), expected)
+
+    def test_an_archive_with_any_byte_changed_is_refused_by_name_or_holds_the_same_members(self):
+        expected, raw, codes = {'a': b'A' * 40, 'b/c': b''}, archive([('a', b'A' * 40), ('b/c', b'')]), set()
+        for at in range(len(raw)):
+            for value in {0, 1, 0x7f, 0xff, raw[at] ^ 1} - {raw[at]}:
+                with self.subTest(at=at, value=value), warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)  # The reader warns of members that overlap.
+                    try:
+                        s.verify_archive(raw[:at] + bytes([value]) + raw[at + 1:], expected)
+                    except s.observation.Refusal as refusal:
+                        codes.add(str(refusal))
+        self.assertEqual(codes, {'ARCHIVE_FORMAT', 'ARCHIVE_MEMBERS', 'ARCHIVE_FILE_TYPE', 'ARCHIVE_BYTES'})
+
+    def test_a_member_of_another_size_is_refused_before_it_is_unpacked(self):
+        raw = archive([('a', b'0' * 100000)])
+        with patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError('UNPACKED')), \
+             self.refused('ARCHIVE_BYTES'):
+            s.verify_archive(raw, {'a': b'A'})
+
+    def test_an_archive_over_the_gateway_limit_is_not_prepared(self):
+        with self.synthetic(), patch.object(s.scenario.dr, 'MAX_BODY', 2048), self.refused('ARCHIVE_SIZE'):
+            self.collect()
+
+    def test_a_changed_revision_with_unchanged_files_is_refused_before_submission(self):
+        with self.synthetic():
+            prepared = self.collect()
+            self.snapshot['revisions']['ProbeVI'] = 'c'*40
+            with self.refused('RELEASE_SOURCE_CHANGED'):
+                prepared.check_sources()
+
+    def test_only_the_prepared_bytes_open_a_session(self):
+        with self.synthetic():
+            prepared = self.collect()
+        prepared.archive = bytearray(prepared.archive)
+        with self.refused('RELEASE_PACKAGE_CHANGED'):
+            prepared.open(self.folder/'release')
+        self.assertFalse((self.folder/'release').exists())
+
+    def test_run_refuses_each_part_of_a_changed_effect(self):
+        real = s.scenario.DocumentSession
+        codes = {'denial-rows': 'UNACTIVATED_EFFECT', 'not-committed': 'RELEASE_NOT_COMMITTED'}
+        for fault in ('denial-rows', 'not-committed', 'rows-always', 'rows-after', 'budget-always', 'budget-after',
+                      'events-after', 'bytes-after'):
+            code = codes.get(fault, 'REPLAY_CHANGED_EFFECT')
+            class Faulty(real):
+                submitted = reopened = False
+                def submit(inner):
+                    result = super().submit()
+                    inner.submitted = True
+                    if fault == 'budget-always':
+                        inner.engine.structural_remaining = 320
+                    return {'status': 'NOT_ADMISSIBLE'} if fault == 'not-committed' else result
+                def target_counts(inner):
+                    counts = super().target_counts()
+                    wrong = {'denial-rows': not inner.submitted, 'rows-always': inner.submitted,
+                             'rows-after': inner.reopened}
+                    return (2, 2) if wrong.get(fault) else counts
+                def reopen(inner):
+                    super().reopen()
+                    inner.reopened = True
+                    recover = inner.gateway.recover
+                    def recovered(key):
+                        row = recover(key)
+                        if fault.startswith('budget'):
+                            inner.engine.structural_remaining = 320
+                        return row
+                    inner.gateway.recover = recovered
+                    if fault == 'events-after':
+                        inner.engine.ledger.events_copy = lambda: []
+                    if fault == 'bytes-after':
+                        inner.read_client.call = lambda *args: {'content_base64': 'QQ=='}
+            with self.subTest(fault=fault), self.synthetic(), patch.object(s.scenario, 'DocumentSession', Faulty), \
+                 self.refused(code):
+                s.run(self.root, self.revision, self.folder/fault)
+            self.assertFalse((self.folder/fault/'result.json').exists())
+
+    def test_the_command_refuses_an_unnamed_revision_and_writes_nothing(self):
+        output = self.folder/'delivery'
+        command = [sys.executable, '-B', str(Path(s.__file__).resolve()), '--spectrum-root', str(self.root),
+                   '--spectrum-revision', 'HEAD', '--output', str(output)]
+        done = subprocess.run(command, capture_output=True, encoding='utf-8', timeout=30,
+                              env=dict(os.environ, NC25_LEDGER_ROOT=str(s.ROOT)))
+        self.assertEqual((done.returncode, done.stderr.splitlines()[-1]),
+                         (1, 'spectrum_observation.Refusal: REVISION_REQUIRED'))
+        self.assertFalse(output.exists())
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -30,7 +30,8 @@ are the corresponding raw 32-byte Ed25519 public keys; key IDs are pinned with t
 Do not place private keys in the package, repository, request or ledger record.
 The reference supports file keys; KMS/HSM integration is a separate adapter.
 
-On the independent witness host, create its database once:
+On the independent witness host, create its database once, enrol the connector's
+client key and start the service with these three commands.
 
 ```text
 python -B tools/state_witness_service.py --database /srv/witness/state.sqlite --key-file /srv/witness/server.key --key-id witness-1 init
@@ -44,11 +45,11 @@ and binds only 127.0.0.1. Terminate HTTPS at a controlled reverse proxy forwardi
 `POST /state` to that loopback port. Restrict access to authorized clients; both
 requests and responses additionally carry Ed25519 signatures. Never restore an
 older witness database as ordinary recovery. Its monotonic history is the trust
-anchor. This reference has no witness reset or key-rotation protocol: plan custody,
+anchor. This reference has no witness reset or key-rotation protocol, so plan custody,
 retention, disaster recovery and migration separately before production use.
 
 On the ledger host, construct the pinned client. All paths and identity values
-below are deployment configuration, not values learned from a response:
+below are deployment configuration, not values learned from a response.
 
 ```python
 from pathlib import Path
@@ -75,6 +76,13 @@ separate `lineage=` argument in working mode. Migration from a demonstration sto
 requires a reviewed import; automatic conversion would assert history the witness
 has never seen and is intentionally absent.
 
+`ProtectedStateStore.create` refuses a path that exists with
+`PROTECTED_STATE_UNAVAILABLE` and leaves it as it is. A creation that fails takes its
+own file away, so it can be repeated. One whose process was killed can leave a file
+that no engine opens. While the witness still stands at its first head, sequence 0,
+that leftover and its `-journal` file may be deleted and the creation repeated. Past
+that head a creation is refused with `WITNESS_ALREADY_STARTED`.
+
 ## Commit and recovery
 
 Each public engine operation verifies the authenticated local bundle against a
@@ -91,8 +99,39 @@ requires recovery from a matching copy. The witness stores commitments, not back
 of ledger content. Restore a current authenticated local copy against the existing
 witness. If none exists, stop and investigate; resetting the witness is not recovery.
 
-A witness transport failure is an `IntegrityViolation`. No result is issued until
-verification succeeds. If an OTCS append already succeeded, the bridge retains its
+A witness that cannot be reached, and one whose answer breaks off, comes too late or
+cannot be parsed, is the `IntegrityViolation` `WITNESS_UNAVAILABLE`. An answer of
+another form than the protocol's is `WITNESS_RESPONSE`. Neither is a refusal by
+policy, and no result is issued until verification succeeds. The change may already
+lie in the local store as the pending operation. The next call that reaches the
+witness completes it, so a call that ended this way may still take effect. Read the
+record or repeat the identical request to learn its outcome.
+
+A call that the contract refuses keeps what the refusal itself records, for example the
+invalidation of a permit and its `EXECUTION_REPORT_REFUSED` event. If the call had
+already changed the lineage, what was refused is the event that belongs to that change,
+by its signer for example. Then nothing of the call stays, neither the change nor the
+event, and the same call can be made again.
+
+One process at a time holds the local store, for its whole call and the exchanges
+with the witness in it, apart from a moment after it has stored the pending operation.
+Another process waits up to 30 seconds for the store and is then refused with
+`PROTECTED_STATE_UNAVAILABLE`. That code also stands for a missing file and a disk that
+fails, and it says nothing about the content. A file that is no database, and content
+that is not this connector's authenticated state, is `PROTECTED_STATE_INTEGRITY`. A
+read call of the engine, `ledger_head()` for example, holds the store and answers with
+these codes as a write does. The attributes of an engine, `status` and `ledger` among
+them, show what its last call left and ask no store.
+
+A call that changes the state exchanges four signed answers with the witness, and six
+when it first completes a pending operation. Each answer has the whole of the client's
+`timeout`, ten seconds by default, in which it must arrive with its headers. Slow
+answers can therefore add up to more than the 30 seconds another process waits, at the
+default timeout too. A process that this wait refuses at the start of its call has
+changed nothing. A call can also lose the store after its pending operation is stored,
+and its change may then still take effect, as described above.
+
+If an OTCS append already succeeded, the bridge retains its
 `DOWNSTREAM_COMMITTED` outbox record and retries ledger finalization; it does not
 repeat the downstream effect. This depends on the downstream idempotence contract
 and on keeping the outbox durable. It does not turn two systems into one transaction.
@@ -113,7 +152,8 @@ python -B tests/run_acceptance.py
 ```
 
 The scenarios cover fresh signatures, rollback across restart, terminal facts
-without an event, concurrent copies, pending recovery, revision carry and OTCS
+without an event, a refused execution report kept with the invalidation it
+records, concurrent copies, pending recovery, revision carry and OTCS
 finalization. The mutation suite changes the model code in isolated copies and
 first requires the same copied scenario to pass unchanged, then requires its
 named contract assertion to fail under the mutation. Import, fixture, setup,

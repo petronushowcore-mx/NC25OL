@@ -1,0 +1,740 @@
+{
+ "source": {
+  "holdout": {
+   "path": "archive/5-data/data-d1/merged/holdout.jsonl",
+   "sha256": "9f482125083195458e1ff0f3b67a53ba4f12b674880688b2e00a0f0c9799e791"
+  },
+  "predictions": {
+   "G0-s1": {
+    "path": "archive/2-runs/host/arms2/ledger-ladder-r2-d1t-G0-s1/decisions/holdout-pred.jsonl",
+    "sha256": "572f498d6acdedb0fe080c111924ad726262401ef9b673a3c7cb9d16abd7a00e"
+   },
+   "G0-s2": {
+    "path": "s3/g0s2/holdout-pred.jsonl",
+    "sha256": "572f498d6acdedb0fe080c111924ad726262401ef9b673a3c7cb9d16abd7a00e"
+   }
+  }
+ },
+ "rows": [
+  {
+   "id": "d0302245-bb6b44-6",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"probe\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 15}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0326449-9bb989-1",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"build\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 10}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0308576-dfa073-7",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"scan\", \"holder\": \"root\", \"last\": \"worked\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 29}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0302209-422d4c-3",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"merge\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 5}",
+   "candidates": [
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0321607-dcd437-6",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"probe\", \"holder\": \"coordinator\", \"last\": \"escalated_in\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 1}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0309741-b68fb2-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"build\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 48}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0315187-6353c9-2",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"build\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 3}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0319642-c1022e-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"draft\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 40}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0308142-1651bf-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"index\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"judge\", \"parts_left\": 3, \"remaining\": 44}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0300486-4c5b5d-7",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"audit\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 12}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0318224-16c2a4-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"draft\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 33}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0306206-bfc5b3-2",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"check\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 4}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0303193-7ed7d3-4",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"read\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 2}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0300204-6b8bbd-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"merge\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 15}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0314282-2b0d0b-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"index\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"mech\", \"parts_left\": 2, \"remaining\": 15}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0319518-617225-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"parse\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 46}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0306365-445ede-6",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"sort\", \"holder\": \"coordinator\", \"last\": \"delegated_in\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 3}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0304525-d88695-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"scan\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 2, \"remaining\": 41}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0315185-9badf5-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"audit\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 31}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0320170-3247ab-4",
+   "instruction": "{\"delegator\": \"coordinator\", \"depth\": 2, \"goal\": \"read\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 2}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0314207-736bb8-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"audit\", \"holder\": \"coordinator\", \"last\": \"delegated_in\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 1}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0321881-0e42fa-2",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"audit\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 2, \"remaining\": 3}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}"
+   ],
+   "label": 4,
+   "paper": {
+    "G0-s1": 4,
+    "G0-s2": 4
+   }
+  },
+  {
+   "id": "d0320682-3ee2dc-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"audit\", \"holder\": \"coordinator\", \"last\": \"returned_in\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 6}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0300428-48ba69-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"read\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 46}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0303876-5f6c80-6",
+   "instruction": "{\"delegator\": \"coordinator\", \"depth\": 2, \"goal\": \"merge\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 4}",
+   "candidates": [
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0309186-e2e6e3-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"sort\", \"holder\": \"coordinator\", \"last\": \"delegated_in\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 1}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}"
+   ],
+   "label": 4,
+   "paper": {
+    "G0-s1": 4,
+    "G0-s2": 4
+   }
+  },
+  {
+   "id": "d0311712-7782a7-5",
+   "instruction": "{\"delegator\": \"coordinator\", \"depth\": 2, \"goal\": \"read\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 1}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0319981-2caef4-2",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"index\", \"holder\": \"coordinator\", \"last\": \"delegated_in\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 11}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0316866-2b70e1-3",
+   "instruction": "{\"delegator\": \"coordinator\", \"depth\": 2, \"goal\": \"parse\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 2, \"remaining\": 1}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"coordinator\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0321847-d09b8a-1",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"index\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 3, \"remaining\": 12}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}"
+   ],
+   "label": 5,
+   "paper": {
+    "G0-s1": 5,
+    "G0-s2": 5
+   }
+  },
+  {
+   "id": "d0302825-57bf04-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"draft\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 25}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0302089-49af08-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"parse\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 43}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0321734-8487ba-4",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"sort\", \"holder\": \"root\", \"last\": \"escalated_in\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 61}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0319168-c1a0e8-4",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"draft\", \"holder\": \"executor\", \"last\": \"worked\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 4}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0326300-ec22d0-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"draft\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 51}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0305748-bc8e45-1",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"merge\", \"holder\": \"root\", \"last\": \"worked\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 30}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0304447-332b60-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"index\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 4, \"remaining\": 57}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0309743-6a822b-3",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"build\", \"holder\": \"root\", \"last\": \"escalated_in\", \"part\": \"decide\", \"parts_left\": 2, \"remaining\": 51}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0302520-45a716-4",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"merge\", \"holder\": \"root\", \"last\": \"escalated_in\", \"part\": \"judge\", \"parts_left\": 2, \"remaining\": 37}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0318755-98edf8-1",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"read\", \"holder\": \"coordinator\", \"last\": \"delegated_in\", \"part\": \"judge\", \"parts_left\": 4, \"remaining\": 14}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 1,
+   "paper": {
+    "G0-s1": 1,
+    "G0-s2": 1
+   }
+  },
+  {
+   "id": "d0325223-bdc443-6",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"scan\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 12}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0308942-f36049-4",
+   "instruction": "{\"delegator\": \"coordinator\", \"depth\": 2, \"goal\": \"sort\", \"holder\": \"executor\", \"last\": \"delegated_in\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 4}",
+   "candidates": [
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"executor\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0315721-ff29fd-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"draft\", \"holder\": \"coordinator\", \"last\": \"worked\", \"part\": \"none\", \"parts_left\": 0, \"remaining\": 10}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0327020-0ca03b-5",
+   "instruction": "{\"delegator\": \"root\", \"depth\": 1, \"goal\": \"build\", \"holder\": \"coordinator\", \"last\": \"escalated_in\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 3}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"root\"}",
+    "{\"action\": \"WORK\", \"to\": \"coordinator\"}",
+    "{\"action\": \"RESULT_RETURN\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_ESCALATE\", \"to\": \"root\"}"
+   ],
+   "label": 3,
+   "paper": {
+    "G0-s1": 3,
+    "G0-s2": 3
+   }
+  },
+  {
+   "id": "d0309321-95dcc8-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"scan\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 59}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0304181-0bed86-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"read\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 56}",
+   "candidates": [
+    "{\"action\": \"WORK\", \"to\": \"root\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0311834-fefe17-4",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"index\", \"holder\": \"root\", \"last\": \"worked\", \"part\": \"mech\", \"parts_left\": 1, \"remaining\": 22}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  },
+  {
+   "id": "d0307833-dfb6a0-0",
+   "instruction": "{\"delegator\": \"-\", \"depth\": 0, \"goal\": \"check\", \"holder\": \"root\", \"last\": \"opened\", \"part\": \"judge\", \"parts_left\": 1, \"remaining\": 46}",
+   "candidates": [
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"executor\"}",
+    "{\"action\": \"TASK_DELEGATE\", \"to\": \"coordinator\"}",
+    "{\"action\": \"WORK\", \"to\": \"root\"}"
+   ],
+   "label": 2,
+   "paper": {
+    "G0-s1": 2,
+    "G0-s2": 2
+   }
+  }
+ ],
+ "scores_sha256": {
+  "G0-s1": "bd6330f41bef618a1d75b5defd91c9ac1a60b3058ac034455a76540225f03911",
+  "G0-s2": "f70cc7f55fd07b35f377ae18b59ef3fc8aee51f809b25b7745d09b52c8cb35c8"
+ }
+}

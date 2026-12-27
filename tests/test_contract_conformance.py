@@ -5,9 +5,9 @@ declared status. It is not a JSON Schema validator and it does not read the wire
 contract. This script closes both gaps for the package's own artefacts:
 
   1. every profile, declaration, grant, intent and evidence fixture the package
-     ships for the banking, document-release, OTCS and task-handoff profiles
-     (the task-handoff example builds its intent and evidence at runtime), and
-     the live results the engine produces (operator result,
+     ships for the banking, document-release, Lineage, OTCS and task-handoff
+     profiles (the task-handoff example builds its intent and evidence at
+     runtime), and the live results the engine produces (operator result,
      execution receipt, registry record), validate against the JSON Schemas in
      `core/schemas/`; a profile directory without its own checks fails the
      population check instead of passing unread;
@@ -70,6 +70,14 @@ EXPECTED_CONFORMANCE_IDS = frozenset(
         "schema_task_handoff_authority_grant",
         "schema_second_authority_grant", "schema_second_intent",
         "schema_second_evidence_bundle", "schema_otcs_authority_grant",
+        "schema_lineage_profile", "schema_lineage_declaration", "schema_lineage_authority_grant",
+        "schema_lineage_intent", "schema_lineage_evidence_bundle",
+        "schema_weights_propose_profile", "schema_weights_propose_declaration",
+        "schema_weights_propose_authority_grant", "schema_weights_propose_intent",
+        "schema_weights_propose_evidence_bundle",
+        "schema_wire_transfer_profile", "schema_wire_transfer_declaration",
+        "schema_wire_transfer_authority_grant", "schema_wire_transfer_intent",
+        "schema_wire_transfer_evidence_bundle", "schema_wire_transfer_second_authority_grant",
         "schema_otcs_intent", "schema_otcs_evidence_bundle",
         "schema_live_operator_allow",
         "schema_live_operator_refusal", "schema_live_operator_manual_review",
@@ -87,7 +95,8 @@ EXPECTED_CONFORMANCE_IDS = frozenset(
         "openapi_route_set", "openapi_route_operations", "openapi_route_security",
         "openapi_parameter_patterns_match_engine",
         "openapi_declares_emitted_statuses",
-        "wire_live_architect_permit", "wire_live_decision_allow",
+        "wire_live_architect_permit", "wire_live_architect_execution",
+        "wire_live_decision_allow",
         "wire_live_decision_refused", "wire_live_ledger_head",
         "http_adapter_route_set", "http_adapter_route_scopes",
         "http_happy_path", "http_scope_required", "http_scope_forbidden",
@@ -125,6 +134,9 @@ ROUTES: dict[str, tuple[str, str, str, str]] = {
     ),
     "/v1/architect/permits/{permit_hash}": (
         "get", "getArchitectPermit", "nc25.architect", "architect_permit",
+    ),
+    "/v1/architect/executions/{permit_hash}": (
+        "get", "getArchitectExecution", "nc25.architect", "architect_execution",
     ),
     "/v1/architect/decisions/{request_hash}": (
         "get", "getArchitectDecision", "nc25.architect", "architect_decision",
@@ -253,6 +265,9 @@ def live_surface() -> dict:
         "receipt": receipt,
         "registry": engine.registry_record(engine.declaration["connector"]["connector_id"], actor_scope="nc25.architect"),
         "permit_view": engine.architect_permit(
+            allow["permit_hash"], actor_scope=ROLE_ARCHITECT
+        ),
+        "execution_view": engine.architect_execution(
             allow["permit_hash"], actor_scope=ROLE_ARCHITECT
         ),
         "decision_allow": engine.architect_decision(allow["request_hash"], actor_scope="nc25.architect"),
@@ -386,7 +401,8 @@ def schema_conformance() -> None:
         "schema_evidence_bundle",
     )
     shipped = sorted(path.name for path in (ROOT / "profiles").iterdir() if path.is_dir())
-    covered = ["banking", "document-release", "otcs", "task-handoff"]
+    covered = ["banking", "document-release", "lineage", "otcs", "task-handoff", "weights-propose",
+               "wire-transfer"]
     check(
         shipped == covered,
         "schema_profile_population",
@@ -400,7 +416,22 @@ def schema_conformance() -> None:
     validate(task_handoff["profile"], profile_schema, "schema_task_handoff_profile")
     validate(task_handoff["declaration"], declaration_schema, "schema_task_handoff_declaration")
     validate(task_handoff["grant"], against("authority_grant"), "schema_task_handoff_authority_grant")
-    for prefix, reference in (("second", bundle), ("otcs", otcs)):
+    lineage = load_json(ROOT / "profiles" / "lineage" / "ledger_profile" / "reference-connection.json")
+    validate(lineage["profile"], profile_schema, "schema_lineage_profile")
+    validate(lineage["declaration"], declaration_schema, "schema_lineage_declaration")
+    weights_propose = load_json(ROOT / "profiles" / "weights-propose" / "reference-connection.json")
+    validate(weights_propose["profile"], profile_schema, "schema_weights_propose_profile")
+    validate(weights_propose["declaration"], declaration_schema, "schema_weights_propose_declaration")
+    wire_transfer = load_json(ROOT / "profiles" / "wire-transfer" / "reference-connection.json")
+    validate(wire_transfer["profile"], profile_schema, "schema_wire_transfer_profile")
+    validate(wire_transfer["declaration"], declaration_schema, "schema_wire_transfer_declaration")
+    # The connection ships two grants, equal except for their ids.
+    validate(wire_transfer["grants"][0], against("authority_grant"), "schema_wire_transfer_authority_grant")
+    validate(wire_transfer["grants"][1], against("authority_grant"), "schema_wire_transfer_second_authority_grant")
+    validate(wire_transfer["intent"], against("intent"), "schema_wire_transfer_intent")
+    validate(wire_transfer["evidence"], against("evidence_bundle"), "schema_wire_transfer_evidence_bundle")
+    for prefix, reference in (("second", bundle), ("otcs", otcs), ("lineage", lineage),
+                              ("weights_propose", weights_propose)):
         validate(reference["grant"], against("authority_grant"), f"schema_{prefix}_authority_grant")
         validate(reference["intent"], against("intent"), f"schema_{prefix}_intent")
         validate(reference["evidence"], against("evidence_bundle"), f"schema_{prefix}_evidence_bundle")
@@ -764,6 +795,7 @@ def openapi_conformance() -> None:
             "200", "400", "403", "404", "409", "413", "503"
         },
         "/v1/architect/permits/{permit_hash}": {"200", "400", "403", "404", "503"},
+        "/v1/architect/executions/{permit_hash}": {"200", "400", "403", "404", "503"},
         "/v1/architect/decisions/{request_hash}": {"200", "400", "403", "404", "503"},
         "/v1/architect/ledger/head": {"200", "403", "503"},
         "/v1/registry/connectors/{connector_id}": {"200", "400", "403", "404", "503"},
@@ -842,6 +874,11 @@ def wire_live_conformance() -> None:
         live["permit_view"],
         response_schema("/v1/architect/permits/{permit_hash}", "get", "200"),
         "wire_live_architect_permit",
+    )
+    validate(
+        live["execution_view"],
+        response_schema("/v1/architect/executions/{permit_hash}", "get", "200"),
+        "wire_live_architect_execution",
     )
     decision_schema = response_schema(
         "/v1/architect/decisions/{request_hash}", "get", "200"
@@ -978,6 +1015,7 @@ def http_adapter_conformance() -> None:
         ("POST", "/v1/operator/intents:evaluate", {}, "evaluateIntent"),
         ("POST", "/v1/executor/permits/" + hexid + ":consume", {}, "consumePermit"),
         ("GET", "/v1/architect/permits/" + hexid, None, "getArchitectPermit"),
+        ("GET", "/v1/architect/executions/" + hexid, None, "getArchitectExecution"),
         ("GET", "/v1/architect/decisions/" + hexid, None, "getArchitectDecision"),
         ("GET", "/v1/architect/ledger/head", None, "getLedgerHead"),
         ("GET", "/v1/registry/connectors/some-connector", None, "getRegistryRecord"),
@@ -1147,6 +1185,9 @@ def http_adapter_conformance() -> None:
     decision_status, _decision = _http_call(
         app, "GET", "/v1/architect/decisions/" + request_hash, scope="nc25.architect"
     )
+    execution_status, execution_view = _http_call(
+        app, "GET", "/v1/architect/executions/" + permit_hash, scope="nc25.architect"
+    )
     check(
         allow_status == 200
         and isinstance(allow, dict)
@@ -1160,10 +1201,13 @@ def http_adapter_conformance() -> None:
         and permit_status == 200
         and isinstance(permit_view, dict)
         and permit_view.get("consumed") is True
-        and decision_status == 200,
+        and decision_status == 200
+        and execution_status == 200
+        and isinstance(execution_view, dict)
+        and execution_view.get("receipt") == receipt,
         "http_happy_path",
         f"allow={allow_status} consume={consume_status} head={head_status}"
-        f" permit={permit_status} decision={decision_status}",
+        f" permit={permit_status} decision={decision_status} execution={execution_status}",
     )
 
     unknown_status, _ = _http_call(

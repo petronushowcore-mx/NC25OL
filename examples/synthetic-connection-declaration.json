@@ -8,13 +8,13 @@
   "core_anchor": {
     "file_name": "NC25_v3_0_patched_v4.tex",
     "core_version": "3.0",
-    "doi": "10.17605/OSF.IO/NHTC5",
+    "doi": "10.17605/OSF.IO/69XJV",
     "sha256": "20F1EA17E0B986627CAD9AFA7C02E1DC5088C43A779435E5A38F11E43A06C9C3"
   },
   "profile_binding": {
     "profile_id": "banking.reference.v1",
     "profile_version": "1.3.0",
-    "profile_hash": "B109FC35B1C409C75CE8711D243CE6253F4109EF1E1259C5ABE506E49F783833"
+    "profile_hash": "447BA9ECE035D6FC12597C3DE4A36087D696C235A278D8C48B348B75E1CECC48"
   },
   "connector": {
     "connector_id": "synthetic-bank-connector"

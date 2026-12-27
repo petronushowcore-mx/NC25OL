@@ -76,9 +76,9 @@ PROCEDURES = {
         " it, so counting it would claim a vocabulary the bridge does not own."
     ),
     "architect_decision_codes": (
-        "Codes returned by the decision gate and recorded by the"
-        " non-executable path, required to equal the engine's declared"
-        " ARCHITECT_DECISION_CODES vocabulary."
+        "Codes returned by the decision gate, collected by its list of"
+        " failing checks, and recorded by the non-executable path, required"
+        " to equal the engine's declared ARCHITECT_DECISION_CODES vocabulary."
     ),
     "emission_points_all": (
         "Every raise statement outside the pinned helper bodies plus every"
@@ -248,6 +248,7 @@ def _procedure_coverage_problems(snapshot: dict[str, object]) -> list[str]:
 PINNED_EXCEPTION_HELPERS = frozenset(
     {
         "_require_mapping",
+        "_require_native_text",
         "_require_exact_keys",
         "_require_identifier",
         "_require_version",
@@ -736,6 +737,51 @@ def _decision_returns(tree: ast.AST, owner_name: str) -> set[str]:
     return codes
 
 
+def _collected_codes(tree: ast.AST, owner_name: str) -> tuple[set[str], list[str]]:
+    """Codes one collecting function gathers into a list, and the positions that resist reading.
+
+    A position is an argument of `.append` or an element of a returned list display in that
+    function, and each is a dict display whose "code" entry is the code. A literal code is
+    read. Anything else names itself, as an unreadable decision position does, so a code
+    collected through a variable is never silently dropped.
+    """
+    parents = _parents(tree)
+    codes: set[str] = set()
+    unresolved: list[str] = []
+    for node in ast.walk(tree):
+        if _owner_name(node, parents) != owner_name:
+            continue
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "append"
+        ):
+            elements = list(node.args)
+        elif isinstance(node, ast.Return) and isinstance(node.value, ast.List):
+            elements = list(node.value.elts)
+        else:
+            continue
+        for element in elements:
+            value = None
+            if isinstance(element, ast.Dict):
+                value = next(
+                    (
+                        item
+                        for key, item in zip(element.keys, element.values)
+                        if isinstance(key, ast.Constant) and key.value == "code"
+                    ),
+                    None,
+                )
+            code = _literal_code(value)
+            if code is not None:
+                codes.add(code)
+            else:
+                unresolved.append(
+                    f"{owner_name}:{node.lineno}:unreadable:{type(element).__name__}"
+                )
+    return codes, unresolved
+
+
 def _architect_emissions(tree: ast.AST) -> tuple[set[str], list[str]]:
     """Decision codes the engine can emit, and the sites that resist reading.
 
@@ -746,11 +792,18 @@ def _architect_emissions(tree: ast.AST) -> tuple[set[str], list[str]]:
     unclassifiable refusal raise does.
     """
     parents = _parents(tree)
-    gate_codes = _decision_returns(tree, "_effect_gate")
+    # The effect gate's failures are collected in order by _effect_failures, and the gate
+    # returns the first of them, so its codes are what that list can hold besides its own
+    # literal returns.
+    failure_codes, unresolved = _collected_codes(tree, "_effect_failures")
+    gate_codes = _decision_returns(tree, "_effect_gate") | failure_codes
     grant_codes = _decision_returns(tree, "_grant_validity")
-    carriers = {"authority_failure": grant_codes, "effect_code": gate_codes}
+    carriers = {
+        "authority_failure": grant_codes,
+        "effect_code": gate_codes,
+        "failures": failure_codes,
+    }
     codes: set[str] = set(gate_codes) | set(grant_codes)
-    unresolved: list[str] = []
 
     def enclosing_function(node: ast.AST) -> ast.AST | None:
         current = node
@@ -797,6 +850,17 @@ def _architect_emissions(tree: ast.AST) -> tuple[set[str], list[str]]:
         if isinstance(node, ast.IfExp):
             resolve(node.body, f"{where}:if-true", scope)
             resolve(node.orelse, f"{where}:if-false", scope)
+            return
+        # The code of a collected list's element carries whatever that list can hold.
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == "code"
+            and isinstance(node.value, ast.Subscript)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id in carriers
+        ):
+            codes.update(carriers[node.value.value.id])
             return
         literals = _uppercase_constants(node)
         if literals:
@@ -961,8 +1025,12 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
                         unclassified.append(
                             f"{relative}:{node.lineno}:dynamic-wire:{owner}"
                         )
-                elif path == WITNESS_PATH and callee == "ValueError" and owner in {"_read", "_exchange", "do_POST"}:
-                    # Local parsing sentinels are caught in these same methods;
+                elif path == WITNESS_PATH and (callee, owner) in {
+                    ("ValueError", "_read"), ("ValueError", "_exchange"), ("ValueError", "do_POST"),
+                    ("TimeoutError", "readinto"),
+                }:
+                    # Local parsing sentinels are caught in these same methods, the one of a
+                    # late answer in _exchange around the read that raises it;
                     # they become PROTECTED_STATE_INTEGRITY, WITNESS_UNAVAILABLE
                     # or a service HTTP refusal, and carry no additional code.
                     dynamic_sites.append(name_dynamic_site(relative, owner, "caught-parser-sentinel"))

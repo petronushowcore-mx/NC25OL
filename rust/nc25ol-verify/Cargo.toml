@@ -1,0 +1,9 @@
+[package]
+name = "nc25ol-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Reads an NC25OL event chain and verifies it as the Python reference engine does"
+license = "MIT"
+publish = false
+
+[dependencies]

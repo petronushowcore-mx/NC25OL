@@ -31,9 +31,12 @@ downstream call. Each recovered operation and its original intent/evidence
 snapshot must match an authenticated submitted admission decision in the durable
 engine. Snapshots returned by transitions are checked before use, and the local
 admission snapshot never crosses the OTCS wire. Legacy rows without it are
-refused; this is not a MAC over all outbox state or a downstream receipt seal.  A PREPARED row revalidates its engine binding and permit
+refused. Every row also carries a MAC over its columns (see the lease paragraph
+below), which is not a downstream receipt seal.  A PREPARED row revalidates its engine binding and permit
 before OTCS is called. A consumed permit requires reconciliation; other dead
-permits become NOT_EXECUTED. While the permit is
+permits become NOT_EXECUTED. The permit is asked for once more after the row has moved
+to CALLING, immediately before the call, since the wait for the outbox and the reads of
+the engine take time. While the permit is
 still live, an ambiguous retry can re-issue the same OTCS request, and
 project-scoped OTCS idempotency must replay the original receipt so a second
 external effect cannot occur.  Recovery of a CALLING or AMBIGUOUS row whose
@@ -49,26 +52,35 @@ a late authorization.
 
 A downstream call is leased.  The move into CALLING records in the row a fresh
 random owner token and an expiry, ``lease_until``, at the engine's clock plus
-``call_lease_seconds``; every move out of CALLING by the caller that made the
+``call_lease_seconds``. The clock is read with the outbox's write lock held, and a
+reading past the permit's end counts as that end. Every move out of CALLING by the caller that made the
 call is a compare-and-set on that token, in the same IMMEDIATE transaction as the
 state check, and a caller whose lease was taken over moves nothing, records
 nothing in the engine and raises OTCS_LEASE_LOST.  ``recover()`` refuses a
 CALLING row whose lease is live with OTCS_CALL_IN_FLIGHT, before any other step,
-with no downstream call and nothing written; a row whose lease has expired - a
-worker that crashed mid-call - it takes over with a lease of its own and drives
-as before.  A CALLING row with no lease, written by an earlier version, counts
-as expired.  So a concurrent ``recover()`` no longer re-drives a call in flight,
+with no downstream call and nothing written; a row whose lease has expired,
+because its worker crashed or runs past the lease, it takes over with a lease of
+its own and drives as before.  So a concurrent ``recover()`` no longer re-drives a call in flight,
 on one condition the bridge cannot check: the lease must outlast the port's own
 call timeout.  A call still running when its lease expires can be taken over and
 re-driven, which is a second downstream call that only the port's idempotent
-replay keeps from being a second effect.  The lease is a plain outbox column,
-like the state it guards: no MAC covers it, and a writer of the file can forge
-or clear it.
+replay keeps from being a second effect.  The row MAC covers the lease with
+the rest of the row, under a key the engine derives for the outbox alone
+(``_derived_key``), so a writer of the file without that key cannot forge or
+clear it.  Such a row is refused, by the code of its text when a column is
+malformed and as OTCS_OUTBOX_ROW_MAC otherwise.  The rows an earlier version
+wrote have no MAC, so an outbox that holds any is refused with the same code when
+it is opened and stays unchanged, and the version that wrote the rows can still
+bring them to their end as long as it can load the engine's state, which the first
+write of this release brings to a format that version does not load.  The MAC does
+not detect a file restored to an earlier row of its own.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import math
 from contextlib import closing, contextmanager
@@ -89,6 +101,7 @@ from nc25_universal_ledger import (
     refuse_unreadable_database,
     _decode_stored_text,
     _normalize_declared_hash_case,
+    _permit_time_refusal,
     IntegrityViolation,
     ROLE_EXECUTOR,
     ROLE_ARCHITECT,
@@ -96,6 +109,7 @@ from nc25_universal_ledger import (
     UniversalConnectionLedger,
     parse_utc,
     sha256_hex,
+    submitted_request_hash,
     utc_text,
 )
 
@@ -132,6 +146,7 @@ OTCS_REFUSAL_CODES = frozenset(
         "OTCS_CALL_IN_FLIGHT",
         "OTCS_CALL_LEASE_SECONDS",
         "OTCS_CLIENT_INVALID",
+        "OTCS_CLOCK_BEFORE_PERMIT",
         "OTCS_DURABLE_ENGINE_REQUIRED",
         "OTCS_EVENT_ID_NOT_SUCCESSOR",
         "OTCS_EVIDENCE_BINDING",
@@ -178,6 +193,8 @@ OTCS_REFUSAL_CODES = frozenset(
         "OTCS_OUTBOX_REQUEST",
         "OTCS_OUTBOX_RESULT_STATE",
         "OTCS_OUTBOX_ROW_JSON",
+        "OTCS_OUTBOX_ROW_KEY",
+        "OTCS_OUTBOX_ROW_MAC",
         "OTCS_OUTBOX_ROW_TEXT",
         "OTCS_OUTBOX_STATE",
         "OTCS_OUTBOX_TRANSITION",
@@ -269,8 +286,14 @@ _OUTBOX_COLUMNS = frozenset(
         "updated_at",
         "lease_owner",
         "lease_until",
+        "row_mac",
     }
 )
+# The column that holds the row's MAC, over every other column as stored (`_row_mac`). An
+# earlier version declared neither it nor, before that, the two lease columns. The
+# constructor adds what such a table lacks when it holds no row, and refuses it otherwise.
+_OUTBOX_MAC_COLUMNS = frozenset({"row_mac"})
+_ROW_MAC_RE = re.compile(r"^[0-9a-f]{64}\Z")
 # The two columns that hold a downstream call's lease (see `OTCSBridge.recover`). They are
 # the two an earlier version did not declare, so they are also what the constructor adds to
 # an outbox that version created: see `SQLiteOTCSOutbox.__init__`.
@@ -305,6 +328,7 @@ _OUTBOX_NULLABLE = frozenset(
         "last_error",
         "lease_owner",
         "lease_until",
+        "row_mac",
     }
 )
 _OUTBOX_STATES = frozenset(
@@ -340,9 +364,10 @@ class OTCSAppendRejected(OTCSBridgeError):
     and it is the half a port that compares the expected head first breaks. So the bridge
     relies on the first half alone, which is about THIS call, and takes the rejection as
     "no external effect" only when this call is the row's first: the row entered the call
-    PREPARED, so nothing earlier can have reached OTCS. Such a rejection ends
-    DOWNSTREAM_REJECTED, then LOCAL_FAILED with a FAILED execution in the engine, or
-    NOT_EXECUTED when the permit died meanwhile.
+    PREPARED, so nothing earlier can have reached OTCS, as long as the outbox was kept. A row
+    that was restored, or made again after its outbox was lost, reads PREPARED too. Such a
+    rejection ends DOWNSTREAM_REJECTED, then LOCAL_FAILED with a FAILED execution in the
+    engine, or NOT_EXECUTED when the permit died meanwhile.
 
     A rejection of a RETRY - the row entered the call CALLING or AMBIGUOUS, so an earlier
     call may have reached OTCS and committed with its response lost - establishes nothing
@@ -552,13 +577,11 @@ def _stored_reason(value: Any, maximum: int = 500) -> str:
             # measured, so the name is taken by the base descriptor and made plain.
             name = _plain_text(type.__dict__["__name__"].__get__(type(value), type))
             text = "<unrenderable %s>" % name
-    if not _storable_text(text):
-        # Base method for the same reason as everywhere else in this function, though on
-        # this path it does not matter: the normalisation above makes `text` a plain
-        # string before anything here runs. Written this way so the line stays right if
-        # the normalisation is ever moved.
-        text = str.encode(text, "utf-8", "backslashreplace").decode("utf-8")
-    return text[:maximum]
+    # Base method for the same reason as everywhere else in this function, though on
+    # this path it does not matter: the normalisation above makes `text` a plain
+    # string before anything here runs. Written this way so the line stays right if
+    # the normalisation is ever moved. A text that has a UTF-8 form comes back as it is.
+    return str.encode(text, "utf-8", "backslashreplace").decode("utf-8")[:maximum]
 
 
 def _text(value: Any, code: str, maximum: int = 500) -> str:
@@ -659,7 +682,7 @@ def _plain_copy(value: Any, code: str, depth: int = 0) -> Any:
     and the stored-document case pin between them.
     """
     kind = type(value)
-    if value is None or kind is bool:
+    if kind is bool:
         return value
     if issubclass(kind, str):
         return str.__str__(value)
@@ -699,7 +722,7 @@ def _time(value: Any, code: str) -> str:
     value = _plain_text(value)
     try:
         parse_utc(value)
-    except (ContractViolation, ValueError) as exc:
+    except ContractViolation as exc:
         raise OTCSBridgeError(code, "invalid timestamp") from exc
     return value
 
@@ -715,6 +738,12 @@ def _canonical_text(value: Mapping[str, Any]) -> str:
         )
     except (TypeError, ValueError) as exc:
         raise OTCSBridgeError("OTCS_BRIDGE_JSON", "not canonicalizable") from exc
+
+
+def _row_mac(key: bytes, row: Mapping[str, Any]) -> str:
+    """The MAC of one outbox row, HMAC-SHA256 over every other column as stored, by name."""
+    body = {column: row[column] for column in sorted(_OUTBOX_COLUMNS - _OUTBOX_MAC_COLUMNS)}
+    return hmac.new(key, _canonical_text(body).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _utc_now() -> str:
@@ -1163,33 +1192,30 @@ def _stored_lease(owner: Any, until: Any) -> tuple[str, datetime] | None:
     otherwise, under the code a plain column of the wrong shape already has, rather than
     read as a lease that is, or is not, live. One home for the reading, because it is asked
     in two places: by the decoder of every public read, and inside the transaction of
-    `SQLiteOTCSOutbox.transition`, which reads the two columns raw.
+    `SQLiteOTCSOutbox.transition`. In both the decoder has already refused a column that is
+    neither text nor NULL.
     """
     if owner is None and until is None:
         return None
     if owner is None or until is None:
         raise OTCSBridgeError("OTCS_OUTBOX_ROW_TEXT", "lease: one of its two columns is null")
-    if type(owner) is not str or _LEASE_OWNER_RE.fullmatch(owner) is None:
+    if _LEASE_OWNER_RE.fullmatch(owner) is None:
         raise OTCSBridgeError("OTCS_OUTBOX_ROW_TEXT", "lease_owner: not a lease token")
     try:
-        expiry = parse_utc(until) if type(until) is str else None
-    except ContractViolation:
-        expiry = None
-    if expiry is None:
-        raise OTCSBridgeError("OTCS_OUTBOX_ROW_TEXT", "lease_until: not a timestamp")
-    return owner, expiry
+        return owner, parse_utc(until)
+    except ContractViolation as exc:
+        raise OTCSBridgeError("OTCS_OUTBOX_ROW_TEXT", "lease_until: not a timestamp") from exc
 
 
 def _live_lease_expiry(owner: Any, until: Any, now: datetime | None) -> datetime | None:
     """The expiry of a lease still live at `now`, or None when the row may be taken.
 
-    A CALLING row with NO lease is taken as expired, and on purpose: an earlier version of
-    this module wrote CALLING with no lease columns at all, so such a row - read here with
-    both columns NULL, which is what the constructor's migration gives every row it finds -
-    says nothing about a call in flight, and after a crash it is exactly the row recovery
-    exists for. It stays recoverable at once, as it was under that version. Expired means
-    `now` has reached the expiry, the way the engine reads a permit's `expires_at`. Without
-    a `now` there is nothing to judge a lease by, and it is taken as live.
+    A CALLING row with NO lease is taken as expired, since it says nothing about a call in
+    flight, and after a crash it is exactly the row recovery exists for. The bridge never
+    writes one, and the constructor refuses the rows an earlier version wrote without a
+    lease. Expired means `now` has reached the expiry, the way the engine reads a permit's
+    `expires_at`. Without a `now` there is nothing to judge a lease by, and it is taken as
+    live.
     """
     lease = _stored_lease(owner, until)
     if lease is None:
@@ -1214,8 +1240,7 @@ def _outbox_schema_detail(
     key = {row[1] for row in columns if row[5]}
     if key != _OUTBOX_KEY:
         return "primary key %s" % (", ".join(sorted(key)) if key else "absent")
-    if ({row[0] for row in key_collations} != _OUTBOX_KEY
-            or any(row[1].upper() != "BINARY" for row in key_collations)):
+    if any(row[1].upper() != "BINARY" for row in key_collations):
         return "primary key collation is not BINARY"
     return ""
 
@@ -1223,7 +1248,13 @@ def _outbox_schema_detail(
 class SQLiteOTCSOutbox:
     """Small durable state machine around the OTCS/NC2.5 commit seam."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, row_key: bytes) -> None:
+        # The key of the row MAC, refused before the file is touched. OTCSBridge derives it
+        # from the engine's signing key (`_derived_key`), so a writer of this file who does
+        # not hold that key cannot write a row this store will read.
+        if type(row_key) is not bytes or len(row_key) < 32:
+            raise OTCSBridgeError("OTCS_OUTBOX_ROW_KEY", "32 bytes or more")
+        self._row_key = row_key
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -1232,8 +1263,10 @@ class SQLiteOTCSOutbox:
         # above, so during construction no other thread can hold it, and two
         # constructions on one path each take their own: it serialises nothing between
         # them, in one block or in two. What keeps two racing constructions harmless is
-        # `IF NOT EXISTS`. A statement outside the lock would be one nobody reading the
-        # rest of the class expects, which is the whole reason it is inside.
+        # `IF NOT EXISTS` for the table and, for the columns an earlier table lacks, the
+        # write transaction that reads the schema again below. A statement outside the lock
+        # would be one nobody reading the rest of the class expects, which is the whole
+        # reason it is inside.
         with self._lock, closing(self._connect(require_table=False)) as connection:
             # Under the same classifier as the header read in `_connect`. That read does not
             # cover what runs after it on the same connection: measured, a file whose
@@ -1279,6 +1312,7 @@ class SQLiteOTCSOutbox:
                     updated_at TEXT NOT NULL,
                     lease_owner TEXT,
                     lease_until TEXT,
+                    row_mac TEXT,
                     PRIMARY KEY (project_id, idempotency_key),
                     CHECK (state IN (
                         'PREPARED', 'CALLING', 'AMBIGUOUS',
@@ -1294,17 +1328,13 @@ class SQLiteOTCSOutbox:
             if refusal is not None:
                 detail, cause = refusal
                 raise OTCSBridgeError("OTCS_OUTBOX_COLUMNS", detail) from cause
-            # The commit that finishes the create, under the same translation as the
-            # create, like the statements around it.
-            with self._translate():
-                connection.commit()
-            # An outbox an earlier version created carries the twelve columns that version
-            # declared and not the two that hold a call's lease, and the create above does
-            # nothing to a table already there. The two are added here as nullable text, so
-            # every row such a table holds reads with no lease, which `_live_lease_expiry`
-            # takes as expired: a CALLING row it left stays recoverable at once, as it was.
-            # Only a table whose columns are EXACTLY those twelve is migrated; any other set
-            # is left to the column guard below, which refuses it by name as before. The
+            # Nothing is left to commit here. The driver opens no transaction for a create, so
+            # the table stood as soon as the statement had run.
+            # An outbox an earlier version created lacks the MAC column, or that and the two
+            # columns that hold a call's lease, and the create above does nothing to a table
+            # already there. The missing columns are added here to a table whose columns are
+            # EXACTLY one of those two shapes; any other set is left to the column guard
+            # below, which refuses it by name as before. The
             # key and its collation are checked by the same shape predicate under the
             # migration's write lock, before ALTER, so a foreign key is refused unchanged. The
             # columns are read once without a lock, so a construction over a table that
@@ -1314,23 +1344,37 @@ class SQLiteOTCSOutbox:
             # guard refuses the migrated table (undeclared columns), which keeps a process
             # that knows no lease off rows that carry one. Under the same translation as the
             # statements before it.
-            def predates_the_lease() -> bool:
+            # Only a table WITHOUT ROWS is migrated. A row an earlier version wrote has no MAC,
+            # and signing it here would sign whatever the file held, so a writer who dropped
+            # the column could have forged rows signed at the next construction. Migrated, such
+            # a table would hold rows that this store refuses and that the version which wrote
+            # them can no longer open, and nothing could bring them to an end. It is refused
+            # before anything is added and stays as that version left it.
+            def columns_an_earlier_version_lacks() -> frozenset[str]:
                 present = {
                     row[1]
                     for row in connection.execute("PRAGMA table_xinfo(otcs_bridge_outbox)")
                 }
-                return present == _OUTBOX_COLUMNS - _OUTBOX_LEASE_COLUMNS
+                # Two explicit shapes, not a loop over a tuple of sets: the set-order audit of
+                # this tree reads any loop whose items are sets as an order given to a set.
+                if present == _OUTBOX_COLUMNS - _OUTBOX_MAC_COLUMNS:
+                    return _OUTBOX_MAC_COLUMNS
+                if present == _OUTBOX_COLUMNS - _OUTBOX_LEASE_COLUMNS - _OUTBOX_MAC_COLUMNS:
+                    return _OUTBOX_LEASE_COLUMNS | _OUTBOX_MAC_COLUMNS
+                return frozenset()
 
             with self._translate():
-                if predates_the_lease():
+                if columns_an_earlier_version_lacks():
                     connection.execute("BEGIN IMMEDIATE")
-                    if predates_the_lease():
-                        detail = _outbox_schema_detail(
-                            connection, _OUTBOX_COLUMNS - _OUTBOX_LEASE_COLUMNS
-                        )
+                    lacking = columns_an_earlier_version_lacks()
+                    if lacking:
+                        detail = _outbox_schema_detail(connection, _OUTBOX_COLUMNS - lacking)
                         if detail:
                             raise OTCSBridgeError("OTCS_OUTBOX_COLUMNS", detail)
-                        for column in sorted(_OUTBOX_LEASE_COLUMNS):
+                        if connection.execute("SELECT 1 FROM otcs_bridge_outbox LIMIT 1").fetchone():
+                            raise OTCSBridgeError(
+                                "OTCS_OUTBOX_ROW_MAC", "the outbox holds rows an earlier version wrote")
+                        for column in sorted(lacking):
                             connection.execute(
                                 "ALTER TABLE otcs_bridge_outbox ADD COLUMN " + column + " TEXT"
                             )
@@ -1383,7 +1427,7 @@ class SQLiteOTCSOutbox:
         # function answers None for, on purpose, and `_translate` answers it itself, by the
         # exception's class rather than by the code, as a column refusal: on this module's
         # own writes a constraint can only be one the stored table carries. So the guards
-        # that go through `_translate` - the create, the commit, the lease migration, and
+        # that go through `_translate` - the create, the lease migration, and
         # `_rows` - answer both, and the inline handlers - the prologue and the column
         # read - answer only the first, because the statements they run read and never
         # write. The create runs
@@ -1463,6 +1507,28 @@ class SQLiteOTCSOutbox:
             if unreadable is None:
                 raise
             raise OTCSBridgeError("OTCS_OUTBOX_COLUMNS", unreadable) from exc
+
+    def _authentic(self, row: Mapping[str, Any]) -> None:
+        """Refuse a stored row whose MAC is absent or is not the MAC of its columns.
+
+        Asked after `_decoded`, so a column of the wrong shape is still refused by its own
+        name and the MAC is computed only over values that decoded. A row without a MAC is
+        refused as such; the constructor opens no table with rows of an earlier version.
+
+        The MAC says that a holder of the key wrote the row. It does not say the row is the
+        latest the store wrote, since a file restored to an earlier row of its own carries a valid
+        MAC. The bridge's binding to the engine's permit answers for the state of such a row
+        (a consumed permit sends it to reconciliation), and a lease restored to an expired one
+        lets a recovery re-drive a call, which the port's idempotent replay must absorb, as it
+        must for a lease that expired honestly.
+        """
+        stored = row["row_mac"]
+        if stored is None:
+            raise OTCSBridgeError("OTCS_OUTBOX_ROW_MAC", "row written without a MAC")
+        if not _ROW_MAC_RE.fullmatch(stored) or not hmac.compare_digest(
+            stored, _row_mac(self._row_key, row)
+        ):
+            raise OTCSBridgeError("OTCS_OUTBOX_ROW_MAC", "MAC does not match the row")
 
     @staticmethod
     def _decoded(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -1622,9 +1688,7 @@ class SQLiteOTCSOutbox:
             "local_receipt_json",
         ):
             raw = result.pop(field)
-            # Recorded only where a null is refused, which is the one place it is read:
-            # the nullable columns are let through before the set is asked.
-            if raw is None and field not in _OUTBOX_NULLABLE:
+            if raw is None:
                 sql_null.add(field)
             # Text first, and refused as text: `json.loads` accepts BYTES, so a BLOB of
             # valid JSON in a column the schema declares TEXT would parse and come back as
@@ -1633,8 +1697,9 @@ class SQLiteOTCSOutbox:
             # refuse. The driver hands a TEXT column back as an exact `str`.
             if raw is not None and type(raw) is not str:
                 raise OTCSBridgeError("OTCS_OUTBOX_ROW_JSON", "%s: not text" % field)
-            # The outbox is plain SQLite and carries no MAC, and a deployment
-            # may hand the bridge a table this module did not create. A stored
+            # The outbox is plain SQLite, its row MAC is asked only after this
+            # decode, and a deployment may hand the bridge a table this module
+            # did not create. A stored
             # column that does not parse - invalid text, an integer literal
             # past the digit limit, an array nested past the interpreter's
             # recursion limit - is refused with its own code, so json.loads
@@ -1695,8 +1760,6 @@ class SQLiteOTCSOutbox:
         # state is answered by the more specific code, which two cases pin, and the
         # question here still reaches every row whose state is one of the nine.
         for field, value in result.items():
-            if field == "state":
-                continue
             stored = field + "_json" if field + "_json" in _OUTBOX_COLUMNS else field
             if value is None:
                 if stored in _OUTBOX_NULLABLE:
@@ -1719,6 +1782,9 @@ class SQLiteOTCSOutbox:
         lease = _stored_lease(result.get("lease_owner"), result.get("lease_until"))
         if lease is not None and state != "CALLING":
             raise OTCSBridgeError("OTCS_OUTBOX_ROW_TEXT", "lease: on a row that is not CALLING")
+        # The MAC was held to the shape of a text column above and is asked by `_authentic`;
+        # it is not part of the record a caller reads.
+        result.pop("row_mac", None)
         return result
 
     def get(self, project_id: str, idempotency_key: str) -> dict[str, Any] | None:
@@ -1730,7 +1796,10 @@ class SQLiteOTCSOutbox:
                 "WHERE project_id COLLATE BINARY = ? AND idempotency_key COLLATE BINARY = ?",
                 (project_id, idempotency_key),
             ).fetchone()
-        return self._decoded(row)
+        decoded = self._decoded(row)
+        if row is not None:
+            self._authentic(row)
+        return decoded
 
     def prepare(
         self,
@@ -1748,25 +1817,34 @@ class SQLiteOTCSOutbox:
                 (operation.project_id, operation.idempotency_key),
             ).fetchone()
             if row is None:
+                stored = {
+                    "project_id": operation.project_id,
+                    "idempotency_key": operation.idempotency_key,
+                    "operation_hash": operation_hash,
+                    "permit_hash": permit_hash,
+                    "request_json": request_text,
+                    "state": "PREPARED",
+                    "receipt_json": None,
+                    "execution_request_json": None,
+                    "local_receipt_json": None,
+                    "rejection_code": None,
+                    "last_error": None,
+                    "updated_at": _utc_now(),
+                    "lease_owner": None,
+                    "lease_until": None,
+                }
+                stored["row_mac"] = _row_mac(self._row_key, stored)
+                columns = sorted(stored)
                 connection.execute(
-                    "INSERT INTO otcs_bridge_outbox "
-                    "(project_id, idempotency_key, operation_hash, permit_hash, "
-                    "request_json, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        operation.project_id,
-                        operation.idempotency_key,
-                        operation_hash,
-                        permit_hash,
-                        request_text,
-                        "PREPARED",
-                        _utc_now(),
-                    ),
+                    "INSERT INTO otcs_bridge_outbox (" + ", ".join(columns) + ") VALUES ("
+                    + ", ".join("?" for _ in columns) + ")",
+                    [stored[column] for column in columns],
                 )
             else:
                 existing = self._decoded(row)
+                self._authentic(row)
                 if (
-                    existing is None
-                    or existing["operation_hash"] != operation_hash
+                    existing["operation_hash"] != operation_hash
                     or existing["permit_hash"] != permit_hash
                     or _canonical_text(existing["request"]) != request_text
                 ):
@@ -1789,7 +1867,7 @@ class SQLiteOTCSOutbox:
         local_receipt: Mapping[str, Any] | None = None,
         rejection_code: str | None = None,
         last_error: str | None = None,
-        lease: tuple[str, str] | None = None,
+        lease: tuple[str, Callable[[], str]] | None = None,
         holder: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -1807,27 +1885,30 @@ class SQLiteOTCSOutbox:
           lease has expired at `now`, the engine's clock. A live lease, or no `now` to judge
           it by, is OTCS_CALL_IN_FLIGHT. A row with no lease counts as expired: see
           `_live_lease_expiry`.
-        * `lease`, an owner token and an expiry in `utc_text` form, is written only by a
-          move INTO CALLING. A move without one clears both columns, so AMBIGUOUS and
-          every later state carry no lease: no call is in flight there. (A move into
-          CALLING without one leaves the row an earlier version would have left, which
-          counts as expired; the bridge never makes it, and the suite does, to build that
-          row.)
+        * `lease`, an owner token and a function that gives the expiry in `utc_text` form, is
+          written only by a move INTO CALLING. The function is called with the write lock held, so
+          the wait for that lock takes nothing from the lease. A move without one clears both columns, so AMBIGUOUS and
+          every later state carry no lease. (A move into CALLING without one leaves a row
+          that counts as expired; the bridge never makes it, and the suite does, to build
+          that row.)
         """
         if new_state not in _OUTBOX_STATES or not expected_states <= _OUTBOX_STATES:
             raise OTCSBridgeError("OTCS_OUTBOX_TRANSITION")
         if lease is not None and new_state != "CALLING":
             raise OTCSBridgeError("OTCS_OUTBOX_TRANSITION", "a lease outside CALLING")
-        lease_owner, lease_until = lease if lease is not None else (None, None)
         with self._rows() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT state, lease_owner, lease_until FROM otcs_bridge_outbox "
+                "SELECT " + _OUTBOX_PROJECTION + " FROM otcs_bridge_outbox "
                 "WHERE project_id COLLATE BINARY = ? AND idempotency_key COLLATE BINARY = ?",
                 (project_id, idempotency_key),
             ).fetchone()
             if row is None:
                 raise OTCSBridgeError("OTCS_OUTBOX_MISSING")
+            # The whole row is decoded and authenticated before any of it is believed, since a
+            # state or a lease the MAC does not vouch for is one a writer of the file chose.
+            self._decoded(row)
+            self._authentic(row)
             # The holder first: a caller whose lease is gone is told THAT, whatever state
             # the row has since reached, rather than a conflict that reads as its own error.
             if holder is not None and row["lease_owner"] != holder:
@@ -1837,31 +1918,47 @@ class SQLiteOTCSOutbox:
                     "OTCS_OUTBOX_CONFLICT",
                     f"expected={sorted(expected_states)} actual={row['state']}",
                 )
-            if holder is None and row["state"] == "CALLING":
+            if holder is None:
+                # A row in another state carries no lease, which `_decoded` has asked.
                 expiry = _live_lease_expiry(row["lease_owner"], row["lease_until"], now)
                 if expiry is not None:
                     raise OTCSBridgeError(
                         "OTCS_CALL_IN_FLIGHT", "lease until " + utc_text(expiry))
+            lease_owner, lease_until = (lease[0], lease[1]()) if lease is not None else (None, None)
+            stored = dict(row)
+            stored.update({
+                "state": new_state,
+                "receipt_json": _canonical_text(receipt) if receipt is not None else None,
+                "execution_request_json": _canonical_text(execution_request)
+                if execution_request is not None
+                else None,
+                "local_receipt_json": _canonical_text(local_receipt)
+                if local_receipt is not None
+                else None,
+                "rejection_code": rejection_code,
+                "last_error": last_error,
+                "updated_at": _utc_now(),
+                "lease_owner": lease_owner,
+                "lease_until": lease_until,
+            })
+            stored["row_mac"] = _row_mac(self._row_key, stored)
             connection.execute(
                 "UPDATE otcs_bridge_outbox SET state = ?, receipt_json = ?, "
                 "execution_request_json = ?, local_receipt_json = ?, "
                 "rejection_code = ?, last_error = ?, updated_at = ?, "
-                "lease_owner = ?, lease_until = ? "
+                "lease_owner = ?, lease_until = ?, row_mac = ? "
                 "WHERE project_id COLLATE BINARY = ? AND idempotency_key COLLATE BINARY = ?",
                 (
-                    new_state,
-                    _canonical_text(receipt) if receipt is not None else None,
-                    _canonical_text(execution_request)
-                    if execution_request is not None
-                    else None,
-                    _canonical_text(local_receipt)
-                    if local_receipt is not None
-                    else None,
-                    rejection_code,
-                    last_error,
-                    _utc_now(),
-                    lease_owner,
-                    lease_until,
+                    stored["state"],
+                    stored["receipt_json"],
+                    stored["execution_request_json"],
+                    stored["local_receipt_json"],
+                    stored["rejection_code"],
+                    stored["last_error"],
+                    stored["updated_at"],
+                    stored["lease_owner"],
+                    stored["lease_until"],
+                    stored["row_mac"],
                     project_id,
                     idempotency_key,
                 ),
@@ -1907,7 +2004,7 @@ class OTCSBridge:
         row stays CALLING, refused to every recovery, until its lease expires; a
         lease longer than the permit's remaining lifetime therefore expires into a
         dead permit, and the row goes to RECONCILIATION_REQUIRED instead of being
-        resumed.
+        resumed. No lease outlives the permit by more than ``call_lease_seconds``.
 
         ``_fault_hook`` is NOT part of the offered surface.  It is the seam the
         outbox regression tests use to stop the process at a named point and
@@ -1931,7 +2028,8 @@ class OTCSBridge:
         self._engine = engine
         self._client = client
         self._call_lease_seconds = lease_seconds
-        self._outbox = SQLiteOTCSOutbox(outbox_path)
+        self._outbox = SQLiteOTCSOutbox(
+            outbox_path, row_key=engine._derived_key("otcs-outbox-row"))
         self._fault_hook = _fault_hook
 
     def execute(
@@ -2193,10 +2291,7 @@ class OTCSBridge:
             raise OTCSBridgeError("OTCS_OUTBOX_ADMISSION", "row selectors")
         if row.get("operation_hash") != self._submission_hash(operation, intent, evidence):
             raise OTCSBridgeError("OTCS_OUTBOX_ADMISSION", "submission identity")
-        submitted_hash = sha256_hex(_normalize_declared_hash_case({
-            "intent": dict(intent),
-            "evidence_bundle": self._admission_evidence(operation, evidence),
-        }))
+        submitted_hash = submitted_request_hash(intent, self._admission_evidence(operation, evidence))
         # The durable engine authenticates this submitted decision independently
         # of the outbox. Recomputing an outbox hash cannot create an admission.
         try:
@@ -2301,10 +2396,7 @@ class OTCSBridge:
             ],
         }
         for field, expected in comparisons.items():
-            actual = nc25.get(field)
-            if field.endswith("_hash") and isinstance(actual, str):
-                actual = actual.upper()
-            if actual != expected:
+            if nc25.get(field) != expected:
                 raise OTCSBridgeError(
                     "OTCS_OUTBOX_ENGINE_BINDING",
                     field,
@@ -2355,12 +2447,10 @@ class OTCSBridge:
         }
         for field, expected in comparisons.items():
             actual = body.get(field)
-            if field == "state_anchor_hash" and isinstance(actual, str):
-                actual = actual.upper()
-            if field == "binding" and isinstance(actual, Mapping):
-                actual = _normalize_declared_hash_case(dict(actual))
-                expected = _normalize_declared_hash_case(
-                    _mapping(expected, "OTCS_OUTBOX_PERMIT")
+            if field == "binding":
+                actual, expected = (
+                    _normalize_declared_hash_case(_mapping(binding, "OTCS_OUTBOX_PERMIT"))
+                    for binding in (actual, expected)
                 )
             if actual != expected:
                 raise OTCSBridgeError(
@@ -2370,18 +2460,20 @@ class OTCSBridge:
         if permit.get("consumed") is True:
             return "PERMIT_ALREADY_CONSUMED"
         invalidated_reason = permit.get("invalidated_reason")
-        if isinstance(invalidated_reason, str) and invalidated_reason:
+        if invalidated_reason is not None:
             return invalidated_reason
         if permit.get("reservation_active") is not True:
             return "RESERVATION_INACTIVE"
         if self._engine.status != "ACTIVE":
             return "DECLARATION_NOT_ACTIVE"
         now = self._engine.clock.now()
-        if not (
-            parse_utc(self._engine.declaration["effective_from"])
-            <= now
-            < parse_utc(self._engine.declaration["expires_at"])
-        ):
+        if _permit_time_refusal(body, now) == "EXECUTION_TIME_PRECEDES_PERMIT":
+            # This clock reads more than five seconds before the permit was issued. It is wrong, and
+            # by it no permit can be judged live or dead. Nothing is sent and the row stays as it
+            # is, so a recovery goes on once the clock is right again.
+            raise OTCSBridgeError("OTCS_CLOCK_BEFORE_PERMIT", "issued at " + body["issued_at"])
+        # The declaration had begun when the permit was issued, so only its end is asked.
+        if now >= parse_utc(self._engine.declaration["expires_at"]):
             return "DECLARATION_OUTSIDE_VALIDITY"
         if now >= parse_utc(body["expires_at"]):
             return "PERMIT_EXPIRED"
@@ -2429,53 +2521,58 @@ class OTCSBridge:
         if state == "RECONCILIATION_REQUIRED":
             raise OTCSReconciliationRequired(
                 "OTCS_RECONCILIATION_REQUIRED",
-                row.get("last_error") or "stored reconciliation state",
+                row["last_error"],
             )
 
         project_id = operation.project_id
         idempotency_key = operation.idempotency_key
+
+        def end_unsent(reason: str, expected: set[str], **holding: Any) -> dict[str, Any]:
+            """End a row whose permit is dead, before this call has sent anything."""
+            # A consumed permit means the engine recorded an execution under it. A PREPARED row
+            # cannot prove this operation never reached OTCS (the outbox may have been restored
+            # or recreated), so with such a permit it goes to reconciliation instead of a
+            # NOT_EXECUTED terminal fact, as a row that was in a call before does with any.
+            never_called = state == "PREPARED" and reason != "PERMIT_ALREADY_CONSUMED"
+            ended = transition(
+                project_id,
+                idempotency_key,
+                expected,
+                "NOT_EXECUTED" if never_called else "RECONCILIATION_REQUIRED",
+                rejection_code=reason,
+                last_error=reason,
+                **holding,
+            )
+            if never_called:
+                return self._result(ended)
+            # Named for the CLASS, not one member of it:
+            # _permit_not_live_reason answers with any of eight reasons
+            # (consumed, reservation inactive, declaration not active or
+            # outside validity, expired, a stored invalidation reason, a
+            # refusal code from the lookup itself, or one from the permit's
+            # verification, such as PERMIT_KEY_REVOKED), and a name like
+            # EXPIRED would cover one of the eight.
+            raise OTCSReconciliationRequired("OTCS_PERMIT_NOT_LIVE_ON_RECOVERY", reason)
+
         if state == "PREPARED":
             reason = self._permit_not_live_reason(row, operation)
-            if reason == "PERMIT_ALREADY_CONSUMED":
-                # A consumed permit means the engine recorded an
-                # execution under it. A PREPARED row cannot prove this operation never
-                # reached OTCS (the outbox may have been restored or recreated), so the
-                # row goes to reconciliation instead of a NOT_EXECUTED terminal fact.
-                transition(
-                    project_id,
-                    idempotency_key,
-                    {"PREPARED"},
-                    "RECONCILIATION_REQUIRED",
-                    rejection_code=reason,
-                    last_error=reason,
-                )
-                raise OTCSReconciliationRequired("OTCS_PERMIT_NOT_LIVE_ON_RECOVERY", reason)
             if reason is not None:
-                row = transition(
-                    project_id,
-                    idempotency_key,
-                    {"PREPARED"},
-                    "NOT_EXECUTED",
-                    rejection_code=reason,
-                    last_error=reason,
-                )
-                return self._result(row)
+                return end_unsent(reason, {"PREPARED"})
         if state in {"CALLING", "AMBIGUOUS"} and not recovery:
             raise OTCSBridgeError("OTCS_RECOVERY_REQUIRED", state)
-        if state == "CALLING":
-            # The lease first, before the permit and before anything is written. A live
-            # lease means a call is in flight under the worker holding it, which settles
-            # the row itself; re-driving it would be a second downstream call, and moving
-            # it - even to RECONCILIATION_REQUIRED for a dead permit - would discard the
-            # answer that worker is waiting for. An expired lease, or none (a row an
-            # earlier version wrote: see `_live_lease_expiry`), is a worker that crashed,
-            # and the row is recovered as before. Asked again, with the write lock held, by
-            # every transition below that moves the row.
-            expiry = _live_lease_expiry(
-                row.get("lease_owner"), row.get("lease_until"), self._engine.clock.now()
-            )
-            if expiry is not None:
-                raise OTCSBridgeError("OTCS_CALL_IN_FLIGHT", "lease until " + utc_text(expiry))
+        # The lease first, before the permit and before anything is written; only a row in
+        # CALLING carries one. A live lease means a call is in flight under the worker holding
+        # it, which settles the row itself; re-driving it would be a second downstream call, and
+        # moving it - even to RECONCILIATION_REQUIRED for a dead permit - would discard the
+        # answer that worker is waiting for. An expired lease, or none (see
+        # `_live_lease_expiry`), no longer holds the row for its worker, which crashed or
+        # runs past its lease, and the row is recovered as before. Asked again, with the
+        # write lock held, by every transition below that moves the row.
+        expiry = _live_lease_expiry(
+            row.get("lease_owner"), row.get("lease_until"), self._engine.clock.now()
+        )
+        if expiry is not None:
+            raise OTCSBridgeError("OTCS_CALL_IN_FLIGHT", "lease until " + utc_text(expiry))
         if state in {"CALLING", "AMBIGUOUS"}:
             # NEITHER state proves the request left the machine, so neither may
             # be re-driven once the permit stops being live.
@@ -2498,27 +2595,12 @@ class OTCSBridge:
             if reason is not None:
                 # Without a token of its own: from CALLING this moves the row only while
                 # the lease it found expired is still expired, not one taken since.
-                transition(
-                    project_id,
-                    idempotency_key,
-                    {state},
-                    "RECONCILIATION_REQUIRED",
-                    rejection_code=reason,
-                    last_error=reason,
-                    now=self._engine.clock.now(),
-                )
-                # Named for the CLASS, not one member of it:
-                # _permit_not_live_reason answers with any of eight reasons
-                # (consumed, reservation inactive, declaration not active or
-                # outside validity, expired, a stored invalidation reason, a
-                # refusal code from the lookup itself, or one from the permit's
-                # verification, such as PERMIT_KEY_REVOKED), and a name like
-                # EXPIRED would cover one of the eight.
-                raise OTCSReconciliationRequired(
-                    "OTCS_PERMIT_NOT_LIVE_ON_RECOVERY", reason
-                )
+                return end_unsent(reason, {state}, now=self._engine.clock.now())
         if state in {"PREPARED", "CALLING", "AMBIGUOUS"}:
-            allowed = {"PREPARED"} if not recovery else {"PREPARED", "CALLING", "AMBIGUOUS"}
+            # Only from the state this call judged. Whether a rejection below answers a first call
+            # or a retry is read from that state, and a row another worker has moved since is
+            # refused as OTCS_OUTBOX_CONFLICT, before anything is sent.
+            allowed = {state}
             # The lease this call holds: a fresh random token and an expiry by the engine's
             # clock, written in the move into CALLING. From CALLING that move is a takeover,
             # made only if the lease the row carries is still expired at `now`, so of two
@@ -2528,17 +2610,44 @@ class OTCSBridge:
             # another worker has taken the row over.
             lease_owner = secrets.token_hex(16)
             now = self._engine.clock.now()
+            permit = self._engine.architect_permit(row["permit_hash"], actor_scope=ROLE_ARCHITECT)
+            # The report below is stamped no earlier than `issued_at`, even by a clock that steps
+            # back meanwhile. The engine refuses a report from before the permit for good.
+            issued_at, permit_ends = (
+                parse_utc(permit["permit_body"][field]) for field in ("issued_at", "expires_at")
+            )
+
+            def lease_until() -> str:
+                # One reading far ahead would otherwise hold the row for as long, for every worker.
+                begins = min(self._engine.clock.now(), permit_ends)
+                return utc_text(begins + timedelta(seconds=self._call_lease_seconds))
+
             row = transition(
                 project_id,
                 idempotency_key,
                 allowed,
                 "CALLING",
-                lease=(
-                    lease_owner,
-                    utc_text(now + timedelta(seconds=self._call_lease_seconds)),
-                ),
+                lease=(lease_owner, lease_until),
                 now=now,
             )
+            # Asked again under the lease. Since the check above this call has waited for the
+            # outbox, up to 30 seconds, and read the engine, and the permit may have ended or its
+            # grant been revoked meanwhile. Nothing but this copy stands between the answer and
+            # the call, and what ends the permit in that moment is met by the local commit.
+            try:
+                reason = self._permit_not_live_reason(row, operation)
+            except BaseException:
+                # Nothing was sent, so the row goes back to what was known of it.
+                transition(
+                    project_id,
+                    idempotency_key,
+                    {"CALLING"},
+                    "PREPARED" if state == "PREPARED" else "AMBIGUOUS",
+                    holder=lease_owner,
+                )
+                raise
+            if reason is not None:
+                return end_unsent(reason, {"CALLING"}, holder=lease_owner)
             wire_request = copy.deepcopy(row["request"])
             del wire_request["admission"]
             try:
@@ -2579,15 +2688,15 @@ class OTCSBridge:
                     raise OTCSReconciliationRequired(
                         "OTCS_REJECTED_AFTER_PRIOR_CALL", rejection_code
                     ) from exc
-                # The row's FIRST call: it entered PREPARED, so nothing earlier can have
-                # reached OTCS, and the client contract makes this rejection a settled
-                # "no effect". The attempt is recorded as a FAILED execution.
+                # The row's FIRST call: it entered PREPARED, so in an outbox that was kept
+                # nothing earlier can have reached OTCS, and the client contract makes this
+                # rejection a settled "no effect". The attempt is recorded as a FAILED execution.
                 execution_request = self._execution_request(
                     row,
                     operation,
                     outcome="FAILED",
                     downstream_receipt_hash=None,
-                    committed_at=utc_text(self._engine.clock.now()),
+                    committed_at=utc_text(max(issued_at, self._engine.clock.now())),
                 )
                 row = transition(
                     project_id,
@@ -2682,7 +2791,7 @@ class OTCSBridge:
                     operation,
                     outcome="COMMITTED",
                     downstream_receipt_hash=receipt.receipt_digest.canonical_digest,
-                    committed_at=utc_text(self._engine.clock.now()),
+                    committed_at=utc_text(max(issued_at, self._engine.clock.now())),
                 )
                 row = transition(
                     project_id,
@@ -2695,12 +2804,12 @@ class OTCSBridge:
                 )
                 self._fault("after_downstream_persisted")
 
-        if row["state"] not in {"DOWNSTREAM_COMMITTED", "DOWNSTREAM_REJECTED"}:
-            row = self._outbox.get(project_id, idempotency_key)
-            if row is None:
-                raise OTCSBridgeError("OTCS_OUTBOX_MISSING")
-        self._validate_row_admission(row)
-        self._validate_row_engine_binding(row)
+        finals = {"DOWNSTREAM_COMMITTED": "LOCAL_COMMITTED", "DOWNSTREAM_REJECTED": "LOCAL_FAILED"}
+        if row["state"] not in finals:
+            # A transition reads the row back after its own write, and another worker had already
+            # moved it on from the same stored report. What it reached is answered as it stands.
+            return self._advance(row, recovery=recovery)
+        # `row` is the one checked at the top or the one the last transition admitted.
         execution_request = row.get("execution_request")
         if not isinstance(execution_request, Mapping):
             raise OTCSBridgeError("OTCS_OUTBOX_EXECUTION_REQUEST")
@@ -2721,6 +2830,13 @@ class OTCSBridge:
             # two handlers this way in _state_locked for the same reason.
             raise
         except ContractViolation as exc:
+            if exc.code == "EXECUTION_TIME_IN_FUTURE":
+                # This worker's clock reads a time before the report's own, because it is behind or
+                # because the worker that stored the report was ahead. The permit is live and the
+                # row stays as it is, so a later recovery makes the same report again, without a
+                # call to OTCS. The stamp is not replaced, since a worker that commits the old one
+                # meanwhile would leave the new one refused as another report.
+                raise
             if row["state"] == "DOWNSTREAM_COMMITTED":
                 transition(
                     project_id,
@@ -2734,24 +2850,21 @@ class OTCSBridge:
                 raise OTCSReconciliationRequired(
                     "OTCS_LOCAL_FINALIZATION_REFUSED", exc.code
                 ) from exc
-            if (
-                row["state"] == "DOWNSTREAM_REJECTED"
-                and self._permit_not_live_reason(row, operation) is not None
-            ):
-                # The row is DOWNSTREAM_REJECTED only when a definitive refusal
+            if self._permit_not_live_reason(row, operation) is not None:
+                # The row is DOWNSTREAM_REJECTED here, which it is only when a definitive refusal
                 # answered its FIRST call - a refused retry goes to
                 # RECONCILIATION_REQUIRED in the handler above, never here - so the
                 # client contract makes the refusal a settled "no external effect".
                 # And the engine cannot record a failed execution under a permit
-                # that stopped being live. Left alone, the row stayed
-                # DOWNSTREAM_REJECTED for good: every execute and recover asked the
-                # engine again and raised again, and the chain never held an event
-                # for the attempt. NOT_EXECUTED is the honest end here, which it is
+                # that stopped being live: it refuses the report, and when the permit is
+                # invalidated and not consumed it records the first such report of an
+                # outcome as EXECUTION_REPORT_REFUSED. That event does not settle the row. Left
+                # alone, the row would stay DOWNSTREAM_REJECTED for good, and every
+                # execute and recover would ask the engine again and raise again.
+                # NOT_EXECUTED is the honest end here, which it is
                 # not for CALLING and AMBIGUOUS, where "nothing happened" cannot be
                 # established - and not for a refused retry either, for the same
-                # reason. A row an earlier version wrote here from a refused retry
-                # carries nothing that tells it apart, and ends the same way. The
-                # downstream's own code stays the rejection code; why local
+                # reason. The downstream's own code stays the rejection code; why local
                 # finalisation was refused is kept in last_error. A refusal for any
                 # other reason is not a dead permit and still leaves loudly, as before.
                 row = transition(
@@ -2766,16 +2879,11 @@ class OTCSBridge:
                 return self._result(row)
             raise
         self._fault("after_local_commit")
-        final_state = (
-            "LOCAL_COMMITTED"
-            if row["state"] == "DOWNSTREAM_COMMITTED"
-            else "LOCAL_FAILED"
-        )
         row = transition(
             project_id,
             idempotency_key,
             {row["state"]},
-            final_state,
+            finals[row["state"]],
             receipt=row.get("receipt"),
             execution_request=execution_request,
             local_receipt=local_receipt,

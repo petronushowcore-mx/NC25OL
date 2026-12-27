@@ -1,0 +1,18 @@
+{
+  "coura": {
+    "repository": "https://github.com/petronushowcore-mx/notification-courier.git",
+    "commit": "f14fa8b028b31ddfddca7707d6370143c84799b6",
+    "files": {
+      "courier.py": "191a1e46af7a6e77ac000df848621ee2fb672bbdaa43147202b442d1fa1245ab"
+    }
+  },
+  "nc25ol": {
+    "repository": "https://github.com/petronushowcore-mx/NC25OL.git",
+    "release": "v01.13.03",
+    "files": {
+      "sdk/python/nc25_universal_ledger.py": "3194365843bc9df6b4fe7b812386b9809cf41fc4da54b4469f1e0cb4137ff31d",
+      "sdk/python/nc25_state_witness.py": "c8960851c03404a48eafbebf280d6551ea0136276f6f46eba7be33da208d1bcd",
+      "sdk/python/nc25ol_reader.py": "131471462d3de04bd5bf2414529578abfa28d74a993318d46bfdcd87d8254ed7"
+    }
+  }
+}

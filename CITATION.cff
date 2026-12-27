@@ -6,13 +6,12 @@ abstract: >-
   front of an external adapter while preserving the declared Navigational
   Cybernetics 2.5 separation rules: sealed profiles and declarations, a
   two-gate evaluation, single-use permits, and a hash-chained audit ledger,
-  with a standard-library reference engine, wire contract, and executable
-  conformance suite.
+  with a reference engine that runs on the standard library alone in explicit
+  HMAC demonstration mode (working mode needs the pinned cryptography wheel),
+  a wire contract, and an executable conformance suite.
 type: software
-version: "01.13.02"
-license:
-  - MIT
-  - CC-BY-4.0
+version: "01.13.03"
+license-url: "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.03/LICENSE"
 authors:
   - family-names: Barziankou
     given-names: Maksim
@@ -21,6 +20,16 @@ authors:
     email: research@petronus.eu
 repository-code: "https://github.com/petronushowcore-mx/NC25OL"
 references:
+  - type: article
+    title: "Navigational Cybernetics 2.5 v3.0 - Axiomatic Core"
+    authors:
+      - family-names: Barziankou
+        given-names: Maksim
+    doi: "10.17605/OSF.IO/69XJV"
+    notes: >-
+      The deposit under this DOI does not hold the bound file, which
+      SOURCE-MANIFEST.json of this package identifies by its name, length and
+      SHA-256.
   - type: article
     title: "Navigational Cybernetics 2.5 v2.1 - Axiomatic Core"
     authors:

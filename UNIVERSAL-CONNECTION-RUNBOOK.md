@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This runbook explains how to connect a domain system to the NC25OL package. The workflow has two separate onboarding objects:
+This runbook explains how to connect a domain system to the NC25OL package. The workflow has the two separate onboarding objects below.
 
 1. a domain profile that defines how the domain is typed;
 2. an instance declaration that binds one connector and its exact scope to that
@@ -23,7 +23,7 @@ than force-fitting the domain.
 
 Complete `core/schemas/profile.schema.json`.
 
-The profile must define:
+The profile must define the following.
 
 - a closed action alphabet;
 - effect classes and whether each mutates external state;
@@ -40,7 +40,7 @@ The profile must define:
 API similarity, naming similarity, or reuse of an existing adapter is not a
 mapping witness.
 
-Validate a profile from the package root:
+Validate a profile from the package root with this command.
 
 ```text
 python -B -c "import sys; sys.path.insert(0, 'sdk/python'); from nc25_universal_ledger import load_json, validate_profile; validate_profile(load_json(sys.argv[1])); print('PROFILE_VALID')" profiles/banking/bank-profile.json
@@ -58,7 +58,7 @@ Any material edit creates a new profile version and hash.
 
 Complete `core/schemas/connection-declaration.schema.json`.
 
-The declaration binds:
+The declaration binds the following.
 
 - the immutable NC2.5 core anchor;
 - one exact profile identifier, version, and hash;
@@ -81,7 +81,7 @@ effect, resource, or target that the profile does not define.
 
 ## 4. Activate the declaration
 
-Governance approves the exact canonical declaration bytes and records:
+Governance approves the exact canonical declaration bytes and records the following.
 
 - declaration hash;
 - profile hash;
@@ -95,40 +95,77 @@ the same way grant issue and revocation pin their actors.
 
 The connector cannot activate or revise its own declaration.
 
-The reference engine and its registry schema expose only `DRAFT` and
-`ACTIVE`; runtime use is blocked outside the declaration validity interval.
+The reference engine and its registry schema expose only `DRAFT`, `ACTIVE` and
+`SUPERSEDED` (set by `close_for_revision`); runtime use is blocked outside the
+declaration validity interval.
 Suspension, connector-wide revocation, and expiry transitions require an
 external governance adapter and are not states of this registry interface.
 
-Every declaration carries its place in the connector's revision lineage:
+Every declaration carries its place in the connector's revision lineage, namely
 `revision.revision_index` (0 for the genesis), `revision.predecessor_declaration_hash`
 (null for the genesis) and `revision.revision_budget` (the number of revisions
 the lineage may ever have, fixed by the genesis). Working mode stores every declaration and the lineage in the same protected
 bundle and requires the independent state witness. Provision it as described in
 [STATE-WITNESS.md](STATE-WITNESS.md); all engines of the connector use that identity
-and store. The separate `DeclarationLineage` argument is for demonstration mode. To revise:
+and store. The separate `DeclarationLineage` argument is for demonstration mode. A revision takes two steps.
 
-1. on the current engine, call `close_for_revision(successor_declaration_hash)`
-   with the hash of the approved successor declaration; it records
-   `DECLARATION_SUPERSEDED` and the structural capacity carried, and the
-   current declaration then admits no new grant or evaluation (permits already
-   issued may still commit);
+1. on the current engine, call `close_for_revision(successor_declaration_hash,
+   successor_declaration=..., successor_profile=...)` with the hash of the approved
+   successor declaration, the declaration itself and, when it names another profile
+   than the current declaration, that profile. The close is final, so give it the
+   documents every time. They must hash to the names given for them, and the
+   declaration must name the current core anchor, be the next revision of the
+   connector and end in the future. Activate the successor before that end, since
+   it cannot be activated later and no other can take its place, and obligations
+   still open would then have no declaration left to discharge them. The close records
+   `DECLARATION_SUPERSEDED` with the structural capacity and the escrow
+   carried, and the current declaration then admits no new grant or evaluation
+   (permits already issued may still commit). The close also ends the recovery of
+   the declaration's open OTCS rows, so bring every row in `PREPARED`, `CALLING` or
+   `AMBIGUOUS` to its end before it (see 12.3). A close is refused with
+   `REVISION_ESCROW_IN_FLIGHT` while a permit of an action that draws on the
+   escrow is live. A close that carries escrow carries all of it, needs the
+   documents and is refused with `REVISION_ESCROW_NOT_COVERED` unless the
+   successor declares a structural capacity of at least the escrow carried and
+   selects an action that draws on the escrow at a cost no higher than now. A close
+   refused by these checks leaves the current declaration the open head. Open
+   obligations therefore delay a revision to a successor that could not discharge
+   them until enough of them are discharged, a discharge permit that is live
+   at the close must end first, by its commit, its expiry or its invalidation,
+   and a declaration past its validity, which admits no discharge, can be
+   revised only to a successor that takes the whole escrow. Let permits of
+   actions that hold escrow end before the close as well, because the escrow of
+   one that later ends without a commit stays locked in the successor, as does the
+   rest of a hold whose discharge costs less there, and every later close has to
+   carry a locked amount too;
 2. activate the successor (next `revision_index`, the closed head as
-   predecessor, the same budget); its structural capacity is the lesser of its
-   declared capacity and the carried capacity.
+   predecessor, the same budget); its escrow is the carried escrow, which its
+   declared capacity holds, and its structural capacity the lesser of what the
+   declared capacity leaves and the carried capacity.
+   The successor also takes the window usage the predecessor carried for each
+   resource the successor limits and counts it in its own windows (see
+   "Resource-window boundary").
 
 A second genesis for the connector, a successor that skips an index, names
 another predecessor, changes the budget or exceeds it, and a successor whose
-predecessor was not closed for it are refused by name. Working mode refuses a missing or stale registry against the pinned independent
+predecessor was not closed for it are refused by name. When a close made under a
+release before 01.13.03 names a successor that itself names the earlier core DOI,
+that successor is activated through the SDK, since the close cannot be taken back.
+Working mode refuses a missing or stale registry against the pinned independent
 witness, including on cold restart. In explicit demonstration mode, the standalone
-registry remains optional: a new genesis or fresh registry can restore full
+registry remains optional, and a new genesis or fresh registry can restore full
 capacity. It is unsuitable for deployments requiring protection from rollback.
 The witness must be outside the ledger's rollback rights; an administrator able
 to reset both stores remains outside this guarantee.
 
+In demonstration mode the registry is a store of its own, and it is written before
+the event of an activation, a close or a key rotation. When the event signer fails
+in between, the registry already holds the change and the chain does not, and the
+same call made again completes it. Working mode commits both together or neither.
+
 ## 5. Issue a workload authority grant
 
-The authority issuer creates a time-bounded grant for:
+The authority issuer creates a time-bounded grant for the following.
 
 - one workload subject;
 - one connector;
@@ -142,7 +179,7 @@ Grant scope must be a subset of the active declaration.
 
 ## 6. Submit intent and evidence
 
-The operator submits an intent containing:
+The operator submits an intent containing the following.
 
 - exact profile and declaration bindings;
 - authority grant identifier;
@@ -152,10 +189,12 @@ The operator submits an intent containing:
 - payload, history, and current-state hashes; the current-state hash must be a
   value that never recurs, such as the head of a hash chain, because the engine
   only compares it with the sealed anchor and never retires an anchor after a
-  commit, and the engine checks the payload and history hashes for form only;
+  commit, and the engine checks the payload and history hashes for form only,
+  while the permit body seals the payload hash as `payload_hash`, so an executor
+  compares it with the document it is about to send;
 - prerequisite, block, review, and ambiguity flags.
 
-The `intent_id` is not required to be unique: the idempotency key identifies
+The `intent_id` is not required to be unique, since the idempotency key identifies
 the request, and the evidence bundle binds to its intent only by the
 identifier. The observer export publishes every `intent_id` as its
 `subject_ref`, so an `intent_id` must not carry personal data or any
@@ -163,14 +202,14 @@ identifier the deployment would not publish.
 
 The evidence bundle is a separate object bound to the intent identifier and
 contains typed references plus content hashes. It must carry no reusable
-credential or raw secret, and keeping it so is the integrator's obligation: the
+credential or raw secret, and keeping it so is the integrator's obligation, because the
 engine refuses any mapping key in the bundle that reads as a credential field
 name, but it cannot detect a secret placed in the value of an ordinary field,
 such as an evidence reference.
 
 Every public SDK operation requires an explicit `actor_scope`; omission fails
 closed, and no method supplies its own required role as a default. The scope is
-still an adapter assertion, not authentication: production must derive it from
+still an adapter assertion, not authentication, so production must derive it from
 the verified workload identity.
 
 These control flags and evidence statuses are claims at the connector
@@ -190,31 +229,52 @@ gate is bound by a separately computed hash sealed inside the permit body
 only; the request hash on the operator result and the architect decision is
 computed over the submitted intent and evidence bundle, so the hash a caller
 receives reveals nothing about the gate stage. Resolver wiring is
-process-local runtime configuration and is not persisted: every process
-sharing a `state_path` must be constructed with the same resolver
-configuration, and a stored `ALLOW` is authoritative for the resolver state
-at issuance, with freshness bounded by the sealed permit TTL.
+process-local runtime configuration, and every process sharing a `state_path`
+must be constructed with the same resolver configuration. The state records,
+for each resolver place, whether a resolver is wired and the
+`configuration_id` it declares, and refuses a process wired otherwise with
+`STATE_RESOLVER_CONFIGURATION_MISMATCH`; give each production resolver a
+`configuration_id`, since two undeclared resolvers look alike to the record.
+To change the wiring, stop the old processes and start the new one with
+`adopt_resolver_configuration=True`, an option for the processes of the new wiring
+alone. Its first stored call records the new wiring, unless the state already holds
+it. From then on the new process refuses every other wiring, and a process still
+wired the old way is refused, unless it was constructed to adopt as well and has
+adopted no other record.
+A stored `ALLOW` is authoritative for the resolver state at issuance, with
+freshness bounded by the sealed permit TTL.
 
 For the HTTP adapter, the `Idempotency-Key` header must exactly equal
 `intent.idempotency_key`. Reject a mismatch as a conflict before evaluation.
 The key namespace is shared by every requester on the engine/connector;
 allocate distinct keys across those requesters.
+The key alone tells the Ledger a repeat from a new operation. A caller that does
+not know how its request ended repeats it under the same key. Under a new key the
+same request is a new operation, which can be approved and executed beside the
+first one.
 An exact replay may return an active permit or the original non-executable
 result, but replay of a consumed, expired, revoked, or otherwise invalidated
 permit fails closed and never reissues `ALLOW`.
 
-Executor replay is separate: after a successful commit, an exact replay of the
+Executor replay is separate. After a successful commit, an exact replay of the
 same canonical execution request returns the stored receipt without a second
 event or debit, including after permit, grant, or declaration expiry or
 revocation. This read-only replay cannot authorize new work. A changed request
 for that consumed permit fails with `EXECUTION_REPLAY_CONFLICT`. If an in-process
 exception interrupts the reference commit, the engine restores the pre-call
 ledger, debit, permit, receipt, and replay state before re-raising. The four
-commit refusals that invalidate the permit on purpose are the exception: an
+commit refusals that invalidate the permit on purpose are the exception, namely an
 `AUTHORITY_*` grant failure, `PERMIT_EXPIRED`, `STATE_ANCHOR_CHANGED`, and
 `RESOURCE_WINDOW_LIMIT` keep the invalidation, and a later commit with that
-permit is refused with the same code. Production still requires one durable
-transaction.
+permit is refused with the same code until the declaration ends, and with
+`DECLARATION_OUTSIDE_VALIDITY` after that. Such a refusal, and a refusal with the
+invalidation a permit already carries, also keeps the `EXECUTION_REPORT_REFUSED`
+event it appends for the first refused report of each outcome of the permit that
+names its own connector and binding. The event is appended before the refusal is
+raised and outside the commit's transaction, so the store saves it with the
+invalidation. An interruption that is no `Exception`, such as `KeyboardInterrupt`
+while the event is signed, undoes the whole call, the invalidation included.
+Production still requires one durable transaction.
 
 Wire SHA-256 inputs use exactly 64 hexadecimal characters in either case; the engine normalizes comparisons and emits canonical uppercase values. The
 executor adapter MUST compare the path `permit_hash` with
@@ -224,7 +284,7 @@ executor adapter MUST compare the path `permit_hash` with
 
 ## 7. Evaluation sequence
 
-The evaluator performs this order:
+The evaluator performs the steps below in this order.
 
 1. verify active profile and declaration hashes;
 2. verify the local ledger chain;
@@ -246,7 +306,7 @@ reference, hash, or unknown status is a contract error and produces no business
 decision. These outcomes are protocol-fixed and cannot be overridden by the
 connection declaration.
 
-The gate equation is:
+The gate equation is the following.
 
 ```text
 gate_bit = structural_gate AND effect_gate
@@ -258,7 +318,7 @@ Only `gate_bit = 1` produces `ALLOW`.
 
 ## 8. Operator result
 
-The operator receives only:
+The operator receives only the following.
 
 - disposition;
 - normalized channel;
@@ -269,18 +329,24 @@ The operator receives only:
 The operator never receives gate geometry, margins, thresholds, sub-verdicts,
 reason vectors, retained gate statistics, or architect trace.
 
-The operator `message_code` is fixed by disposition:
+The operator `message_code` is fixed by disposition, so
 `ALLOW` -> `EXECUTION_AUTHORIZED`, `REFUSAL` -> `EXECUTION_DENIED`, and
 `MANUAL_REVIEW` -> `HUMAN_REVIEW_REQUIRED`. It never identifies a failed gate
 or limit. Exact evaluation replays of policy-invalidated permits return this
 same coarse `REFUSAL`/`EXECUTION_DENIED`, without a second decision or event.
-The detailed invalidation reason remains in architect permit state. The
+The detailed invalidation reason remains in architect permit state. A refusal
+taken at the gate lists every check that failed and the resource it concerns in
+the architect's decision only (`failed_checks`). A claim set that differs from
+the action's resources stops the reading, a claim that breaks its resource's
+claim rule ends that resource's checks, and the window of a resource whose
+per-intent limit failed is read with the most that limit admits, so the list
+names a window refusal only where a lawful claim would meet it too. The
 documented `PERMIT_ALREADY_CONSUMED` and `PERMIT_EXPIRED` lifecycle errors
 remain distinct; signature, chain and key-availability integrity faults remain
 transport-level halts. Whether a request is executable remains an unavoidable one-bit decision channel; the disposition itself takes three values. A production
 adapter MUST rate-limit distinct probes per connector and alert on systematic
 boundary-seeking sequences. Read across time, the answers tell more than
-whether each request was executable: debits against the structural budget are
+whether each request was executable. Debits against the structural budget are
 never restored within a declaration while resource windows age out, so, other
 conditions unchanged, one new request after `window_seconds` can tell a window
 refusal from a refusal by the debited structural budget. Active reservations
@@ -312,20 +378,26 @@ below one), so `issued_at + ttl_seconds` can exceed `expires_at` by less than
 one second and `expires_at` is the exact cutoff. The
 executor may consume the permit
 once and must present the same connector, declaration, profile, and state
-anchor. The engine has no view of the downstream state: it compares the anchor
+anchor. The engine has no view of the downstream state, and it compares the anchor
 the executor presents with the sealed one, so the downstream compare-and-swap
 on that anchor is the check that the state did not change. The submitted
 `committed_at` is checked but not stored; keep the external receipt as the
 record of when the effect happened. Commit refusals such as
-`RESOURCE_WINDOW_LIMIT` and `STATE_ANCHOR_CHANGED` name a gate: an integration
+`RESOURCE_WINDOW_LIMIT` and `STATE_ANCHOR_CHANGED` name a gate, so an integration
 that is both operator and executor must not pass them back to the connector.
 
 Each resource in the profile declares `reservation_required`. When it is true,
 an outstanding permit holds that resource's claimed amount against the window
 limit until the permit is consumed, released, or expires. When it is false, an
-outstanding permit holds nothing for that resource and only committed amounts
-count against the window limit. The structural budget is always reserved and is
-not affected by this field.
+outstanding permit of the declaration holds nothing for that
+resource, and of the declaration's own usage only committed amounts
+count against the window limit. A successor also counts the window
+usage its predecessor carried, which includes the claims of the
+predecessor's live permits whatever this field says (see step 2 of a
+revision in section 4). The structural budget is always reserved and is
+not affected by this field. An action that holds escrow reserves its cost and
+that escrow from the free budget, and an action that draws on the escrow
+reserves its cost from the escrow first.
 
 - `COMMITTED` consumes the permit and records structural and domain debits.
 - immediately before `COMMITTED`, the engine recomputes committed usage for
@@ -341,12 +413,23 @@ not affected by this field.
   second debit even after permit, grant, or declaration expiry or revocation; a
   changed retry fails.
 
-A downstream effect reported as `COMMITTED` is recorded and debited only if
-this new report passes the current commit checks. A late or invalidated report
-can be refused without an `EXECUTION_RECORDED` event or a debit, even when its
-`committed_at` describes an earlier physical effect. Keep that external receipt
-and reconcile outside the reference engine. Rejection does not prove that no
-external effect occurred and does not grant a new authorization.
+A downstream effect reported as `COMMITTED` is recorded and debited only if this
+new report passes the current commit checks. A late or invalidated report can be
+refused without an `EXECUTION_RECORDED` event or a debit, even when its
+`committed_at` describes an earlier physical effect. The first such refused
+report of each outcome of an invalidated permit on its own connector and binding
+is recorded as `EXECUTION_REPORT_REFUSED`, with the reported outcome, the
+downstream receipt hash and the reason the permit carries, and later reports of
+the same outcome append nothing. A report that comes after the end of the
+declaration for a permit without a recorded execution is recorded in the same
+way, and its caller reads `DECLARATION_OUTSIDE_VALIDITY` while the event names
+the permit's own reason. An exact retry of a recorded execution still returns
+its receipt then. `architect_execution` answers `EXECUTION_UNKNOWN` for a permit
+whose reports were all refused, since no execution is recorded. A reconciler
+reads the refused report in the chain, and it does not replace the external
+receipt. Keep that external receipt and reconcile outside the reference engine.
+Rejection does not prove that no external effect occurred and does not grant a
+new authorization.
 
 If a safe fallback is needed, submit it as a new intent. A refusal is never
 converted into execution inside the current request.
@@ -360,7 +443,7 @@ A new grant does not revive an old permit.
 
 ## 11. Registry projection
 
-The optional shared registry may contain only:
+The optional shared registry may contain only the following.
 
 - the record's schema version;
 - connector identifier; profile and declaration identifiers, versions, and hashes;
@@ -371,7 +454,7 @@ The optional shared registry may contain only:
 
 The reference projection emits exactly that closed set of fields; a record
 whose field set differs is refused as `REGISTRY_DATA_EXPANSION`. The profile's
-registry policy is not a field of the record: its forbidden-field list is
+registry policy is not a field of the record. Its forbidden-field list is
 scanned against the record before it is emitted, and a record that carries a
 forbidden key is refused the same way.
 
@@ -390,7 +473,7 @@ connector's record under the requested route.
 ### 12.1 Banking
 
 `profiles/banking/bank-profile.json` translates a bank onboarding questionnaire
-into the universal fields:
+into the universal fields as follows.
 
 - business scope becomes instance scope constraints;
 - permitted actions become the action alphabet;
@@ -418,7 +501,7 @@ arbitrary domains satisfy the admission contract.
 `profiles/otcs/reference-connection.json` is a complete profile, declaration,
 operational authority grant, intent, evidence bundle, typed append operation,
 and downstream receipt. `sdk/python/nc25_otcs_bridge.py` runs inside this
-ledger and preserves the following authority split:
+ledger and preserves the following authority split.
 
 - NC2.5 owns the admissibility atmosphere and is the only component that may
   issue an executable permit.
@@ -428,10 +511,12 @@ ledger and preserves the following authority split:
   `OTCS_REGISTRY_OPERATING_GRANT` are separate objects with separate roles.
 - OTCS performs one project-scoped idempotent compare-and-swap append only
   after the bridge has persisted the live NC2.5 permit-bound request.
-- The exact OTCS receipt digest is stored in the local `EXECUTION_RECORDED`
-  event and is therefore transitively bound by the returned ledger receipt.
+- The OTCS receipt digest is stored in the local `EXECUTION_RECORDED` event in
+  the engine's canonical uppercase form and is therefore transitively bound by
+  the returned ledger receipt; the bridge keeps the digest exactly as OTCS
+  returned it.
 
-Operational sequence:
+The operational sequence runs as follows.
 
 1. Resolve the current OTCS head and all required legal receipts.
 2. Build the intent, evidence bundle, and typed append operation from the same
@@ -443,26 +528,44 @@ Operational sequence:
    to the current profile and declaration and that the permit is live. A consumed
    permit in `PREPARED` gives `RECONCILIATION_REQUIRED` because an earlier OTCS
    call may already have taken effect. Any other dead permit in `PREPARED` gives
-   `NOT_EXECUTED`. Both outcomes stop the bridge before a new OTCS call.
+   `NOT_EXECUTED`. Both outcomes stop the bridge before a new OTCS call. A permit
+   of a closed declaration counts as dead here, although the engine would still
+   commit it. The bridge asks about the permit again after the row has moved into
+   `CALLING` and before the append. A moment between that last look and the append
+   remains, and a permit that ends in it is met by the local commit.
 6. Call the OTCS append port. The production client verifies the receipt
    signature and inclusion proof before returning it; the bridge then validates
    the closed receipt shape and commits the local execution receipt.
 7. On an ambiguous response, call `recover(project_id, idempotency_key)` with
    the same project-idempotent OTCS client. A row in `CALLING` or `AMBIGUOUS`
    may replay the exact request only with a live permit. Otherwise stop in
-   `RECONCILIATION_REQUIRED` without another OTCS call: neither state proves
+   `RECONCILIATION_REQUIRED` without another OTCS call, since neither state proves
    transmission, so a retry could create a first effect after authorization
-   expired or was revoked. A changed submission conflicts.
+   expired or was revoked. A closed declaration ends this recovery in the same
+   way. A changed submission conflicts. After an outbox was restored, deleted or
+   recreated, `NOT_EXECUTED` and a rejection of a first call do not prove that
+   nothing was appended, so ask OTCS by key about every submission whose permit
+   was issued before that moment.
 8. Treat a stale expected head on the row's first call as failed execution
    with no resource debit. Obtain a fresh head and submit a new intent if
    another attempt is required. A definitive rejection of a retry from
-   `CALLING` or `AMBIGUOUS` is not a failed execution: the earlier call may
+   `CALLING` or `AMBIGUOUS` is not a failed execution, because the earlier call may
    have committed, so the bridge stops in `RECONCILIATION_REQUIRED` with
    `OTCS_REJECTED_AFTER_PRIOR_CALL`. A call in flight holds its row under a
-   lease: set `call_lease_seconds` above the port's call timeout. A `recover`
+   lease, so set `call_lease_seconds` above the port's call timeout. The lease
+   begins under the write lock of the outbox and is counted from the clock's
+   reading there or from the end of the permit, whichever is earlier. A `recover`
    that meets a live lease is refused with `OTCS_CALL_IN_FLIGHT` and changes
    nothing; retry it after the lease expires. A worker whose lease was taken
    over gets `OTCS_LEASE_LOST` and must not act on its own call's outcome.
+   One that meets a row moved by another worker gets `OTCS_OUTBOX_CONFLICT`
+   before it sends anything, so read the row and call `recover` again. A worker
+   whose clock is behind gets `OTCS_CLOCK_BEFORE_PERMIT` before a send, or
+   `EXECUTION_TIME_IN_FUTURE` for a stored report. The second code can also mean
+   that the clock of the worker that stored the report ran ahead, and the row then
+   waits until the clock is within five seconds of that stamp. Neither ends the row,
+   so set the clock right and call `recover` again while the permit is live. A stored
+   append whose permit ends first goes to `RECONCILIATION_REQUIRED`.
    Drain workers of an earlier version before new ones run recovery.
 9. If OTCS committed but the local permit expired before finalization, stop in
    `RECONCILIATION_REQUIRED`. Do not reclassify the old effect as authorized.
@@ -475,7 +578,7 @@ Operational sequence:
 | Optional Ed25519 permit/event envelope | KMS/HSM-backed detached envelope with reviewed key policy and independent verification |
 | Versioned permit signature envelope (shipped and tested; key_id-routed verification, rotation, revocation) | Managed key custody source behind the same envelope; key ceremonies and revocation evidence |
 | Connector-supplied evidence status | Inject an authoritative evidence resolver; exceptions, malformed output, and intent mismatch fail closed |
-| Connector-supplied control and ambiguity flags | Inject an authoritative control resolver (shipped injection point): derived prerequisite, hard-block, manual-review, and ambiguity results replace the intent flags as gate inputs and bind into the permit's own request hash; exceptions and malformed output fail closed |
+| Connector-supplied control and ambiguity flags | Inject an authoritative control resolver (shipped injection point), whose derived prerequisite, hard-block, manual-review, and ambiguity results replace the intent flags as gate inputs and bind into the permit's own request hash; exceptions and malformed output fail closed |
 | In-memory ledger in demonstration mode | Transactional append-only or WORM evidence store |
 | Working-mode witnessed state | Independent witness custody, retained matching full state, and tested recovery |
 | Persisted execution receipt replay (optional in demonstration mode) | Externally managed or replicated result store when multi-node availability is required |
@@ -492,7 +595,7 @@ Operational sequence:
 
 ## 14. Local verification
 
-From the package root:
+Run these from the package root.
 
 ```text
 python -m pip install --require-hashes -r requirements-lock.txt
@@ -518,7 +621,8 @@ runs last and rejects bytecode, pytest caches, and other build artefacts.
 
 Optional pytest collection, without creating cache artefacts. pytest is not
 in `requirements-lock.txt`, which pins what the package itself runs; install
-it into the same environment first:
+it into the same environment first and then run the collection, with these two
+commands.
 
 ```text
 python -m pip install pytest
@@ -541,7 +645,7 @@ result.
 
 The same adapter must not forward connector-asserted control or evidence truth
 values as trusted input. Permit signatures and ledger-event signatures are both
-versioned detached envelopes: the permit surface is signed by the pluggable
+versioned detached envelopes. The permit surface is signed by the pluggable
 `permit_signer` (reference default `HmacDetachedSigner`; `Ed25519DetachedSigner`
 is a drop-in through the same protocol), and the event chain is signed by the
 independent `event_signer`. The SQLite state MAC stays HMAC; substituting it
@@ -557,11 +661,41 @@ requires only `sign` and `verify`, so a signer that does not declare both cannot
 compared against the envelope at all; for such a signer the mismatch is not
 distinguished and reaches the caller as a chain verdict. A signer declaring the
 same `key_id` with different key material likewise cannot be told apart from a
-forged chain and so fails full-chain integrity verification. The permit signer's verifier registry follows the same rule —
-it is process-local runtime configuration, so a restored process must replay
+forged chain and so fails full-chain integrity verification.
+
+To rotate the event key, construct every process that writes the declaration
+with the chain's key history in order, which is `event_signers=[current, next]`
+for a first rotation and the existing history with the next key appended for a
+later one, then call `rotate_event_signer` once. It appends
+`EVENT_SIGNER_ROTATED` signed by the current key, and the next key signs the
+events after it, up to and including the next rotation. Each process reads the
+key in force from the chain on every restore, so a writer with the same history
+follows the rotation, and one whose history ends before the named key refuses
+with `EVENT_SIGNER_REQUIRED` rather than write under the earlier key. Keep the
+whole history in the configuration of every process for as long as the chain
+holds events signed by its keys. The rotation refuses a new key that does not
+verify its own probe signature (`EVENT_SIGNER_POSSESSION`) or whose signature
+another key the engine holds accepts, one held only for verifying included
+(`EVENT_SIGNER_KEY_REUSED`), and it cannot move away from a key that no longer
+signs. With a lineage registry the retired `key_id` is recorded for the
+connector, so a successor declaration, and an activation repeated because its local
+state was lost, must start its history with a key that was not retired
+(`EVENT_SIGNER_RETIRED`).
+
+The rotation retires the earlier key only when the event key is separate, since
+with the reference HMAC default one key signs permits, events and stored state,
+so rotating the event signer alone retires nothing there. Retirement then holds
+only for a verifier that pinned a chain head from after the rotation, because a
+chain cut back to the rotation is signed by the earlier key throughout. Give
+every relying verifier the event hash that `rotate_event_signer` returns, or a
+later head, and treat the earlier key as retired for that verifier only once it
+holds such a head.
+
+The permit signer's verifier registry is process-local runtime configuration as
+well, and its rotation is not recorded in the chain, so a restored process must replay
 its `rotate_permit_signer` sequence before permits signed under retired
 non-revoked keys verify; until then they fail closed with
-`PERMIT_KEY_UNKNOWN`. The revoked key set is different: it is part of the
+`PERMIT_KEY_UNKNOWN`. The revoked key set is different, since it is part of the
 persisted snapshot, revocation survives restart, a revoked `key_id` cannot be
 rotated back in, and state restore refuses an engine whose active signer is a
 revoked key (`STATE_REVOKED_ACTIVE_KEY`). A running instance also refuses
@@ -580,12 +714,12 @@ STATE-WITNESS.md for provisioning and recovery.
 
 ## Temporal causality
 
-Treat the engine clock as authoritative. Reject intent, evidence, or revocation timestamps more than five seconds in the future, and reject an execution timestamp more than five seconds before permit issuance or more than five seconds after trusted commit time. Never derive debits or expiry from a caller-supplied timestamp.
+Treat the engine clock as authoritative. Reject intent, evidence, or revocation timestamps more than five seconds in the future, and reject an execution timestamp more than five seconds before permit issuance or more than five seconds after trusted commit time. A clock that reads before the grant or the declaration of an issued permit began does not end that permit, since both had begun when it was issued. Never derive debits or expiry from a caller-supplied timestamp.
 
 ## Resource-window boundary
 
-Committed usage is the sum of every committed debit timestamped at or after `now - window_seconds`; the window has no upper cut. While the engine clock does not step backwards, that is the closed interval `[now - window_seconds, now]`. A debit timestamped exactly at the lower boundary still counts; it ages out only after the boundary has passed. If the clock steps backwards, a debit timestamped after the new `now` still counts, so the step can only add to the sum: it may refuse a request early, and it never admits one that the closed interval would refuse.
+A declaration's own committed usage is the sum of its committed debits timestamped at or after `now - window_seconds`; the window has no upper cut. For those debits, while the engine clock does not step backwards, that is the closed interval `[now - window_seconds, now]`. A debit timestamped exactly at the lower boundary still counts; it ages out only after the boundary has passed. If the clock steps backwards, a debit timestamped after the new `now` still counts, so the step can only add to the sum. It may refuse a request early, and it never admits one that the closed interval would refuse. A successor declaration also counts the window usage its predecessor carried for each resource the successor limits. A carried entry counts until the successor's `window_seconds` have passed since its instant. A claim of a permit that was live when the predecessor closed stands at that permit's `expires_at`, whether or not the permit commits, and beyond 64 entries of one resource the older ones stand merged at the instant of the next later entry. A successor can therefore count more than the exact history of the window even while its clock runs forward, and it may refuse a request that the exact history would admit. Such a refusal at evaluation reaches the operator as `EXECUTION_DENIED`, and the architect's decision names `RESOURCE_WINDOW_LIMIT`.
 
 ## Registry revocation semantics
 
-Registry `status` is the declaration lifecycle state: `DRAFT`, `ACTIVE` or `SUPERSEDED`. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.
+Registry `status` is the declaration lifecycle state, one of `DRAFT`, `ACTIVE` or `SUPERSEDED`. Registry `revoked` is a connector-level alert that at least one grant revocation exists; it is neither a connector shutdown bit nor an authorization source. Exact grant validity remains local and is rechecked during evaluation and commit.
