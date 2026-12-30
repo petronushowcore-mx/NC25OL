@@ -429,6 +429,15 @@ class ReaderTests(unittest.TestCase):
                     target[path[-1]] = value
                     self.assert_refused(broken, code)
 
+    def test_a_key_and_a_signature_given_as_bytes_are_refused_by_name(self) -> None:
+        # Base64 decodes bytes as well as text, and the format has text.
+        for name, field, code in (("public_key", "raw_base64", "PUBLIC_KEY_BYTES_INVALID"),
+                                  ("signature", "signature", "SIGNATURE_BYTES_INVALID")):
+            with self.subTest(field=field):
+                broken = copy.deepcopy(self.bundle)
+                broken[name][field] = broken[name][field].encode("ascii")
+                self.assert_refused(broken, code)
+
     def test_a_key_id_nobody_can_write_is_no_false_signature(self) -> None:
         broken = copy.deepcopy(self.bundle)
         broken["public_key"]["key_id"] = broken["signature"]["key_id"] = "\ud800"

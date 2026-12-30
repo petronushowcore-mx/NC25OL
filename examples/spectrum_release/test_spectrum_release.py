@@ -116,8 +116,8 @@ class Fixture(unittest.TestCase):
 
     def commit(self, full, raw, mode='100644'):
         """Commit and check out one synthetic file, replacing a row at the same path; return its record."""
-        tracked = ('ProbeVI', 'Crown2')
-        if full.startswith('layers/') and full.split('/')[1] not in tracked:
+        # A folder below layers/ that is no submodule belongs to the root.
+        if full.startswith('layers/') and full.split('/')[1] in self.trees:
             name, relative = full.split('/')[1], '/'.join(full.split('/')[2:])
         else:
             name, relative = 'spectrum', full
@@ -307,7 +307,7 @@ class Cases(Fixture):
             self.assertEqual({name: z.read(name) for name in z.namelist()}, self.members)
             self.assertEqual(z.getinfo('README.md').external_attr >> 16, 0o100755)
             self.assertTrue(all(e.date_time == (1980, 1, 1, 0, 0, 0) for e in z.infolist()))
-        s.verify_archive(raw, self.members)
+        s.verify_archive(raw, self.members, {'README.md': '100755'})
 
     def test_11_archive_missing_extra_and_duplicate_members(self):
         entries = [('a', b'A'), ('b', b'B')]
@@ -328,6 +328,8 @@ class Cases(Fixture):
         with self.refused('ARCHIVE_FORMAT'): s.verify_archive(b'not a zip', {})
         with self.refused('ARCHIVE_FILE_TYPE'):
             s.verify_archive(archive([('a', b'A')], 0o120777), {'a': b'A'})
+        with self.refused('ARCHIVE_FILE_MODE'):
+            s.verify_archive(archive([('a', b'A')], 0o100755), {'a': b'A'})
         expected = {'a': b'A'}
         valid_zip = archive([('a', b'A')])
         s.verify_archive(valid_zip, expected)
@@ -838,12 +840,35 @@ class ContractCases(Fixture):
         with self.synthetic(), self.refused('SOURCE_FILE_PATH'):
             s.source_files(self.root, self.revision)
 
+    def test_the_files_of_the_trajectory_observer_bind_to_packaged_blobs(self):
+        observer = {**s.observation.TRAJECTORY_MODULES, 'layers/Trajectory/later.py': 'layers/Trajectory/later.py'}
+        for name, path in observer.items():
+            raw = ('synthetic ' + name + '\n').encode()
+            self.commit(path, raw)
+            self.snapshot['source_sha256'][name] = sha(raw)
+        with self.synthetic():
+            self.assertEqual(s.source_files(self.root, self.revision)[0], self.snapshot)
+        for name in observer:
+            changed = copy.deepcopy(self.snapshot)
+            changed['source_sha256'][name] = '0'*64
+            with self.synthetic(), patch.object(s.observation, 'source_snapshot', side_effect=lambda *a: changed), \
+                 self.assertRaisesRegex(s.observation.Refusal, '^SOURCE_MODULE_BINDING$', msg='OBSERVER_FILE[' + name + ']'):
+                s.source_files(self.root, self.revision)
+
     def test_a_measured_module_must_be_committed(self):
         path = s.observation.MODULES['finite']
         name, relative = path.split('/')[1], '/'.join(path.split('/')[2:])
         self.trees[name] = [row for row in self.trees[name] if row[3] != relative]
         with self.synthetic(), self.refused('SOURCE_MODULE_BINDING'):
             s.source_files(self.root, self.revision)
+
+    def test_an_empty_module_must_be_committed_as_well(self):
+        self.snapshot['source_sha256']['layers/Trajectory/__init__.py'] = sha(b'')
+        with self.synthetic(), self.assertRaisesRegex(s.observation.Refusal, '^SOURCE_MODULE_BINDING$', msg='EMPTY[not committed]'):
+            s.source_files(self.root, self.revision)
+        self.commit('layers/Trajectory/__init__.py', b'')
+        with self.synthetic():
+            self.assertEqual(s.source_files(self.root, self.revision)[2]['layers/Trajectory/__init__.py'], b'')
 
     def test_the_archive_does_not_depend_on_the_platform(self):
         expected = s.zip_bytes(self.members, {})
@@ -874,7 +899,7 @@ class ContractCases(Fixture):
                         s.verify_archive(raw[:at] + bytes([value]) + raw[at + 1:], expected)
                     except s.observation.Refusal as refusal:
                         codes.add(str(refusal))
-        self.assertEqual(codes, {'ARCHIVE_FORMAT', 'ARCHIVE_MEMBERS', 'ARCHIVE_FILE_TYPE', 'ARCHIVE_BYTES'})
+        self.assertEqual(codes, {'ARCHIVE_FORMAT', 'ARCHIVE_MEMBERS', 'ARCHIVE_FILE_TYPE', 'ARCHIVE_FILE_MODE', 'ARCHIVE_BYTES'})
 
     def test_a_member_of_another_size_is_refused_before_it_is_unpacked(self):
         raw = archive([('a', b'0' * 100000)])

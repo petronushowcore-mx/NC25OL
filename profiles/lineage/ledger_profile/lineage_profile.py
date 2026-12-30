@@ -181,6 +181,7 @@ class LedgerProfile:
                     attempt TEXT NOT NULL, action TEXT NOT NULL, recipient TEXT NOT NULL,
                     carrier BLOB NOT NULL, receipt BLOB NOT NULL, PRIMARY KEY (attempt, action)
                 );
+                CREATE TABLE IF NOT EXISTS taken_return (attempt TEXT PRIMARY KEY);
             """)
         profile, declaration, self.grant_template = connection(
             self.sdk, template, self.participants, valid_from, valid_until)
@@ -227,6 +228,13 @@ class LedgerProfile:
         except sqlite3.DatabaseError as error:
             raise ProfileRefused("ATTEMPT_INDEX_UNAVAILABLE") from error
 
+    @contextmanager
+    def envelopes_held(self):
+        """Keep every connector on this work folder from storing an envelope until the block ends."""
+        with self._index() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+
     def _row(self, sql, args):
         with self._index() as db:
             return db.execute(sql, args).fetchone()
@@ -254,10 +262,10 @@ class LedgerProfile:
                 require(grant["step_id"] == binding["root_id"] and grant["parent_grant_id"] is None
                         and grant["issuer"] == self.root_actor, "ROOT_GRANT_MISMATCH")
                 # The root's owner may name another actor in a replacement or in an activation.
-                # Both carry that owner as their issuer, which the check above holds. A field without a
-                # value names neither.
+                # All of them carry that owner as their issuer, which the check above holds. A field
+                # without a value names none.
                 require(grant["actor"] == self.root_actor or grant.get("previous_grant_id")
-                        or grant.get("activation"), "ROOT_ACTOR_MISMATCH")
+                        or grant.get("replaces_unconfirmed") or grant.get("activation"), "ROOT_ACTOR_MISMATCH")
             else:
                 prefix, slash, name = grant["step_id"].rpartition("/")
                 require(slash and prefix == parent["step_id"] and grant["parent_grant_id"] == parent["id"]
@@ -296,7 +304,8 @@ class LedgerProfile:
             require(choice["parent_attempt"] is None and choice["parent_enablement"] is None,
                     "ACTIVATION_ROOT_HAS_PARENT")
             return None
-        require(self.read_activation is not None and choice["parent_enablement"], "ACTIVATION_PARENT_UNOBSERVED")
+        require(self.read_activation is not None and choice["parent_attempt"] and choice["parent_enablement"],
+                "ACTIVATION_PARENT_UNOBSERVED")
         parent = self.read_activation(choice["parent_attempt"])
         above, native = parent["binding"], self._read(parent["binding"], ASSIGN)
         require(native is not None and above["attempt_id"] == choice["parent_attempt"]
@@ -356,14 +365,21 @@ class LedgerProfile:
         attempt = payload["binding"]["attempt_id"]
         record, permit = self._phase(payload["binding"], payload["action"])
         require(permit is not None and canonical(record["payload"]) == carrier, "COURA_PHASE_MISMATCH")
-        status = self._authority(payload["binding"], payload["action"])
-        require(status["current"] and not status["closed"], "TRANSPORT_AUTHORITY_STALE")
         receipt = self.coura.Receipt("STORED", "Exact Lineage payload stored at the configured address",
                                      target.identity, recipient_kind=target.client, attempt_id=native_attempt)
-        requested()
-        require(self._write("INSERT OR IGNORE INTO delivery VALUES (?, ?, ?, ?, ?)",
-                            (attempt, payload["action"], expected, carrier, canonical(receipt.as_dict()))),
-                "COURA_PHASE_REPEATED")
+        with self._index() as db:
+            # The lock, the courier's own record and the check of the permit can each take long, and the permit or the
+            # attempt can end meanwhile. So both questions come last, and the quick one after the slow one.
+            db.execute("BEGIN IMMEDIATE")
+            requested()
+            permitted = self.engine.architect_permit_verification(
+                permit, ARCHITECT, state_anchor_hash=record["intent"]["state_anchor_hash"])
+            require(permitted["verified"] is True, permitted.get("reason"))
+            status = self._authority(payload["binding"], payload["action"])
+            require(status["current"] and not status["closed"], "TRANSPORT_AUTHORITY_STALE")
+            stored = db.execute("INSERT OR IGNORE INTO delivery VALUES (?, ?, ?, ?, ?)",
+                                (attempt, payload["action"], expected, carrier, canonical(receipt.as_dict()))).rowcount
+        require(stored, "COURA_PHASE_REPEATED")
         return receipt
 
     def _prepare(self, binding, action, actor=None, body=None):
@@ -380,7 +396,7 @@ class LedgerProfile:
         predecessor = None
         if action == RETURN:
             require(actor == grant["actor"] and type(body) is bytes, "RETURN_AUTHOR_MISMATCH")
-            assigned = self._read(binding, ASSIGN)
+            assigned = self._settled(binding, ASSIGN)
             require(assigned is not None, "RETURN_ASSIGNMENT_UNOBSERVED")
             sender, target = target, sender
             phase.update(dispatch_transition_id=assigned["receipt"]["receipt_hash"].lower(),
@@ -435,11 +451,11 @@ class LedgerProfile:
                 require(actor == record["payload"]["sender"] and type(body) is bytes
                         and sha(body) == record["payload"]["body_sha256"], "RETURN_REPLAY_MISMATCH")
             if permit is not None:
-                return self._read(binding, action)
+                return self._settled(binding, action)
             # A saved record without a permit was never sent. The Ledger is asked about it again, and it answers
             # a request it has decided with that decision.
             intent, evidence = record["intent"], record["evidence"]
-            self.intent = record
+            around, self.intent = self.intent, record  # the clock of a request can ask this connector for another one
             try:
                 decision = self.engine.evaluate_intent(intent, evidence, OPERATOR)
             except self.sdk.ContractViolation as refusal:
@@ -447,7 +463,7 @@ class LedgerProfile:
                     raise
                 return self._read(binding, action)  # another process has carried this record through
             finally:
-                self.intent = None
+                self.intent = around
             require(decision["disposition"] == "ALLOW", "NATIVE_AUTHORITY_REFUSED")
             permit = decision["permit_hash"]
             self.engine.architect_permit_verification(permit, ARCHITECT)
@@ -458,14 +474,53 @@ class LedgerProfile:
             receipt = self.transport.send_data(payload["recipient"], "lineage/" + intent["intent_id"],
                                                canonical(payload), data_only=True).as_dict()
             require(receipt["status"] == "STORED", "NATIVE_TRANSPORT_UNCONFIRMED")
-            request = {
-                "message_type": "execution_request", "permit_hash": permit, "connector_id": CONNECTOR,
-                "binding": intent["binding"], "state_anchor_hash": intent["state_anchor_hash"],
-                "outcome": "COMMITTED", "downstream_receipt_hash": digest(receipt),
-                "committed_at": self.sdk.utc_text(self.clock.now()),
-            }
-            self.engine.commit_execution(request, EXECUTOR, route_permit_hash=permit)
+            self._report(intent, permit, receipt)
             return self._read(binding, action)
+
+    def _report(self, intent, permit, receipt):
+        """Report a stored envelope as executed. A report that another connector made meanwhile stands for both."""
+        request = {
+            "message_type": "execution_request", "permit_hash": permit, "connector_id": CONNECTOR,
+            "binding": intent["binding"], "state_anchor_hash": intent["state_anchor_hash"],
+            "outcome": "COMMITTED", "downstream_receipt_hash": digest(receipt),
+            "committed_at": self.sdk.utc_text(self.clock.now()),
+        }
+        try:
+            self.engine.commit_execution(request, EXECUTOR, route_permit_hash=permit)
+        except self.sdk.ContractViolation as refusal:
+            if refusal.code != "EXECUTION_REPLAY_CONFLICT":
+                raise
+
+    def _settled(self, binding, action):
+        """What the Ledger recorded of this phase, or None. A connector can stop between the stored envelope and its
+        report, so an envelope without an execution is reported here, as long as its permit stands."""
+        detail = self._read(binding, action)
+        if detail is not None:
+            return detail
+        record, permit = self._phase(binding, action)
+        receipt = None if permit is None else self._envelope(binding, action, record["payload"])
+        if receipt is None:
+            return None
+        try:
+            self._report(record["intent"], permit, receipt)
+        except self.sdk.ContractViolation:
+            if self.engine.architect_permit(permit, ARCHITECT)["invalidated_reason"] is None:
+                raise  # the permit stands, so a later report can still be taken
+            return None
+        return self._read(binding, action)
+
+    def _envelope(self, binding, action, phase):
+        """The receipt of the envelope that the recipient of this phase stored, or None."""
+        row = self._row("SELECT recipient, carrier, receipt FROM delivery WHERE attempt = ? AND action = ?",
+                        (binding["attempt_id"], action))
+        if row is None:
+            return None
+        require(row["carrier"] == canonical(phase) and row["recipient"] == actor_id(phase["recipient"]),
+                "COURA_DETAIL_MISMATCH")
+        receipt = json.loads(row["receipt"])
+        require(receipt["status"] == "STORED" and receipt["recipient_kind"] == "lineage"
+                and receipt["recipient_id"] == row["recipient"] and receipt["attempt_id"], "NATIVE_DETAIL_RECEIPT_MISMATCH")
+        return receipt
 
     def _read(self, binding, action):
         record, permit = self._phase(binding, action)
@@ -485,11 +540,8 @@ class LedgerProfile:
         require(phase["grant_chain"] == [item["id"] for item in record["chain"]]
                 and intent["authority_grant_id"] == "g-" + digest([grant["id"], action]),
                 "NATIVE_GRANT_CHAIN_MISMATCH")
-        row = self._row("SELECT recipient, carrier, receipt FROM delivery WHERE attempt = ? AND action = ?",
-                        (binding["attempt_id"], action))
-        require(row is not None and row["carrier"] == canonical(phase)
-                and row["recipient"] == actor_id(phase["recipient"]), "COURA_DETAIL_MISMATCH")
-        courier = json.loads(row["receipt"])
+        courier = self._envelope(binding, action, phase)
+        require(courier is not None, "COURA_DETAIL_MISMATCH")
         event = detail["event"]
         execution = event["payload"]["receipt_seed"]
         native_permit = self.engine.architect_permit(permit, ARCHITECT)
@@ -504,9 +556,7 @@ class LedgerProfile:
                 and permit_body["intent_id"] == intent["intent_id"] == execution["intent_id"]
                 and intent["scope"] == {"from_slot": phase["sender"], "to_slot": phase["recipient"]}
                 and intent["payload_hash"].lower() == digest(phase), "NATIVE_DETAIL_BINDING_MISMATCH")
-        require(courier["status"] == "STORED" and courier["recipient_kind"] == "lineage"
-                and courier["recipient_id"] == row["recipient"] and courier["attempt_id"]
-                and execution["permit_hash"] == permit and execution["outcome"] == "COMMITTED"
+        require(execution["permit_hash"] == permit and execution["outcome"] == "COMMITTED"
                 and execution["downstream_receipt_hash"].lower() == digest(courier),
                 "NATIVE_DETAIL_RECEIPT_MISMATCH")
         return {"payload": phase, "payload_sha256": digest(phase), "grant_chain": record["chain"], "transport": courier,
@@ -530,15 +580,20 @@ class LedgerProfile:
         return self._assignment_proof(binding, self._transfer(binding, ASSIGN))
 
     def reconcile(self, binding):
-        return self._assignment_proof(binding, self._read(binding, ASSIGN))
+        return self._assignment_proof(binding, self._settled(binding, ASSIGN))
 
     def return_result(self, binding, actor, body):
         self._transfer(binding, RETURN, actor, body)
         return self.resolve_return(binding)
 
     def resolve_return(self, binding):
-        result = self._read(binding, RETURN)
+        # The envelope is asked for before the Ledger. One that comes after that can still be recorded.
+        untaken = self._row("""SELECT 1 FROM delivery WHERE attempt = ? AND action = ?
+            AND attempt NOT IN (SELECT attempt FROM taken_return)""", (binding["attempt_id"], RETURN))
+        result = self._settled(binding, RETURN)
         if result is None:
+            # Its bytes are at the address all the same, and the work may be done. The issuer has to hand them in first.
+            require(untaken is None, "RETURN_UNRECORDED")
             return None
         assignment = self._read(binding, ASSIGN)
         payload = result["payload"]
@@ -552,6 +607,22 @@ class LedgerProfile:
         return {"profile": PROFILE, "binding_sha256": digest(binding),
                 "dispatch_transition_id": payload["dispatch_transition_id"], "body_sha256": payload["body_sha256"],
                 "assignment_sha256": payload["assignment_sha256"], "detail": result}
+
+    def take_unrecorded_return(self, binding, actor, kept=None):
+        """Give the issuer the bytes of a return that reached its address and that the Ledger records no more. Without `kept`
+        this sets no mark. Once the issuer has stored them, it hands them in as `kept`, which marks the return as taken,
+        and from then on it holds up no successor."""
+        record, _ = self._phase(binding, RETURN)
+        require(record is not None, "RETURN_NOT_DELIVERED")
+        require(record["payload"]["recipient"] == actor, "DETAIL_RECIPIENT_MISMATCH")
+        # The envelope is asked for before the Ledger. As long as there is none, this return can still be recorded.
+        require(self._envelope(binding, RETURN, record["payload"]) is not None, "RETURN_NOT_DELIVERED")
+        require(self._settled(binding, RETURN) is None, "RETURN_RECORDED")
+        body = base64.b64decode(record["payload"]["body_b64"], validate=True)
+        if kept is not None:
+            require(type(kept) is bytes and kept == body, "RETURN_BODY_MISMATCH")
+            self._write("INSERT OR IGNORE INTO taken_return VALUES (?)", (binding["attempt_id"],))
+        return body
 
     def read(self, binding, action, actor):
         """Read one delivered phase as a participant authenticated by the connector owner."""

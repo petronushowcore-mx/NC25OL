@@ -332,8 +332,8 @@ recorded executions of the task's other staged permits in one call of
 `architect_executions`, which verifies the chain once for all of them, so settling
 n staged permits of one task walks the history on the order of n times. Each `COMMITTED` receipt applies its transition once, from a plan computed
 before the first change; a `FAILED` receipt applies none. A document that has no
-JSON form, or that UTF-8 cannot encode, is refused with `DOCUMENT_ENCODING` before
-a step. The fallback sends nothing and does not read a payload. A payload refused at
+JSON form, that UTF-8 cannot encode, or that is deeper than the 64 levels the Ledger
+takes is refused with `DOCUMENT_ENCODING` before a step. The fallback sends nothing and does not read a payload. A payload refused at
 evaluation never enters the store, which keeps any earlier copy of the same
 bytes; while a raised evaluation is unresolved its record holds the submitted
 bytes, and `resume()` either stages them under the issued permit or releases

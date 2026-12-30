@@ -62,7 +62,8 @@ with no downstream call and nothing written; a row whose lease has expired,
 because its worker crashed or runs past the lease, it takes over with a lease of
 its own and drives as before.  So a concurrent ``recover()`` no longer re-drives a call in flight,
 on one condition the bridge cannot check: the lease must outlast the port's own
-call timeout.  A call still running when its lease expires can be taken over and
+call timeout and the check of the permit before the call.  A worker whose check outlasts
+its lease sends nothing.  A call still running when its lease expires can be taken over and
 re-driven, which is a second downstream call that only the port's idempotent
 replay keeps from being a second effect.  The row MAC covers the lease with
 the rest of the row, under a key the engine derives for the outbox alone
@@ -99,6 +100,7 @@ from nc25_universal_ledger import (
     columns_detail,
     refuse_stored_artefact,
     refuse_unreadable_database,
+    _clock_reading,
     _decode_stored_text,
     _normalize_declared_hash_case,
     _permit_time_refusal,
@@ -1974,7 +1976,8 @@ class OTCSBridge:
     """Coordinate NC2.5 admission, one OTCS append, and local finalization.
 
     Each downstream call holds its outbox row under a lease of ``call_lease_seconds``,
-    which must exceed the port's own call timeout; see ``__init__`` and ``recover``.
+    which must exceed the check of the permit before the call and the port's own call
+    timeout together; see ``__init__`` and ``recover``.
     """
 
     def __init__(
@@ -1997,9 +2000,10 @@ class OTCSBridge:
         its row. The move into CALLING records a lease that expires that many
         seconds later by the engine's clock, and until then ``recover()`` refuses
         the row as OTCS_CALL_IN_FLIGHT. Two consequences follow, both the
-        deployment's to weigh. The lease must EXCEED the port's call timeout: a
-        call still running when its lease expires can be taken over and re-driven
-        by a recovery, which is a second downstream call, and only the port's
+        deployment's to weigh. The lease must EXCEED the check of the permit and the
+        port's call timeout together. A worker whose check outlasts its lease sends
+        nothing, and a call still running when its lease expires can be taken over
+        and re-driven by a recovery, which is a second downstream call, and only the port's
         idempotent replay keeps it from being a second effect. And after a crash a
         row stays CALLING, refused to every recovery, until its lease expires; a
         lease longer than the permit's remaining lifetime therefore expires into a
@@ -2050,22 +2054,30 @@ class OTCSBridge:
         self._validate_evidence_binding(candidate, evidence_bundle)
         operation_hash = self._submission_hash(candidate, intent, evidence_bundle)
         admission_evidence = self._admission_evidence(candidate, evidence_bundle)
-        existing = self._outbox.get(candidate.project_id, candidate.idempotency_key)
-        if existing is not None:
-            if existing["operation_hash"] != operation_hash:
-                raise OTCSBridgeError("OTCS_IDEMPOTENCY_CONFLICT")
-            return self._advance(existing, recovery=False)
+        answer = self._stored_answer(candidate, operation_hash)
+        if answer is not None:
+            return answer
 
         # This is the only admissibility decision.  OTCS has supplied facts;
         # NC2.5 now applies the active profile/declaration and issues (or does
         # not issue) the permit before any downstream call can occur.
-        operator_result = self._engine.evaluate_intent(
-            intent,
-            admission_evidence,
-            actor_scope=ROLE_OPERATOR,
-        )
+        try:
+            operator_result = self._engine.evaluate_intent(
+                intent,
+                admission_evidence,
+                actor_scope=ROLE_OPERATOR,
+            )
+        except IntegrityViolation:
+            raise
+        except ContractViolation:
+            # Another worker may have admitted this submission since the look above, and sent it. Its row
+            # says what became of the append, which the refusal does not. A denial below asks it too.
+            answer = self._stored_answer(candidate, operation_hash)
+            if answer is None:
+                raise
+            return answer
         if operator_result["disposition"] != "ALLOW":
-            return {
+            return self._stored_answer(candidate, operation_hash) or {
                 "status": "NOT_ADMISSIBLE",
                 "operator_result": copy.deepcopy(operator_result),
                 "otcs_receipt": None,
@@ -2104,6 +2116,20 @@ class OTCSBridge:
         result["operator_result"] = copy.deepcopy(operator_result)
         return result
 
+    def _stored_answer(
+        self, candidate: OTCSAppendOperation, operation_hash: str
+    ) -> dict[str, Any] | None:
+        """What the row of a submission answers, or None while no worker has written one.
+
+        The row of another submission under the same key refuses this one.
+        """
+        row = self._outbox.get(candidate.project_id, candidate.idempotency_key)
+        if row is None:
+            return None
+        if row["operation_hash"] != operation_hash:
+            raise OTCSBridgeError("OTCS_IDEMPOTENCY_CONFLICT")
+        return self._advance(row, recovery=False)
+
     def recover(self, project_id: str, idempotency_key: str) -> dict[str, Any]:
         """Resume an exact stored operation.
 
@@ -2132,8 +2158,9 @@ class OTCSBridge:
         expired, and goes on as for AMBIGUOUS, the permit check above included. A
         CALLING row with no lease, written by an earlier version, counts as
         expired. So after a crash a row stays CALLING until its lease expires, and
-        the lease must exceed the port's call timeout: a call still running when
-        its lease expires is re-driven by the recovery that takes it over - a
+        the lease must exceed the check of the permit and the port's call timeout
+        together. A worker whose check outlasts its lease sends nothing. A call still
+        running when its lease expires is re-driven by the recovery that takes it over - a
         second downstream call, which only the port's idempotent replay keeps from
         being a second effect - and the worker that lost the lease then moves
         nothing, records nothing in the engine, and raises OTCS_LEASE_LOST.
@@ -2466,7 +2493,7 @@ class OTCSBridge:
             return "RESERVATION_INACTIVE"
         if self._engine.status != "ACTIVE":
             return "DECLARATION_NOT_ACTIVE"
-        now = self._engine.clock.now()
+        now = _clock_reading(self._engine.clock)
         if _permit_time_refusal(body, now) == "EXECUTION_TIME_PRECEDES_PERMIT":
             # This clock reads more than five seconds before the permit was issued. It is wrong, and
             # by it no permit can be judged live or dead. Nothing is sent and the row stays as it
@@ -2569,7 +2596,7 @@ class OTCSBridge:
         # runs past its lease, and the row is recovered as before. Asked again, with the
         # write lock held, by every transition below that moves the row.
         expiry = _live_lease_expiry(
-            row.get("lease_owner"), row.get("lease_until"), self._engine.clock.now()
+            row.get("lease_owner"), row.get("lease_until"), _clock_reading(self._engine.clock)
         )
         if expiry is not None:
             raise OTCSBridgeError("OTCS_CALL_IN_FLIGHT", "lease until " + utc_text(expiry))
@@ -2595,7 +2622,7 @@ class OTCSBridge:
             if reason is not None:
                 # Without a token of its own: from CALLING this moves the row only while
                 # the lease it found expired is still expired, not one taken since.
-                return end_unsent(reason, {state}, now=self._engine.clock.now())
+                return end_unsent(reason, {state}, now=_clock_reading(self._engine.clock))
         if state in {"PREPARED", "CALLING", "AMBIGUOUS"}:
             # Only from the state this call judged. Whether a rejection below answers a first call
             # or a retry is read from that state, and a row another worker has moved since is
@@ -2609,7 +2636,7 @@ class OTCSBridge:
             # as OTCS_LEASE_LOST - writing nothing, recording nothing in the engine - once
             # another worker has taken the row over.
             lease_owner = secrets.token_hex(16)
-            now = self._engine.clock.now()
+            now = _clock_reading(self._engine.clock)
             permit = self._engine.architect_permit(row["permit_hash"], actor_scope=ROLE_ARCHITECT)
             # The report below is stamped no earlier than `issued_at`, even by a clock that steps
             # back meanwhile. The engine refuses a report from before the permit for good.
@@ -2619,7 +2646,7 @@ class OTCSBridge:
 
             def lease_until() -> str:
                 # One reading far ahead would otherwise hold the row for as long, for every worker.
-                begins = min(self._engine.clock.now(), permit_ends)
+                begins = min(_clock_reading(self._engine.clock), permit_ends)
                 return utc_text(begins + timedelta(seconds=self._call_lease_seconds))
 
             row = transition(
@@ -2636,6 +2663,16 @@ class OTCSBridge:
             # the call, and what ends the permit in that moment is met by the local commit.
             try:
                 reason = self._permit_not_live_reason(row, operation)
+                if reason is None:
+                    # That check can wait, for a signing service among others. Meanwhile the permit can end, and so
+                    # can this lease, and then another worker may be making the call. The row was read back after the
+                    # lease was written, so it can already carry the lease of that worker.
+                    now = _clock_reading(self._engine.clock)
+                    if now >= permit_ends:
+                        reason = "PERMIT_EXPIRED"
+                    elif (row["lease_owner"] != lease_owner
+                            or _live_lease_expiry(lease_owner, row["lease_until"], now) is None):
+                        raise OTCSBridgeError("OTCS_LEASE_LOST", "before the call")
             except BaseException:
                 # Nothing was sent, so the row goes back to what was known of it.
                 transition(
@@ -2696,7 +2733,7 @@ class OTCSBridge:
                     operation,
                     outcome="FAILED",
                     downstream_receipt_hash=None,
-                    committed_at=utc_text(max(issued_at, self._engine.clock.now())),
+                    committed_at=utc_text(max(issued_at, _clock_reading(self._engine.clock))),
                 )
                 row = transition(
                     project_id,
@@ -2791,7 +2828,7 @@ class OTCSBridge:
                     operation,
                     outcome="COMMITTED",
                     downstream_receipt_hash=receipt.receipt_digest.canonical_digest,
-                    committed_at=utc_text(max(issued_at, self._engine.clock.now())),
+                    committed_at=utc_text(max(issued_at, _clock_reading(self._engine.clock))),
                 )
                 row = transition(
                     project_id,
@@ -2830,6 +2867,10 @@ class OTCSBridge:
             # two handlers this way in _state_locked for the same reason.
             raise
         except ContractViolation as exc:
+            if exc.code in {"CLOCK_VALUE", "TIMEZONE_REQUIRED", "ENGINE_CALL_NESTED"}:
+                # The clock named no moment in this reading, or this report comes from inside another call of the
+                # engine. Neither says anything of the permit.
+                raise
             if exc.code == "EXECUTION_TIME_IN_FUTURE":
                 # This worker's clock reads a time before the report's own, because it is behind or
                 # because the worker that stored the report was ahead. The permit is live and the
@@ -2857,8 +2898,8 @@ class OTCSBridge:
                 # client contract makes the refusal a settled "no external effect".
                 # And the engine cannot record a failed execution under a permit
                 # that stopped being live: it refuses the report, and when the permit is
-                # invalidated and not consumed it records the first such report of an
-                # outcome as EXECUTION_REPORT_REFUSED. That event does not settle the row. Left
+                # invalidated it records the first such report of each outcome as
+                # EXECUTION_REPORT_REFUSED. That event does not settle the row. Left
                 # alone, the row would stay DOWNSTREAM_REJECTED for good, and every
                 # execute and recover would ask the engine again and raise again.
                 # NOT_EXECUTED is the honest end here, which it is

@@ -6,6 +6,7 @@ the delivered bytes and the Ledger's records to one another. Most cases run in t
 """
 
 import argparse
+from array import array
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -17,12 +18,13 @@ import sqlite3
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import lineage_profile
 from lineage_profile import ASSIGN, RETURN, LedgerProfile, ProfileRefused, actor_id, canonical, digest, sha
-from test_profile import local_witness
+from test_profile import Lineage, Rejected, local_witness
 
 
 DEPS = WORK = None
@@ -123,6 +125,17 @@ class ProfileCase(unittest.TestCase):
         with self.assertRaises(ProfileRefused) as raised:
             action(*args, **options)
         self.assertEqual(str(raised.exception), code)
+
+    @staticmethod
+    def before(target, name, step):
+        """Run a step once, right before the named call goes on."""
+        call, steps = getattr(target, name), [step]
+
+        def stepped(*args, **options):
+            if steps:
+                steps.pop()()
+            return call(*args, **options)
+        return patch.object(target, name, side_effect=stepped)
 
     def refused_by_ledger(self, profile, code, action, *args):
         with self.assertRaises(profile.sdk.ContractViolation) as raised:
@@ -418,13 +431,14 @@ class GrantTreeTests(ProfileCase):
         self.refused_chains("ROOT_ACTOR_MISMATCH", {"plain": (root_grant(actor=A),), **{
             f"{name} {value!r}": (root_grant(actor=A, **{name: value}),)
             for name, value in (("previous_grant_id", None), ("previous_grant_id", ""), ("activation", None),
-                                ("activation", {}))}})
+                                ("activation", {}), ("replaces_unconfirmed", None), ("replaces_unconfirmed", ""))}})
         profile = self.connect()
         first = self.give(root_grant(required_children=[]))
         profile.prove(first)
         replaced = sealed(self.chains["attempt-1"][0], actor=A, previous_grant_id=first["grant_id"])
         chosen = root_grant(actor=B, activation=choice())
-        for number, grant in enumerate((replaced, chosen), 2):
+        unseen = root_grant(required_children=[], actor=B, replaces_unconfirmed="an attempt nobody has confirmed")
+        for number, grant in enumerate((replaced, chosen, unseen), 2):
             binding = self.give(grant, attempt=f"attempt-{number}")
             self.assertEqual(profile.prove(binding)[0]["recipient"], grant["actor"])
 
@@ -544,11 +558,10 @@ class ActivationTests(ProfileCase):
         profile, binding = self.below_enabled_root()
         silent = self.connect(read_activation=None)
         self.refused("ACTIVATION_PARENT_UNOBSERVED", silent.prove, binding)
-        # The reader answers for every name it is given, so only the choice itself says that it has no parent.
-        self.activations[None] = self.activations["above"]
         root = self.chains["above"][0]
         orphan = self.give(root, child_grant(root, activation=choice(None, "enabled-1")))
-        self.refused("ACTIVATION_PARENT_UNOBSERVED", profile.prove, orphan)
+        with patch.object(profile, "read_activation", side_effect=self.fail):  # nobody is asked about no attempt
+            self.refused("ACTIVATION_PARENT_UNOBSERVED", profile.prove, orphan)
         # A parent that is not enabled and a choice that names no enablement do not agree on one.
         self.activations["above"]["enabled_id"] = None
         unnamed = self.give(root, child_grant(root, activation=choice("above")))
@@ -745,11 +758,11 @@ class DeliveryTests(ProfileCase):
         self.assertEqual(profile.prover.reconcile(binding), proof)
         self.assertEqual(len(profile.transport.sent), 1)
 
-    def receive(self, profile, binding, *, recipient=A, kind="lineage", **changed):
+    def receive(self, profile, binding, *, recipient=A, kind="lineage", requested=lambda: None, **changed):
         (saved,), = self.rows(profile, "SELECT record FROM phase WHERE attempt = ?", binding["attempt_id"])
         carrier = canonical({**json.loads(saved)["payload"], **changed})
         target = profile.coura.Address(kind, actor_id(recipient))
-        return profile._receive(target, carrier, lambda: None, "0" * 32)
+        return profile._receive(target, carrier, requested, "0" * 32)
 
     def test_a_payload_is_stored_at_the_address_it_names(self):
         profile, binding = self.connect(), self.leaf()
@@ -785,6 +798,75 @@ class DeliveryTests(ProfileCase):
                 self.refused("TRANSPORT_AUTHORITY_STALE", self.receive, profile, binding)
         self.assertEqual(self.rows(profile, "SELECT * FROM delivery"), [])
 
+    def test_a_permit_that_ends_on_the_way_stores_nothing(self):
+        for action in (ASSIGN, RETURN):
+            for ended in ("expired", "withdrawn"):
+                with self.subTest(action=action, permit=ended):
+                    profile, binding = self.fresh(), self.leaf()
+                    if action == RETURN:
+                        profile.prove(binding)
+
+                    def end():
+                        if ended == "expired":
+                            self.clock.time += timedelta(seconds=300)
+                        else:
+                            (saved,), = self.rows(profile, "SELECT record FROM phase WHERE action = ?", action)
+                            profile.engine.revoke_grant({
+                                "message_type": "authority_revocation", "reason_code": "NO_LONGER_WANTED",
+                                "grant_id": json.loads(saved)["intent"]["authority_grant_id"],
+                                "declaration_hash": profile.engine.declaration_hash,
+                                "revoked_at": profile.sdk.utc_text(self.clock.now()),
+                                "revoked_by": profile.engine.declaration["governance"]["authority_issuer_id"],
+                                "evidence_ref": "evidence://lineage/withdrawal"}, actor_scope=lineage_profile.GOVERNOR)
+
+                    stored = self.rows(profile, "SELECT * FROM delivery")
+                    call = (lambda: profile.prove(binding)) if action == ASSIGN else (
+                        lambda: profile.return_result(binding, A, BODY))
+                    with self.before(profile.transport, "send_data", end):
+                        self.refused("NATIVE_TRANSPORT_UNCONFIRMED", call)
+                    self.assertEqual(self.rows(profile, "SELECT * FROM delivery"), stored)
+
+    def test_the_address_asks_directly_before_it_stores(self):
+        def pass_time():
+            self.clock.time += timedelta(seconds=300)
+
+        def supersede():
+            self.status = {"closed": False, "current": False}
+
+        for moment, code, meanwhile in (
+            ("the lock of the index", "PERMIT_EXPIRED", pass_time), ("the lock of the index", "TRANSPORT_AUTHORITY_STALE", supersede),
+            ("the record of the courier", "PERMIT_EXPIRED", pass_time), ("the record of the courier", "TRANSPORT_AUTHORITY_STALE", supersede),
+            ("the check of the permit", "TRANSPORT_AUTHORITY_STALE", supersede),
+        ):
+            with self.subTest(waits_for=moment, code=code):
+                profile, binding = self.fresh(), self.leaf()
+                self.sent_without_answer(profile, binding)
+                index, verify = profile._index, profile.engine.architect_permit_verification
+
+                @contextmanager
+                def waited_for():
+                    """The index, whose lock another process holds until this has happened."""
+                    with index() as db:
+                        def execute(sql, *args):
+                            if sql == "BEGIN IMMEDIATE":
+                                meanwhile()
+                            return db.execute(sql, *args)
+                        yield SimpleNamespace(execute=execute)
+
+                def slowly(*args, **options):
+                    answer = verify(*args, **options)
+                    meanwhile()
+                    return answer
+
+                with ExitStack() as waits:
+                    if moment == "the lock of the index":
+                        waits.enter_context(patch.object(profile, "_index", waited_for))
+                    elif moment == "the check of the permit":
+                        waits.enter_context(patch.object(profile.engine, "architect_permit_verification", slowly))
+                    self.refused(code, self.receive, profile, binding,
+                                 requested=meanwhile if moment == "the record of the courier" else lambda: None)
+                self.assertEqual(self.rows(profile, "SELECT * FROM delivery"), [])
+
     def test_a_phase_fits_the_transport(self):
         profile = self.connect()
 
@@ -803,9 +885,8 @@ class DeliveryTests(ProfileCase):
 
     def test_a_send_without_a_stored_receipt_is_not_committed(self):
         profile, binding = self.connect(), self.leaf()
-        with patch.object(profile, "_write", side_effect=lambda sql, args: LedgerProfile._write(profile, sql, args)
-                          if "delivery" not in sql else self.fail("the address refuses to store")):
-            self.refused("NATIVE_TRANSPORT_UNCONFIRMED", profile.prove, binding)
+        self.rows(profile, "CREATE TRIGGER full BEFORE INSERT ON delivery BEGIN SELECT RAISE(ABORT, 'no room'); END")
+        self.refused("NATIVE_TRANSPORT_UNCONFIRMED", profile.prove, binding)
         self.assertIsNone(profile.reconcile(binding))
         self.assertIsNone(profile.prove(binding))
         self.assertEqual(len(profile.transport.sent), 1)
@@ -1022,17 +1103,6 @@ class SharedFolderTests(ProfileCase):
     def sdk_refusal(code):
         return lineage_profile.dependencies(Path(DEPS).resolve())[0].ContractViolation(code)
 
-    @staticmethod
-    def before(target, name, step):
-        """Run a step once, right before the named call goes on."""
-        call, steps = getattr(target, name), [step]
-
-        def stepped(*args, **options):
-            if steps:
-                steps.pop()()
-            return call(*args, **options)
-        return patch.object(target, name, side_effect=stepped)
-
     def stands(self, profile):
         """The places where a connector can stand while another one works."""
         return {"after the first look": (profile, "_prepare"),
@@ -1080,6 +1150,156 @@ class SharedFolderTests(ProfileCase):
         self.assertEqual((len(first.transport.sent), len(second.transport.sent)), (0, 1))
         self.assertIsNone(first.reconcile(binding))
 
+    def asked(self, profile, binding, action):
+        return profile.reconcile(binding) if action == ASSIGN else profile.resolve_return(binding)
+
+    def stopped_before_its_report(self, action):
+        """Another connector and the binding of a phase whose envelope is stored, while its connector ended before it reported."""
+        first, second, binding = self.pair(action)
+        with patch.object(first.engine, "commit_execution", side_effect=ProcessEnded), self.assertRaises(ProcessEnded):
+            self.carry(first, binding, action)
+        return second, binding
+
+    def reports_refused(self, profile):
+        return [event["payload"]["refusal_code"] for event in profile.engine.ledger.events_copy()
+                if event["event_type"] == "EXECUTION_REPORT_REFUSED"]
+
+    def test_a_stored_envelope_is_reported_by_the_next_question_about_it(self):
+        """Its bytes are at their address, so a second attempt would do the same work twice."""
+        for action, asks in ((ASSIGN, "reconcile"), (ASSIGN, "prove"), (RETURN, "resolve_return"), (RETURN, "return_result")):
+            with self.subTest(action=action, asks=asks):
+                second, binding = self.stopped_before_its_report(action)
+                answer = getattr(second, asks)(binding, *(A, BODY) if asks == "return_result" else ())
+                self.assertIsNotNone(answer, "A_STORED_ENVELOPE_IS_REPORTED")
+                self.assertEqual(second.transport.sent, [])
+                self.assertEqual(self.asked(self.connect(), binding, action), answer)
+
+    def test_a_result_follows_an_assignment_that_was_stored_and_not_reported(self):
+        second, binding = self.stopped_before_its_report(ASSIGN)
+        self.assertEqual(second.return_result(binding, A, BODY)["body_sha256"], sha(BODY))
+
+    def test_a_report_after_the_end_of_its_permit_leaves_the_phase_waiting(self):
+        for action in (ASSIGN, RETURN):
+            with self.subTest(action=action):
+                second, binding = self.stopped_before_its_report(action)
+                self.clock.time += timedelta(seconds=300)
+                for _ in range(2):
+                    if action == ASSIGN:
+                        self.assertIsNone(second.reconcile(binding), "NO_REPORT_IS_TAKEN_ANY_MORE")
+                    else:
+                        self.refused("RETURN_UNRECORDED", second.resolve_return, binding)
+                self.assertEqual(self.reports_refused(second), ["PERMIT_EXPIRED"])
+
+    def test_a_return_that_the_ledger_records_no_more_is_given_to_its_issuer(self):
+        profile, binding = self.connect(), self.leaf()
+        profile.prove(binding)
+        self.refused("RETURN_NOT_DELIVERED", profile.take_unrecorded_return, binding, ROOT)
+        profile.transport.failure = OSError("transport unavailable")
+        with self.assertRaises(OSError):
+            profile.return_result(binding, A, BODY)
+        self.refused("RETURN_NOT_DELIVERED", profile.take_unrecorded_return, binding, ROOT)
+        self.assertIsNone(profile.resolve_return(binding))
+        second, binding = self.stopped_before_its_report(RETURN)
+        self.refused("RETURN_RECORDED", second.take_unrecorded_return, binding, ROOT)  # its permit lives, so it is reported now
+        second, binding = self.stopped_before_its_report(RETURN)
+        self.clock.time += timedelta(seconds=300)
+        self.refused("DETAIL_RECIPIENT_MISMATCH", second.take_unrecorded_return, binding, A)
+        for _ in range(2):  # an issuer that stopped before it had stored them asks again
+            self.assertEqual(second.take_unrecorded_return(binding, ROOT), BODY)
+            for other in (memoryview(array("H", list(BODY))), b"", BODY + b" ", BODY.decode()):
+                self.refused("RETURN_BODY_MISMATCH", second.take_unrecorded_return, binding, ROOT, other)
+            self.refused("RETURN_UNRECORDED", self.connect().resolve_return, binding)
+        self.refused("DETAIL_RECIPIENT_MISMATCH", second.take_unrecorded_return, binding, A, BODY)
+        self.assertEqual([second.take_unrecorded_return(binding, ROOT, BODY) for _ in range(2)], [BODY, BODY])
+        self.assertIsNone(self.connect().resolve_return(binding), "IT_HOLDS_NOBODY_UP_ANY_MORE")
+
+    def test_a_return_that_is_recorded_meanwhile_is_not_called_unrecorded(self):
+        """Another connector carries the return through once the Ledger has been asked about it."""
+        for ask in ("resolve_return", "take_unrecorded_return"):
+            with self.subTest(ask=ask):
+                first, second, binding = self.pair(RETURN)
+                with patch.object(first.engine, "evaluate_intent", side_effect=ProcessEnded), self.assertRaises(ProcessEnded):
+                    first.return_result(binding, A, BODY)
+                settled, carried = second._settled, []
+
+                def meanwhile(*args):
+                    answer = settled(*args)
+                    if not carried:
+                        carried.append(first.return_result(binding, A, BODY))
+                    return answer
+
+                with patch.object(second, "_settled", meanwhile):
+                    if ask == "resolve_return":
+                        self.assertIsNone(second.resolve_return(binding), "nothing had come when it was asked")
+                        self.assertEqual(second.resolve_return(binding), carried[0])
+                    else:
+                        self.refused("RETURN_NOT_DELIVERED", second.take_unrecorded_return, binding, ROOT, BODY)
+                self.assertEqual(self.rows(second, "SELECT * FROM taken_return"), [])
+
+    def test_a_request_keeps_its_record_when_its_clock_asks_for_another_one(self):
+        """The engine asks the clock of the connector in the middle of a request, and refuses a change that comes from there."""
+        profile, inside, now = self.connect(), [], self.clock.now
+        bindings = [self.leaf(attempt=f"attempt-{number}") for number in (1, 2)]
+        for binding in bindings:
+            profile.prove(binding)
+        with patch.object(profile.engine, "evaluate_intent", side_effect=ProcessEnded), self.assertRaises(ProcessEnded):
+            profile.return_result(bindings[1], A, BODY)
+
+        def calls_back():
+            if profile.intent is not None and not inside:
+                inside.append("asked")
+                self.refused_by_ledger(profile, "ENGINE_CALL_NESTED", profile.return_result, bindings[1], A, BODY)
+            return now()
+
+        with patch.object(self.clock, "now", calls_back):
+            self.assertEqual(profile.return_result(bindings[0], A, BODY)["body_sha256"], sha(BODY))
+        self.assertEqual(inside, ["asked"])
+        self.assertEqual(profile.return_result(bindings[1], A, BODY)["body_sha256"], sha(BODY))
+
+    def test_no_connector_stores_an_envelope_while_they_are_held(self):
+        first, second, binding = self.pair(ASSIGN)
+        with first.envelopes_held():
+            with closing(sqlite3.connect(first.index, timeout=0)) as other, \
+                    self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                other.execute("BEGIN IMMEDIATE")
+            self.assertIsNone(second.resolve_return(binding))  # what is stored can be read meanwhile
+        self.assertEqual(second.prove(binding)[1]["status"], "COMMITTED")
+
+    def test_a_report_that_can_still_be_taken_is_not_read_as_silence(self):
+        second, binding = self.stopped_before_its_report(RETURN)
+        self.clock.time -= timedelta(seconds=10)
+        self.refused_by_ledger(second, "EXECUTION_TIME_PRECEDES_PERMIT", second.resolve_return, binding)
+        with patch.object(self.clock, "now", lambda: None):
+            self.refused_by_ledger(second, "CLOCK_VALUE", second.resolve_return, binding)
+        self.clock.time += timedelta(seconds=10)
+        self.assertEqual(second.resolve_return(binding)["body_sha256"], sha(BODY))
+        self.assertEqual(self.reports_refused(second), [])
+
+    def test_two_reports_of_one_envelope_leave_one_execution(self):
+        for action in (ASSIGN, RETURN):
+            with self.subTest(action=action):
+                first, second, binding = self.pair(action)
+                answers = []
+
+                def another():
+                    self.clock.time += timedelta(seconds=1)  # so its report is another request
+                    answers.append(self.asked(second, binding, action))
+
+                with self.before(first.engine, "commit_execution", another):
+                    answers.append(self.carry(first, binding, action))
+                self.assertIsNotNone(answers[0])
+                self.assertEqual(answers[0], answers[1])
+
+    def test_only_the_stored_envelope_of_a_phase_is_reported(self):
+        for column, value, code in (("carrier", b"{}", "COURA_DETAIL_MISMATCH"), ("recipient", actor_id(B), "COURA_DETAIL_MISMATCH"),
+                                    ("receipt", canonical({"status": "QUEUED"}), "NATIVE_DETAIL_RECEIPT_MISMATCH")):
+            with self.subTest(changed=column):
+                second, binding = self.stopped_before_its_report(ASSIGN)
+                self.rows(second, f"UPDATE delivery SET {column} = ?", value)
+                self.refused(code, second.reconcile, binding)
+                self.refused_by_ledger(second, "EXECUTION_UNKNOWN", second.engine.architect_execution,
+                                       self.permit(second, binding), lineage_profile.ARCHITECT)
+
     def test_two_results_for_one_attempt_leave_the_first(self):
         first, second, binding = self.pair(RETURN)
         with self.before(first, "_prepare", lambda: second.return_result(binding, A, b"another result")):
@@ -1112,6 +1332,27 @@ class SharedFolderTests(ProfileCase):
                 self.assertEqual((len(first.transport.sent), len(second.transport.sent)), (1, 1))
                 self.assertEqual(self.rows(first, "SELECT record FROM phase WHERE attempt = 'attempt-1'"), [(saved,)])
 
+    def test_a_request_that_was_allowed_is_sent_only_while_its_permit_lives(self):
+        for action in (ASSIGN, RETURN):
+            for seconds in (299, 300):
+                with self.subTest(action=action, seconds=seconds):
+                    first, second, binding = self.pair(action)
+                    decide = first.engine.evaluate_intent
+
+                    def end(*args):
+                        decide(*args)
+                        raise ProcessEnded
+
+                    with patch.object(first.engine, "evaluate_intent", side_effect=end), self.assertRaises(ProcessEnded):
+                        self.carry(first, binding, action)
+                    self.clock.time += timedelta(seconds=seconds)
+                    if seconds == 299:
+                        self.assertIsNotNone(self.carry(second, binding, action))
+                    else:
+                        for _ in range(2):
+                            self.refused_by_ledger(second, "PERMIT_EXPIRED", self.carry, second, binding, action)
+                    self.assertEqual(len(second.transport.sent), seconds == 299)
+
     def test_a_refusal_of_the_ledger_about_a_saved_phase_reaches_the_caller(self):
         profile, binding = self.connect(), self.leaf()
         self.saved_without_permit(profile, binding)
@@ -1124,6 +1365,104 @@ class SharedFolderTests(ProfileCase):
         proof = profile.prove(binding)
         self.clock.time = datetime(2027, 1, 2, tzinfo=timezone.utc)
         self.assertEqual(profile.prove(binding), proof)
+
+
+class JournalTests(ProfileCase):
+    """The profile beside the journal whose attempts it carries."""
+
+    def connected(self, app):
+        profile = self.connect(read_grants=app.dispatch_grants, read_activation=app.activation, read_authority=app.transport_authority)
+        app.bind_return_reader(profile.resolve_return, profile.envelopes_held)
+        return profile
+
+    def begun(self):
+        """A journal with a connector, and a step for worker A."""
+        app = Lineage(self.folder / "lineage.sqlite")
+        self.addCleanup(app.db.close)
+        root = app.root(ROOT, "coordinate", b"", ("A",), 1)
+        return app, self.connected(app), app.delegate(root, ROOT, "A", A, "work", BODY)
+
+    @contextmanager
+    def meanwhile(self, profile, act):
+        """Another process does this while the address of the next envelope stands between its last question and the store.
+        What it gets is in the list that this gives."""
+        answers, moment, ask = [], threading.Event(), profile.read_authority
+
+        def another_process():
+            try:
+                with Lineage(self.folder / "lineage.sqlite") as peer:
+                    connector = self.connected(peer)
+
+                    def hold():
+                        moment.set()  # from here on it waits for the address
+                        return connector.envelopes_held()
+
+                    peer.bind_return_reader(connector.resolve_return, hold)
+                    try:
+                        answers.append(act(peer))
+                    except Rejected as refusal:
+                        answers.append(str(refusal))
+            finally:
+                moment.set()
+
+        process = threading.Thread(target=another_process)
+
+        def asked(binding, action):
+            profile.read_authority = ask
+            answer = ask(binding, action)
+            process.start()
+            moment.wait()
+            return answer
+
+        with self.before(profile.transport, "send_data", lambda: setattr(profile, "read_authority", asked)):
+            yield answers
+        process.join()
+
+    def test_a_return_is_stored_before_a_successor_starts_or_not_at_all(self):
+        app, profile, step = self.begun()
+        first = app.dispatch(step, ROOT, profile.prover)
+        app.abandon_attempt(first, ROOT)
+        with self.meanwhile(profile, lambda journal: journal.retry(step, ROOT, lambda _binding: None, after_attempt=first)) as answers:
+            profile.return_result(app.attempt_binding(first), A, BODY)
+        self.assertEqual(answers, ["RETURN_UNREAD"], "A_RETURN_IS_SEEN_BY_THE_START_BESIDE_IT")
+        self.assertEqual(app.accept(first, ROOT, app.recover_return(first)["artifact_id"])["status"], "ACCEPTED")
+
+    def test_an_assignment_is_given_up_before_its_envelope_is_stored_or_after_that(self):
+        app, profile, step = self.begun()
+
+        def give_up(journal):
+            attempt = journal.abandon_attempt(journal.branch(step)["active_attempt"]["id"], ROOT)
+            return self.rows(profile, "SELECT count(*) FROM delivery WHERE attempt = ?", attempt)
+
+        with self.meanwhile(profile, give_up) as answers:
+            app.dispatch(step, ROOT, profile.prover)
+        self.assertEqual(answers, [[(1,)]], "NO_ASSIGNMENT_IS_STORED_AFTER_IT_WAS_GIVEN_UP")
+
+    def test_a_return_that_the_ledger_records_no_more_is_taken_before_a_successor_starts(self):
+        app, profile, step = self.begun()
+        first = app.dispatch(step, ROOT, profile.prover)
+        binding = app.attempt_binding(first)
+        with patch.object(profile.engine, "commit_execution", side_effect=ProcessEnded), self.assertRaises(ProcessEnded):
+            profile.return_result(binding, A, BODY)
+        self.clock.time += timedelta(seconds=300)
+        app.abandon_attempt(first, ROOT)
+
+        def start():
+            return app.retry(step, ROOT, profile.prover, after_attempt=first, actor=B)
+
+        def held_up():
+            for call in (start, lambda: app.recover_return(first)):
+                with self.assertRaises(Rejected) as raised:
+                    call()
+                self.assertEqual((str(raised.exception), str(raised.exception.__cause__)), ("RETURN_UNCONFIRMED", "RETURN_UNRECORDED"))
+
+        held_up()
+        done = profile.take_unrecorded_return(binding, ROOT)
+        held_up()  # its issuer can have stopped before it stored them
+        profile.take_unrecorded_return(binding, ROOT, kept=done)
+        second = start()
+        proof = profile.return_result(app.attempt_binding(second), B, done)
+        self.assertEqual(app.accept(second, ROOT, app.save_result(second, B, done, return_proof=proof))["status"], "ACCEPTED")
 
 
 def main():

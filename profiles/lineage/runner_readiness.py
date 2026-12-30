@@ -6,7 +6,7 @@ identity and revision from the authenticated runner serving the request.
 import hashlib
 import re
 
-from lineage import Rejected, fingerprint
+from lineage import Rejected, _kept, fingerprint
 
 
 def readiness_request(binding, nonce):
@@ -25,6 +25,8 @@ def confirm_runner(binding, nonce, observe):
     receipt = observe(digest)
     if receipt is None:
         return None
+    kept = _kept(receipt)
+    receipt = kept and kept[0]
     selection = binding["activation"]
     if (not isinstance(receipt, dict) or not isinstance(receipt.get("call_id"), str)
             or not receipt["call_id"].strip() or receipt.get("input_sha256") != digest

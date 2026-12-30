@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -469,6 +470,8 @@ LICENCE_KINDS = {
 # The licences of LICENSE in the order of its lists. The last two permit no commercial use.
 LICENCES = ("CC-BY-4.0", "MIT", "PolyForm-Noncommercial-1.0.0", "CC-BY-NC-4.0")
 NONCOMMERCIAL = "profiles/weights-propose/"
+# The software of that profile is under the first of the two, and the rest of it under the second.
+SOFTWARE = LICENCE_KINDS["code"] + LICENCE_KINDS["package metadata"]
 
 
 def licence_list_mismatches(root: Path = ROOT) -> list[str]:
@@ -476,8 +479,9 @@ def licence_list_mismatches(root: Path = ROOT) -> list[str]:
 
     A list names a file by its path, by a directory that holds it, or by its kind under such a
     directory, and it may hold no words that name none in these ways. A Markdown document at the
-    root stands in the first list, that of the documentation. What the noncommercial profile
-    holds stands in one of the last two, and nothing else does.
+    root stands in the first list, that of the documentation. The software of the noncommercial
+    profile stands in the third list, the rest of that profile in the fourth, and nothing else
+    stands in either.
     LICENSE states the terms and stands in no list. Its sentences outside the lists are not read.
     """
     terms = (root / "LICENSE").read_text(encoding="utf-8")
@@ -523,11 +527,14 @@ def licence_list_mismatches(root: Path = ROOT) -> list[str]:
         elif path.startswith(NONCOMMERCIAL) != any(named[2:]):
             holder = "the noncommercial profile" if path.startswith(NONCOMMERCIAL) else "the Ledger"
             problems.append(f"{path}: a file of {holder} under {LICENCES[named.index(True)]}")
+        elif any(named[2:]) and named[2] != path.endswith(SOFTWARE):
+            problems.append(f"{path}: {LICENCES[named.index(True)]} is not the licence of this kind of file")
     return problems
 
 
 def citation_metadata_mismatches() -> list[str]:
-    """Check the package's citation name and that it refers to LICENSE of its own version.
+    """Check the package's citation name, that it refers to LICENSE of its own version, and that
+    it names no other work to cite in the place of the package.
 
     This is a package metadata contract, not a complete CFF schema validator.
     In CFF 1.2.0 a list of SPDX identifiers offers a choice between them, while here each
@@ -547,6 +554,27 @@ def citation_metadata_mismatches() -> list[str]:
     terms = f"https://github.com/petronushowcore-mx/NC25OL/blob/v{citation.get('version')}/LICENSE"
     if "license" in citation or citation.get("license-url") != terms:
         problems.append("citation must refer to LICENSE of its version and name no licence for the whole package")
+    if "preferred-citation" in citation:
+        problems.append("citation must not name another work to cite in the place of the package")
+    return problems
+
+
+def sum_list_mismatches(digests: dict[str, str], root: Path = ROOT) -> list[str]:
+    """Where a SHA256SUMS of the package differs from the manifest, whose digests are given in lower case.
+
+    Such a list names each file beside and below it once, itself left out.
+    """
+    problems = []
+    for sums in (path for path in digests if path.rpartition("/")[2] == "SHA256SUMS"):
+        folder = sums.removesuffix("SHA256SUMS")
+        try:
+            rows = [row.partition("  ") for row in (root / sums).read_text(encoding="utf-8").splitlines()]
+        except (OSError, UnicodeError):
+            problems.append(f"{sums}: it cannot be read")
+            continue
+        listed = Counter((name, digest) for digest, _, name in rows)
+        shipped = Counter((path.removeprefix(folder), digest) for path, digest in digests.items() if path.startswith(folder) and path != sums)
+        problems += [f"{sums}: {name}" for name in sorted({name for name, _ in (listed - shipped) + (shipped - listed)})]
     return problems
 
 
@@ -1238,7 +1266,8 @@ def _run_checks(
             or file_sha256(package_path).upper() != entry["sha256"]
         ):
             package_hash_failures.append(entry["path"])
-    checks.require(not package_hash_failures, "package_manifest_hashes")
+    package_hash_failures += sum_list_mismatches({entry["path"]: entry["sha256"].lower() for entry in package_entries})
+    checks.require(not package_hash_failures, "package_manifest_hashes", ", ".join(package_hash_failures))
     safety_source = (ROOT / "tests" / "test_safety_mutations.py").read_text(encoding="utf-8")
     conformance_source = (ROOT / "tests" / "test_contract_conformance.py").read_text(encoding="utf-8")
     checks.require(

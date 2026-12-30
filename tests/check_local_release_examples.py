@@ -28,6 +28,8 @@ MUTATION_SCRIPTS = (
     "local_release/mutate_quickstart.py",
     "wire_transfer/mutate_wire.py",
 )
+# The suites main() runs, by the name of the check, each a directory under examples/.
+SUITES = {"unittest": "local_release", "task_handoff_tests": "task_handoff", "wire_transfer_tests": "wire_transfer"}
 # The checks main() runs, in order. EXAMPLE_CHECKS counts the ones that completed against this list.
 EXAMPLE_CHECKS = ("unittest", "quickstart", *MUTATION_SCRIPTS,
                   "task_handoff_tests", "task_handoff_quickstart", "task_handoff_mutations", "wire_transfer_tests")
@@ -234,7 +236,8 @@ def run_suite(directory, receipt):
     return 0 if result.wasSuccessful() else 1
 
 
-def check_suite(name, directory, failure_marker):
+def check_suite(name, failure_marker):
+    directory = ROOT / "examples" / SUITES[name]
     expected = defined_test_ids(directory)
     with tempfile.TemporaryDirectory(prefix="nc25-suite-") as scratch:
         receipt = Path(scratch, "successes.json")
@@ -244,7 +247,7 @@ def check_suite(name, directory, failure_marker):
 
 
 def main():
-    check_suite("unittest", EXAMPLES, "EXAMPLE_UNITTEST_INCOMPLETE")
+    check_suite("unittest", "EXAMPLE_UNITTEST_INCOMPLETE")
 
     transcript = run("quickstart", EXAMPLES / "quickstart.py").stdout
     if transcript != (EXAMPLES / "quickstart-expected.txt").read_text(encoding="utf-8"):
@@ -258,7 +261,7 @@ def main():
             run(name, ROOT / "examples" / name, "--scratch", scratch)
 
     handoff = ROOT / "examples" / "task_handoff"
-    check_suite("task_handoff_tests", handoff, "TASK_HANDOFF_UNITTEST_INCOMPLETE")
+    check_suite("task_handoff_tests", "TASK_HANDOFF_UNITTEST_INCOMPLETE")
     run("task_handoff_quickstart", handoff / "quickstart.py")
     mutations = run("task_handoff_mutations", ROOT / HANDOFF_MUTATION_DRIVER, "--scratch", temporary_root)
     if not mutations_complete(mutations.stdout):
@@ -268,7 +271,7 @@ def main():
                "stdout_text_sha256": hashlib.sha256(mutations.stdout.encode("utf-8")).hexdigest()}
     print(HANDOFF_RECEIPT + json.dumps(receipt, ensure_ascii=True, separators=(",", ":")), flush=True)
 
-    check_suite("wire_transfer_tests", ROOT / "examples" / "wire_transfer", "WIRE_TRANSFER_UNITTEST_INCOMPLETE")
+    check_suite("wire_transfer_tests", "WIRE_TRANSFER_UNITTEST_INCOMPLETE")
 
     # A check that main() no longer runs, or runs out of order, is a failure, not a smaller total.
     if tuple(COMPLETED) != EXAMPLE_CHECKS:

@@ -4,7 +4,7 @@ import ast
 import base64
 import collections.abc
 from contextlib import closing, contextmanager, redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone, tzinfo
 import copy
 import hashlib
 import inspect
@@ -21,6 +21,7 @@ import threading
 import traceback
 import unittest
 from unittest.mock import patch
+import weakref
 import zipfile
 from pathlib import Path
 
@@ -77,6 +78,57 @@ from verify_package import (  # noqa: E402
 from run_acceptance import ACCEPTANCE_RUN_FLAG, REBIND_MARKER  # noqa: E402
 from build_review_bundle import BASELINE_FORMAT, build_artifact  # noqa: E402
 from spec_counts import sole_assignment, spec_docx_name  # noqa: E402
+
+
+class NoOffset(tzinfo):
+    """A zone that names no offset. A time in it is as bare as one without a zone."""
+
+    def utcoffset(self, _when: datetime | None) -> None:
+        return None
+
+
+class NoOffsetNow(datetime):
+    """A time that has a zone and names no offset, such as the sample of a clock that has lost its source."""
+
+    def utcoffset(self) -> None:
+        return None
+
+
+class OwnOffset(datetime):
+    """A time that names an offset of its own. Without a zone the library reads it as the local time of this computer."""
+
+    def utcoffset(self) -> timedelta:
+        return timedelta(0)
+
+
+class OwnText(datetime):
+    """A time that writes itself in a way of its own, as the times of some libraries do that count nanoseconds."""
+
+    def isoformat(self, *_words: object) -> str:
+        return "2026-08-01 10:00:00.000000001+00:00"
+
+
+class FadingOffset(tzinfo):
+    """A zone that names its offset a number of times and then none, like one that has lost its source. No computer has this offset."""
+
+    def __init__(self, times: int) -> None:
+        self.left = times
+
+    def utcoffset(self, _when: datetime | None) -> timedelta | None:
+        self.left -= 1
+        return timedelta(hours=5, minutes=17) if self.left >= 0 else None
+
+
+class OddOffset(tzinfo):
+    """A zone that answers with something that is no offset, or with an error of its own."""
+
+    def __init__(self, answer: object) -> None:
+        self.answer = answer
+
+    def utcoffset(self, _when: datetime | None) -> object:
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
 
 
 class RaisingAppendList(list):
@@ -1438,19 +1490,23 @@ class ContractRegressions(unittest.TestCase):
                     operation()
                 self.assertEqual(engine._snapshot_state(), before)
 
-        for value in (None, 0, True, "2026-08-01T10:00:00Z"):
-            with self.subTest(lifecycle="CLOCK_VALUE", value=value):
+        edge = datetime.min.replace(tzinfo=timezone(timedelta(hours=1)))
+        gone = weakref.proxy(type("Sample", (), {})())  # even the question about its kind fails
+        for value in (None, 0, True, "2026-08-01T10:00:00Z", start.time(), gone, edge, *(start.replace(tzinfo=OddOffset(offset)) for offset in (
+                60, timedelta(days=2), KeyError("no table of zones")))):
+            with self.subTest(lifecycle="CLOCK_VALUE", value=str(type(value))):
                 clock.value = value
                 before = engine._snapshot_state()
                 with self.assertRaisesRegex(ContractViolation, "^CLOCK_VALUE(:|$)"):
                     activate(engine)
                 self.assertEqual(engine._snapshot_state(), before)
-        clock.value = start.replace(tzinfo=None)
-        with self.subTest(lifecycle="TIMEZONE_REQUIRED"):
-            before = engine._snapshot_state()
-            with self.assertRaisesRegex(ContractViolation, "^TIMEZONE_REQUIRED(:|$)"):
-                activate(engine)
-            self.assertEqual(engine._snapshot_state(), before)
+        for zone in (None, NoOffset()):
+            with self.subTest(lifecycle="TIMEZONE_REQUIRED", zone=type(zone).__name__):
+                clock.value = start.replace(tzinfo=zone)
+                before = engine._snapshot_state()
+                with self.assertRaisesRegex(ContractViolation, "^TIMEZONE_REQUIRED(:|$)"):
+                    activate(engine)
+                self.assertEqual(engine._snapshot_state(), before)
 
         for value in (start - timedelta(microseconds=1), end, end + timedelta(microseconds=1)):
             with self.subTest(lifecycle="activation-window", value=value):
@@ -1972,7 +2028,11 @@ class ContractRegressions(unittest.TestCase):
             # the other commit as its Spectrum revision.
             other_run = result_json_bytes.replace(commit, other)
             self.assertEqual(json.loads(other_run)["source"]["revisions"]["spectrum"], other.decode())
+            # A sum list that a change of its profile left behind reddens package_manifest_hashes and nothing else.
+            sums_path = package / "profiles" / "lineage" / "SHA256SUMS"
+            sums_bytes = sums_path.read_bytes()
             for label, path, original, planted in (
+                ("a sum list with another digest", sums_path, sums_bytes, b"%064d" % 0 + sums_bytes[64:]),
                 ("CHANGELOG on another Spectrum minor line", changelog_path, changelog_bytes,
                  wrong_minor),
                 ("RESULT.md table on the previous release", result_md_path, result_md_bytes,
@@ -1995,11 +2055,11 @@ class ContractRegressions(unittest.TestCase):
                 self._rebind_acceptance_report(package)
                 with self.subTest(pair=label):
                     paired, pair_verdicts = self._package_verdicts(package)
-                    self.assertNotEqual(paired.returncode, 0, "a broken Spectrum pair must fail the run")
+                    self.assertNotEqual(paired.returncode, 0, "a broken Spectrum pair or sum list must fail the run")
                     self.assertEqual(set(pair_verdicts), set(declared))
                     self.assertEqual(
                         {name for name, kind in pair_verdicts.items() if kind != "PASS"},
-                        {"package_version_consistency"},
+                        {"package_manifest_hashes" if path == sums_path else "package_version_consistency"},
                     )
                 path.write_bytes(original)
             rebuilt = subprocess.run(
@@ -8083,13 +8143,14 @@ class ContractRegressions(unittest.TestCase):
         good = {
             "cff-version": "1.2.0",
             "title": "NC25OL - Navigational Cybernetics 2.5 Open Ledger",
-            "version": "01.13.03",
-            "license-url": "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.03/LICENSE",
+            "version": "01.13.04",
+            "license-url": "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.04/LICENSE",
         }
         cases = {
             "a choice of licences": {**good, "license": ["MIT", "CC-BY-4.0"]},
             "one licence for all": {**good, "license": "MIT"},
-            "the terms of another version": {**good, "version": "01.13.04"},
+            "the terms of another version": {**good, "version": "01.13.05"},
+            "another work to cite": {**good, "preferred-citation": {"type": "article", "title": good["title"]}},
             "wrong name": {**good, "title": "NC2.5 Universal Connection Ledger"},
             "missing terms": {key: value for key, value in good.items() if key != "license-url"},
         }
@@ -14454,6 +14515,11 @@ class ContractRegressions(unittest.TestCase):
                        f"{profile}w/model.safetensors: a file of the noncommercial profile under MIT"]))
         given.append(("a directory of the Ledger beside the model", documents, code.replace("tools/, ", ""), bound[0] + ", tools/",
                       bound[1], shipped, ["tools/deep/build.py: a file of the Ledger under PolyForm-Noncommercial-1.0.0"]))
+        given.append(("the two lists of the profile the other way round", documents, code, *reversed(bound), shipped,
+                      [f"{profile}README.md: PolyForm-Noncommercial-1.0.0 is not the licence of this kind of file",
+                       f"{profile}propose.py: CC-BY-NC-4.0 is not the licence of this kind of file",
+                       *(f"{profile}w/{name}: PolyForm-Noncommercial-1.0.0 is not the licence of this kind of file"
+                         for name in ("config.json", "model.safetensors"))]))
         given.append(("a fifth grant that is no list", documents, code, bound[0],
                       f"{bound[1]}.\n\n   SPDX-License-Identifier: MIT\n   Applies to: model weights under {profile}", shipped,
                       ["LICENSE names a licence outside its four lists"]))
@@ -14470,6 +14536,78 @@ class ContractRegressions(unittest.TestCase):
                     json.dumps({"files": [{"path": path} for path in files]}), encoding="utf-8")
                 self.assertEqual(licence_list_mismatches(folder), expected, f"LICENCE_LISTS[{label}]")
         self.assertEqual(licence_list_mismatches(ROOT), [], "LICENCE_LISTS_OF_THIS_PACKAGE")
+
+    def test_every_shipped_check_is_started_by_acceptance_or_by_the_workflow(self) -> None:
+        # A check that ships and that nothing starts certifies nothing, and no run says so.
+        import yaml
+        import check_local_release_examples as examples
+        import run_acceptance
+
+        started = {path for _, path, *_ in (*run_acceptance.STEPS, run_acceptance.EXAMPLE_STEP)}
+        started |= {examples.HANDOFF_MUTATION_DRIVER, *(f"examples/{name}" for name in examples.MUTATION_SCRIPTS)}
+        suites = {f"examples/{folder}" for folder in examples.SUITES.values()}
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+        for step in (step for job in workflow["jobs"].values() for step in job["steps"]):
+            folder = step.get("working-directory", ".")
+            for words in map(str.split, step.get("run", "").splitlines()):
+                if words[:1] != ["python"]:
+                    continue  # a line that only names a check does not start it
+                program = [word for word in words[1:] if word != "-B"]
+                if program[:3] == ["-m", "unittest", "discover"]:
+                    suites.add(words[words.index("-s") + 1])
+                elif program[:2] == ["-m", "unittest"]:
+                    started |= {Path(folder, f"{word}.py").as_posix() for word in program[2:]}
+                else:
+                    started.add(Path(folder, program[0]).as_posix())  # and what it is handed starts nothing
+        manifest = json.loads((ROOT / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8"))
+        checks = [Path(item["path"]) for item in manifest["files"]
+                  if re.fullmatch(r"(?:test|mutate|check)_\w+\.\w+", Path(item["path"]).name)]
+        idle = [path.as_posix() for path in checks if path.as_posix() not in started
+                and not (path.match("test_*.py") and path.parent.as_posix() in suites)]
+        # This one needs Node and a checkout of the OTCS candidate, which does not ship. The example's README gives the command.
+        self.assertEqual(idle, ["examples/local_release/test_export_preview.mjs"], "EVERY_SHIPPED_CHECK_IS_STARTED")
+
+    def test_a_driver_reads_what_a_failed_child_says_in_any_system_language(self) -> None:
+        # On Windows a child whose output is redirected prints in the code page of the system, so the
+        # words of a system error are no UTF-8 there. A driver that reads them strictly ends with an
+        # error of its own where the planted defect had been noticed.
+        def strict(source: str) -> list[int]:
+            return [call.lineno for call in ast.walk(ast.parse(source))
+                    if isinstance(call, ast.Call) and getattr(call.func, "attr", "") in ("run", "Popen")
+                    and (words := {word.arg for word in call.keywords}) >= {"encoding"} and "errors" not in words
+                    and not {"-X", "utf8"} <= {leaf.value for leaf in ast.walk(call.args[0]) if isinstance(leaf, ast.Constant)}]
+
+        for label, call, expected in (
+                ("strict", "subprocess.run([python, '-B'], encoding='utf-8')", [1]),
+                ("replaced", "subprocess.run([python, '-B'], encoding='utf-8', errors='replace')", []),
+                ("a child in UTF-8 mode", "subprocess.run([python, '-X', 'utf8'], encoding='utf-8')", []),
+                ("one code page on both sides", "subprocess.run([python, '-B'], text=True)", [])):
+            self.assertEqual(strict(call), expected, f"STRICT_READER[{label}]")
+        places = [sorted(ROOT.glob(place)) for place in ("examples/*/mutate_*.py", "profiles/*/mutate_*.py", "tests/*mutat*.py")]
+        self.assertNotIn([], places)
+        self.assertEqual({path.relative_to(ROOT).as_posix(): lines for path in sum(places, [])
+                          if (lines := strict(path.read_text(encoding="utf-8")))}, {}, "DRIVERS_READ_ANY_CHILD")
+
+    def test_a_sum_list_inside_the_package_follows_its_manifest(self) -> None:
+        from verify_package import sum_list_mismatches
+
+        honest = {"one/a.py": "a" * 64, "one/deep/b.json": "b" * 64, "one/SHA256SUMS": "c" * 64, "other.md": "d" * 64}
+        rows = f"{'a' * 64}  a.py\n{'b' * 64}  deep/b.json\n"
+        cases = (
+            ("the honest digests", honest, rows, []),
+            ("a changed file", {**honest, "one/a.py": "0" * 64}, rows, ["one/SHA256SUMS: a.py"]),
+            ("a file the sums leave out", {**honest, "one/new.py": "0" * 64}, rows, ["one/SHA256SUMS: new.py"]),
+            ("a file that no longer ships", honest, f"{rows}{'0' * 64}  gone.py\n", ["one/SHA256SUMS: gone.py"]),
+            ("a row of one word", honest, f"{rows}word\n", ["one/SHA256SUMS: "]),
+            ("an old row before the new one", honest, f"{'0' * 64}  a.py\n{rows}", ["one/SHA256SUMS: a.py"]),
+            ("a row that stands twice", honest, f"{rows}{'a' * 64}  a.py\n", ["one/SHA256SUMS: a.py"]),
+            ("a list that is no text", honest, "\udcff", ["one/SHA256SUMS: it cannot be read"]),
+        )
+        for label, digests, listed, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                (Path(temporary) / "one").mkdir()
+                (Path(temporary) / "one" / "SHA256SUMS").write_text(listed, encoding="utf-8", errors="surrogateescape")
+                self.assertEqual(sum_list_mismatches(digests, Path(temporary)), expected, f"SUM_LIST[{label}]")
 
     def test_a_file_two_modules_pin_makes_the_lineage_pins_disagree(self) -> None:
         # The loader of the profile reads the digest of each module. A map of files keeps one of two,
@@ -14772,9 +14910,20 @@ class ContractRegressions(unittest.TestCase):
             event_signers=[HmacDetachedSigner(b"synthetic-first-event-key", "first-key"), following],
             runtime_mode="demonstration")
         engine.activate(fixture.fx.approval_owner, "evidence://synthetic/approval", actor_scope=ROLE_GOVERNANCE)
-        following.sign = lambda _message: None
-        self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
-                         "EVENT_SIGNER_POSSESSION")
+        class Unreadable(collections.abc.Mapping):
+            def __len__(self):
+                return 1
+
+            def __iter__(self):
+                return iter(["version"])
+
+            def __getitem__(self, key):
+                raise KeyError(key)
+
+        for answer in (None, Unreadable()):
+            following.sign = lambda _message: answer
+            self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
+                             "EVENT_SIGNER_POSSESSION", type(answer).__name__)
         following.key_id = None
         self.assertEqual(self.refusal_code(lambda: engine.rotate_event_signer(actor_scope=ROLE_GOVERNANCE)),
                          "EVENT_SIGNER_HISTORY")
@@ -14835,9 +14984,23 @@ class ContractRegressions(unittest.TestCase):
 
     def test_a_time_needs_its_zone_and_either_letter_names_utc(self) -> None:
         import nc25_universal_ledger as ledger
-        naive = datetime(2026, 8, 1, 10, 0)
-        self.assertEqual(self.refusal_code(lambda: ledger.utc_text(naive)), "TIMEZONE_REQUIRED")
-        self.assertEqual(self.refusal_code(lambda: ledger.FixedClock(naive)), "TIMEZONE_REQUIRED")
+        for kind, zone in ((datetime, None), (datetime, NoOffset()), (NoOffsetNow, timezone.utc), (OwnOffset, None)):
+            naive = kind(2026, 8, 1, 10, 0, tzinfo=zone)
+            for reads in (ledger.utc_text, ledger.FixedClock):
+                with self.subTest(kind=kind.__name__, zone=type(zone).__name__, reads=reads.__name__):
+                    self.assertEqual(self.refusal_code(lambda: reads(naive)), "TIMEZONE_REQUIRED", f"{reads.__name__}[{kind.__name__}]")
+                    self.assertEqual(self.refusal_code(lambda: reads("2026-08-01T10:00:00Z")), "CLOCK_VALUE", reads.__name__)
+        for times in range(4):  # the zone may fall silent at any question, and the time of this computer is never the answer
+            faded = datetime(2026, 8, 1, 15, 17, tzinfo=FadingOffset(times))
+            try:
+                said = ledger.utc_text(faded)
+            except ledger.ContractViolation as exc:
+                said = exc.code
+            self.assertEqual(said, "2026-08-01T10:00:00Z" if times > 1 else "TIMEZONE_REQUIRED", f"FADES[{times}]")
+        told = OwnOffset(2026, 8, 1, 15, 17, tzinfo=timezone(timedelta(hours=5, minutes=17)))
+        self.assertEqual(ledger.utc_text(told), "2026-08-01T10:00:00Z", "ZONE_COUNTS")
+        own = OwnText(2026, 8, 1, 10, tzinfo=timezone.utc)
+        self.assertEqual((ledger.utc_text(own), type(ledger.FixedClock(own).now())), ("2026-08-01T10:00:00Z", datetime), "PLAIN_TIME")
         expected = ledger.parse_utc("2026-08-01T10:00:00Z")
         # In the place of the T a z only separates the date from the time, and 01.13.02 read it so.
         for text in ("2026-08-01T10:00:00z", "2026-08-01t10:00:00z", "2026-08-01T12:00:00+02:00",
@@ -15207,6 +15370,21 @@ class ContractRegressions(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityViolation, "^PERMIT_HASH_FAILURE(:|$)"):
             engine.evaluate_intent(intent, fixture.evidence, actor_scope=ROLE_OPERATOR)
 
+    def test_a_replay_that_outlasts_its_permit_does_not_answer_with_it(self) -> None:
+        # The check of the signature can wait for a service, and the permit can end meanwhile.
+        fixture = self.fixture()
+        engine, intent, _grant = fixture.engine()
+        result, verified = self.allow_permit(fixture, engine, intent), engine._verify_permit_signature
+        for seconds, code in ((0, None), (3600, "PERMIT_EXPIRED")):
+            def slowly(record):
+                verified(record)
+                fixture.clock.advance(seconds=seconds)
+
+            with self.subTest(seconds=seconds), patch.object(engine, "_verify_permit_signature", slowly):
+                self.assertEqual(self.refusal_code(lambda: engine.evaluate_intent(
+                    intent, fixture.evidence, actor_scope=ROLE_OPERATOR)), code)
+        self.assertEqual(engine.permits[result["permit_hash"]].invalidated_reason, "PERMIT_EXPIRED")
+
     def test_a_retry_before_a_send_names_what_ended_the_permit(self) -> None:
         fixture = self.fixture()
         engine, intent, _grant = fixture.engine()
@@ -15262,6 +15440,20 @@ class ContractRegressions(unittest.TestCase):
                     self.assertIn("C" * 64, lineage._memory["second-connector"][0], "STORED_HEAD_HAS_ONE_SPELLING")
                     lineage.close("second-connector", "c" * 64, "d" * 64, 100)
                     self.assertIn("D" * 64, lineage._memory["second-connector"][0], "STORED_SUCCESSOR_HAS_ONE_SPELLING")
+
+    def test_a_key_retired_already_is_not_written_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "lineage.sqlite"
+            lineage = DeclarationLineage(b"synthetic-lineage-key", path=path)
+            lineage.admit("synthetic-connector", "A" * 64, 0, 2, None, 100)
+            lineage.retire_event_key("synthetic-connector", "first")
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("CREATE TRIGGER held BEFORE UPDATE ON declaration_lineage "
+                                   "BEGIN SELECT RAISE(ABORT, 'written'); END")
+            lineage.retire_event_key("synthetic-connector", "first")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "written"):
+                lineage.retire_event_key("synthetic-connector", "second")
+            self.assertEqual(lineage.retired_event_key_ids("synthetic-connector"), {"first"})
 
     def test_a_lineage_record_is_held_to_its_form_behind_the_mac(self) -> None:
         import nc25_universal_ledger as ledger

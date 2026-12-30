@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import UserString
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -24,11 +25,14 @@ from nc25_universal_ledger import FixedClock  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
 FIXTURE = json.loads((HERE / "paper-fixture.json").read_text(encoding="utf-8"))
+# The words of the training, written out again, so that a change of the profile's own list is noticed here.
+GOALS = ("audit", "build", "check", "draft", "index", "merge", "parse", "probe", "read", "scan", "sort")
 CONNECTION = json.loads((HERE / "reference-connection.json").read_text(encoding="utf-8"))
 SCOPE = CONNECTION["declaration"]["instance_scope"]
 ACTIONS = [a for a in SCOPE["action_ids"] if a in CONNECTION["grant"]["permitted_action_ids"]]
 SLOTS = SCOPE["scope_constraints"]["to_slot"]
 VIEW = {"part": "mech", "goal": "index", "parts_left": 2, "last": "opened"}
+DONE = dict(VIEW, part="none", parts_left=0)
 
 
 def opening(task_id, horizon=8):
@@ -88,6 +92,38 @@ class PaperChoices(unittest.TestCase):
                 with self.subTest(model=name, row=row["id"]):
                     self.assertEqual(proposer(json.loads(row["instruction"]), pairs(row)), row["paper"][name])
 
+    def test_the_facts_allow_what_the_work_recorded_and_nothing_beside_the_table(self):
+        """The table holds, for a holder and a part, every step that a task with room for a child allows.
+
+        The facts allow the escalations of the root too, and its menu names one only where somebody is above it.
+        """
+        up = ("TASK_ESCALATE", "above")
+        table = {("root", "decide"): [("WORK", "root")], ("root", "judge"): [up, ("TASK_DELEGATE", "coordinator")],
+                 ("root", "mech"): [up, ("TASK_DELEGATE", "coordinator"), ("TASK_DELEGATE", "executor")],
+                 ("coordinator", "decide"): [up], ("coordinator", "judge"): [("WORK", "coordinator")],
+                 ("coordinator", "mech"): [("WORK", "coordinator"), ("TASK_DELEGATE", "executor")],
+                 ("executor", "decide"): [up], ("executor", "judge"): [up], ("executor", "mech"): [("WORK", "executor")],
+                 **{(holder, "none"): [("RESULT_RETURN", "above")] for holder in SLOTS}}
+        for holder in SLOTS:
+            for part in W.PARTS:
+                for remaining in (2, 3, 24):
+                    allowed = [step for step in table[holder, part] if step[0] != "TASK_DELEGATE" or remaining > 2]
+                    steps = [("RESULT_RETURN", "above"), up, ("WORK", holder)]
+                    steps += [("TASK_DELEGATE", slot) for slot in SLOTS if slot != holder]
+                    with self.subTest(holder=holder, part=part, remaining=remaining):
+                        facts = {"holder": holder, "part": part, "remaining": remaining}
+                        self.assertEqual(sorted(s for s in steps if W.feasible(facts, *s)), sorted(allowed))
+        for holder, recipient in (("root", "auditor"), ("auditor", "executor")):
+            with self.subTest(holder=holder, recipient=recipient):
+                facts = {"holder": holder, "part": "mech", "remaining": 24}
+                self.assertFalse(W.feasible(facts, "TASK_DELEGATE", recipient), "A_SLOT_OF_ANOTHER_NAME")
+        self.assertEqual(len(FIXTURE["rows"]), 48)
+        for row in FIXTURE["rows"]:
+            facts, menu = json.loads(row["instruction"]), pairs(row)
+            with self.subTest(row=row["id"]):
+                self.assertEqual(W.task_facts({k: facts[k] for k in VIEW}), {k: facts[k] for k in VIEW})
+                self.assertTrue(all(W.feasible(facts, *menu[chosen - 1]) for chosen in (row["label"], *row["paper"].values())))
+
     def test_a_tie_goes_to_the_first_item(self):
         proposer = W.ModelProposer()
         for scores, choice in (([9.0, 1.0, 2.0, 2.0], 2), ([9.0, 3.0, 3.0, 3.0], 1), ([9.0, 1.0, 2.0, 3.0], 3)):
@@ -108,8 +144,8 @@ class Proposals(unittest.TestCase):
         self.flow = new_flow(self)
         self.flow.open_task(opening("task-a"))
 
-    def commit(self, action, to, payload=None):
-        out = self.flow.decide("task-a", VIEW, Choose(pair=(action, to)), payload)
+    def commit(self, action, to, payload=None, part="mech"):
+        out = self.flow.decide("task-a", dict(VIEW, part=part), Choose(pair=(action, to)), payload)
         self.assertEqual(out["result"], "COMMITTED")
         return out
 
@@ -166,7 +202,7 @@ class Proposals(unittest.TestCase):
                          held(5, 1, "executor", top, "2026-12-20T11:30:00Z", "2026-12-20T12:30:00Z"))
         self.assertEqual(document("RESULT_RETURN", "root"), record("result_record", "Parts done."))
         self.assertEqual(document("TASK_ESCALATE", "root"), record("escalation_record", "A part is blocked."))
-        self.commit("TASK_ESCALATE", "root")
+        self.commit("TASK_ESCALATE", "root", part="judge")
         self.assertEqual(document("TASK_DELEGATE", "executor"), held(5, 2, "root", None))
         self.commit("TASK_DELEGATE", "executor")
 
@@ -184,6 +220,12 @@ class Proposals(unittest.TestCase):
         self.assertEqual(record["facts"], dict(VIEW, holder="root", delegator="-", depth=0, remaining=8))
         self.assertEqual(len(record["menu"]), len(SLOTS))
 
+    def test_every_outcome_has_the_name_that_the_readme_gives(self):
+        for name in ("NO_PROPOSAL", "PROPOSAL_OUT_OF_MENU", "PROPOSAL_MALFORMED", "PROPOSAL_INFEASIBLE", "TASK_CLOSED", "LOCAL_STEP"):
+            with self.subTest(outcome=name):
+                self.assertEqual(getattr(W, name), name)
+                self.assertIn(f"`{name}`", (HERE / "README.md").read_text(encoding="utf-8"))
+
     def test_values_that_are_not_an_index_are_refused_before_the_ledger(self):
         size = len(self.flow.ledger_menu("task-a"))
         cases = [(0, W.NO_PROPOSAL), (-1, W.PROPOSAL_OUT_OF_MENU), (size + 1, W.PROPOSAL_OUT_OF_MENU),
@@ -197,16 +239,31 @@ class Proposals(unittest.TestCase):
                 self.assertEqual((self.flow.step, self.flow.engine.ledger.head(), self.flow.proposals),
                                  (step, head, {}))
 
+    def test_a_choice_the_facts_do_not_allow_is_refused_before_the_ledger(self):
+        for view, pair in ((VIEW, ("WORK", "root")), (dict(VIEW, part="judge"), ("TASK_DELEGATE", "executor")),
+                           (dict(VIEW, part="decide"), ("TASK_DELEGATE", "coordinator"))):
+            with self.subTest(part=view["part"], pair=pair):
+                step, head = self.flow.step, self.flow.engine.ledger.head()
+                out = self.flow.decide("task-a", view, Choose(pair=pair))
+                self.assertEqual(out, {"result": "PROPOSAL_INFEASIBLE", "action": pair[0], "to": pair[1]})
+                self.assertEqual((self.flow.step, self.flow.engine.ledger.head(), self.flow.proposals), (step, head, {}))
+        self.commit("TASK_DELEGATE", "executor")
+        out = self.flow.decide("task-a", VIEW, Choose(pair=("RESULT_RETURN", "root")))
+        self.assertEqual(out["result"], "PROPOSAL_INFEASIBLE", "A_TASK_WITH_A_PART_LEFT_IS_NOT_CLOSED")
+        self.assertFalse(self.flow.tasks["task-a"]["closed"])
+
     def test_a_view_outside_the_facts_of_a_task_is_refused_by_name(self):
         for changed in ({"part": "other"}, {"last": "other"}, {"goal": 7}, {"goal": ""}, {"goal": "Index"},
-                        {"goal": "a" * 17}, {"parts_left": True}, {"parts_left": "2"}, {"parts_left": -1},
-                        {"parts_left": 65}, {"more": 1}):
+                        {"goal": "trace"}, {"parts_left": True}, {"parts_left": "2"}, {"parts_left": -1},
+                        {"parts_left": 65}, {"more": 1}, {"parts_left": 0}, {"part": "none"},
+                        *({name: UserString(VIEW[name])} for name in ("part", "last", "goal"))):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "^TASK_FACTS$"):
                 W.task_facts(dict(VIEW, **changed))
         for view in (None, sorted(VIEW), {k: VIEW[k] for k in ("part", "goal", "last")}):
             with self.subTest(view=view), self.assertRaisesRegex(ValueError, "^TASK_FACTS$"):
                 W.task_facts(view)
-        for changed in ({"parts_left": 0}, {"parts_left": 64}, {"goal": "a"}, {"goal": "a" * 16}):
+        self.assertEqual(W.GOALS, GOALS, "THE_WORDS_OF_THE_TRAINING")
+        for changed in (DONE, {"parts_left": 64}, *({"goal": word} for word in GOALS)):
             with self.subTest(taken=changed):
                 self.assertEqual(W.task_facts(dict(VIEW, **changed)), dict(VIEW, **changed))
 
@@ -216,7 +273,7 @@ class Proposals(unittest.TestCase):
                 self.flow.decide(task_id, VIEW, Choose(1))
         self.assertEqual(self.flow.decide("task-a", VIEW, Choose(pair=("TASK_DELEGATE", "executor")))["result"],
                          "COMMITTED")
-        self.assertEqual(self.flow.decide("task-a", VIEW, Choose(pair=("RESULT_RETURN", "root")))["result"],
+        self.assertEqual(self.flow.decide("task-a", DONE, Choose(pair=("RESULT_RETURN", "root")))["result"],
                          "COMMITTED")
         self.assertEqual(self.flow.decide("task-a", VIEW, Choose(1)), {"result": W.TASK_CLOSED})
         with self.assertRaisesRegex(ValueError, "^MODEL_NAME$"):
@@ -224,7 +281,7 @@ class Proposals(unittest.TestCase):
 
     def test_work_stays_local_and_the_ledger_is_not_asked(self):
         head = self.flow.engine.ledger.head()
-        out = self.flow.decide("task-a", VIEW, Choose(pair=("WORK", "root")))
+        out = self.flow.decide("task-a", dict(VIEW, part="decide"), Choose(pair=("WORK", "root")))
         self.assertEqual((out["result"], self.flow.engine.ledger.head(), self.flow.step), (W.LOCAL_STEP, head, 0))
 
     def test_a_model_decision_is_committed_with_its_record_as_evidence(self):
@@ -347,6 +404,7 @@ class Resolver(unittest.TestCase):
             ("a pair twice", shown(order=[pair] + self.honest["menu"], proposal=1)),
             ("no choice, with the pair in the last place", shown(order=last, proposal=0)),
             ("a part no task has", shown(facts=dict(facts, part="other"))),
+            ("facts that do not allow the pair", shown(facts=dict(facts, part="decide"))),
             ("a fact more", shown(facts=dict(facts, more=1))),
             ("the digest of another input", dict(self.honest, input_sha256="0" * 64)),
         ):
@@ -390,7 +448,13 @@ def admissible(flow, task_id, action, to):
 
 class Adversaries(unittest.TestCase):
     """The model replaced by a random and by a hostile proposer that claims the pinned identity: the Ledger never
-    commits a handoff the oracle calls inadmissible, and both proposers do meet refusals and commits."""
+    commits a handoff the oracle calls inadmissible, and both proposers do meet refusals and commits. What the facts
+    allow is not asked in these two runs, so that every refusal here is the Ledger's own."""
+
+    def setUp(self):
+        unasked = mock.patch.object(W, "feasible", lambda *_: True)
+        unasked.start()
+        self.addCleanup(unasked.stop)
 
     def run_adversary(self, hostile, seed):
         rng = random.Random(seed)
@@ -414,7 +478,8 @@ class Adversaries(unittest.TestCase):
                             return order.index(rng.choice(bad)) + 1
                         return rng.randint(1, len(order))
                     propose.identity = identity
-                    view = {"part": rng.choice(W.PARTS), "goal": "index", "parts_left": rng.randint(0, 3),
+                    left = rng.randint(0, 3)
+                    view = {"part": rng.choice(W.PARTS[:3]) if left else "none", "goal": "index", "parts_left": left,
                             "last": rng.choice(W.EVENTS)}
                     before = {o: admissible(flow, task_id, *o) for o in menu}
                     out = flow.decide(task_id, view, propose)

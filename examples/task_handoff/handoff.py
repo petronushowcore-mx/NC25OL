@@ -519,6 +519,9 @@ class TaskHandoff:
             try:
                 json.dumps(payload, allow_nan=False)  # The capsule encoder writes NaN and the infinities.
                 data = C.canonical(payload)
+                # How deep a process can read depends on its stack, so the limit is that of the Ledger's documents.
+                if ledger._nesting_exceeds(json.loads(data), ledger.MAX_NESTING_DEPTH):
+                    raise ValueError("NESTING_DEPTH")
             except (TypeError, ValueError, RecursionError):
                 # A payload with no JSON form, or with a string that UTF-8 cannot encode, is refused before a step.
                 raise ValueError("DOCUMENT_ENCODING") from None

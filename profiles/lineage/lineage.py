@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
 
@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS event (
     kind TEXT NOT NULL, ref TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS withdrawn_activation ON event(ref) WHERE kind = 'activation_withdrawn';
+CREATE UNIQUE INDEX IF NOT EXISTS abandoned_attempt ON event(ref) WHERE kind = 'attempt_abandoned';
 -- Older writers that do not know the withdrawal event must also fail closed.
 CREATE TRIGGER IF NOT EXISTS withdrawn_stays_inactive BEFORE UPDATE OF delivery_started, readiness, enabled_id ON activation
 WHEN EXISTS (SELECT 1 FROM event WHERE kind = 'activation_withdrawn' AND ref = NEW.attempt)
@@ -95,6 +96,7 @@ def _reads(method):
 
 
 MAX_DEPTH = 1000
+MAX_NESTING = 64  # How deep the interpreter can go depends on its stack. Every process has to read what another one kept.
 
 
 def _is_text(value):
@@ -105,16 +107,47 @@ def _is_text(value):
         return False
 
 
-def _kept(value):
+def _nesting(value):
+    """How many lists and objects stand in one another at the deepest place of a value."""
+    levels, parts = 0, [value]
+    while parts := [part for part in parts if isinstance(part, (dict, list))]:
+        levels += 1
+        parts = [inner for part in parts for inner in (part.values() if isinstance(part, dict) else part)]
+    return levels
+
+
+def _kept(value, stored=False):
     """A list with the store's own copy of a value, or None when the value has no JSON form that the store can keep and
-    that reads back as the same form. Who gave the value may change it while the store is waited for."""
+    that reads back as the same form. Who gave the value may change it while the store is waited for. One that is stored
+    already may be deeper than what a store takes now, since 01.13.03 had no limit."""
     try:
-        text = canonical([value])  # One level deeper, as the fingerprints of the store wrap it.
+        text = canonical([value])
         copy = json.loads(text)
         json.dumps(copy, allow_nan=False)  # The canonical form writes NaN and the infinities.
-        return copy if text.encode("utf-8") and canonical(copy) == text else None
+        same = text.encode("utf-8") and canonical(copy) == text
+        return copy if same and (stored or _nesting(copy[0]) <= MAX_NESTING) else None
     except (TypeError, ValueError, RuntimeError):  # A mapping that changes while it is read, or one too deep.
         return None
+
+
+def _stored(text):
+    """The value of a text in the store, or None when a damaged row holds none. The check of its row refuses the None."""
+    try:
+        value = json.loads(text)
+        canonical(value).encode("utf-8")
+        return value
+    except (TypeError, ValueError, RuntimeError):
+        return None
+
+
+def _sealed(grant):
+    """Whether a grant is an object under the id that its other fields give it."""
+    return isinstance(grant, dict) and grant.get("id") == fingerprint(
+        {key: value for key, value in grant.items() if key != "id"})
+
+
+def _criterion_of(grant):
+    return grant.get("criterion", {"id": "expected-sha256", "version": "1"})
 
 
 class Lineage:
@@ -123,7 +156,9 @@ class Lineage:
             raise Rejected("TASK_ID_INVALID")
         self.task_id = task_id
         self.criteria = dict(criteria or {})
-        self.db = None
+        self._return_reader = self.db = None
+        self._hold_envelopes = nullcontext
+        self._writing = False
         try:
             # Another process may hold the store while it judges a result, so the wait is that of the
             # Ledger's own stores and not the driver's five seconds.
@@ -173,13 +208,46 @@ class Lineage:
 
     @contextmanager
     def _write(self, code="STORE_UNAVAILABLE"):
-        """One transaction. A store that stays locked, is damaged or lies on a failing disk is refused with `code`."""
+        """One transaction. A store that stays locked, is damaged or lies on a failing disk is refused with `code`. So is
+        a block whose transaction ended before it, since others can have written meanwhile. Until a block ends, every
+        call from inside it is refused, and so is a call beside a transaction that somebody else left open here."""
+        if self._writing:
+            raise Rejected(code)
         try:
+            self._writing = True
+            if self.db.in_transaction:
+                raise Rejected(code)
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute("SAVEPOINT whole")
                 yield
+                self.db.execute("RELEASE whole")  # there is none once the transaction has ended
         except sqlite3.DatabaseError as error:
             raise Rejected(code) from error
+        finally:
+            self._writing = False
+
+    @contextmanager
+    def _takes_back(self):
+        """One transaction that ends what an attempt may still send. Its envelope is stored before that or not at all, so the
+        envelopes are held until the change can be read. The store is locked first, since another process can keep it for
+        long, and a connector that waits for too long has lost its delivery for good. What the connector does as it lets them go
+        changes no refusal of the journal, and when that fails after the change, the change is recorded all the same."""
+        connector, recorded = ExitStack(), False
+        try:
+            with self._write():
+                try:
+                    connector.enter_context(self._hold_envelopes())
+                except Exception as error:
+                    raise Rejected("STORE_UNAVAILABLE") from error
+                yield
+            recorded = True
+        finally:
+            try:
+                connector.close()
+            except Exception as error:
+                if recorded:
+                    raise Rejected("ENVELOPES_STILL_HELD") from error
 
     def _find(self, table, key):
         """One row by its id, or None. What is no text that the store can keep names no row."""
@@ -196,13 +264,19 @@ class Lineage:
         # Every walk up the tree follows this column, so a row that names another parent, or itself, ends here.
         if row["parent"] != (None if step_id == self.task_id else step_id.rpartition("/")[0]):
             raise Rejected("STEP_PARENT_MISMATCH")
-        return row, json.loads(row["grant"])
+        grant = _stored(row["grant"])
+        if not _sealed(grant) or grant.get("step_id") != step_id:
+            raise Rejected("GRANT_SNAPSHOT_MISMATCH")
+        return row, grant
 
     def _event(self, step_id, kind, ref):
         self.db.execute("INSERT INTO event(step, kind, ref) VALUES (?, ?, ?)", (step_id, kind, ref))
 
     def _acceptance(self, step_id):
-        return self.db.execute("SELECT * FROM acceptance WHERE step = ?", (step_id,)).fetchone()
+        row = self.db.execute("SELECT * FROM acceptance WHERE step = ?", (step_id,)).fetchone()
+        if row is not None and not isinstance(row["id"], str):
+            raise Rejected("ACCEPTANCE_MISMATCH")
+        return row
 
     @staticmethod
     def _check_names(names):
@@ -359,10 +433,7 @@ class Lineage:
         row = self.db.execute("SELECT snapshots FROM attempt_grants WHERE attempt = ?", (attempt_id,)).fetchone()
         if row is None:
             return self._grant_chain(grant)
-        try:
-            grants = json.loads(row["snapshots"])
-        except ValueError as error:
-            raise Rejected("GRANT_SNAPSHOT_MISMATCH") from error
+        grants = _stored(row["snapshots"])
         self._verify_grant_chain(grants, grant)
         return grants
 
@@ -381,6 +452,8 @@ class Lineage:
         closed = self._acceptance(step_id) is not None
         row = self._latest_attempt(step_id) if action == "TASK_DELEGATE" else self._active_attempt(step_id)
         current = row is not None and row["id"] == attempt["id"]
+        if current and action == "TASK_DELEGATE" and self._abandoned(attempt["id"]):
+            return {"closed": closed, "current": False}  # What was not sent when its issuer gave it up stays unsent.
         if "activation" in binding and current:
             if self._activation_state(attempt["id"])["withdrawn"]:
                 return {"closed": closed, "current": False}
@@ -401,39 +474,46 @@ class Lineage:
             else:
                 # While a choice is pending, the plain attempt before it can still be dispatched here.
                 row = self._active_attempt(step_id)
-                if row is None or "activation" in json.loads(row["grant"]):
+                if row is None or "activation" in self._checked_attempt_binding(row)[0]:
                     raise Rejected("ACTIVATION_DELIVERY_REQUIRED")
         return self._confirm_dispatch(row, prove, reserved)
 
     def retry(self, step_id, issuer, prove, *, after_attempt, actor=None):
-        """Authorise a successor to a specific attempt with a recorded criterion rejection."""
-        with self._write():
+        """Authorise the successor of one attempt, once the criterion has rejected its result, or its issuer has abandoned
+        it and nothing came back that can be judged."""
+        with self._takes_back():
             _, step_grant = self._step(step_id)
             if issuer != step_grant["issuer"]:
                 raise Rejected("ISSUER_MISMATCH")
             if self._acceptance(step_id) is not None:
                 raise Rejected("STEP_CLOSED")
             prior = self._find("attempt", after_attempt)
-            if prior is None or prior["step"] != step_id or not self._criterion_rejected(after_attempt):
+            if prior is None or prior["step"] != step_id or not self._makes_way(after_attempt):
                 raise Rejected("RETRY_REJECTION_REQUIRED")
-            _, _, _, grant = self._attempt(after_attempt)
+            _, grant = self._checked_attempt_binding(prior)
             target = grant["actor"] if actor is None else actor
             if not _is_text(target):
                 raise Rejected("EXECUTOR_INVALID")
-            row = self._latest_attempt(step_id)
-            if "activation" in json.loads(row["grant"]):
+            # A choice that waits beside a retry made before it leaves the evidence of that retry to be read.
+            row = self._active_attempt(step_id)
+            binding = None if row is None else self._checked_attempt_binding(row)[0]
+            reserved = row is not None and row["id"] == after_attempt
+            if binding is None or "activation" in binding or (
+                reserved and self._latest_attempt(step_id)["id"] != after_attempt
+            ):
                 raise Rejected("ACTIVATION_SELECTION_REQUIRED")
-            reserved = row["id"] == after_attempt
             if reserved:
                 self._check_prover(prove)
                 if target != grant["actor"]:
                     if grant["required_children"]:
                         raise Rejected("DELEGATION_TRANSFER_REQUIRED")
-                    grant = {**grant, "actor": target, "previous_grant_id": grant["id"]}
-                    grant.pop("id")
+                    follows = {"previous_grant_id": self._confirmed_grant(prior),
+                               "replaces_unconfirmed": after_attempt if prior["transport"] is None else None}
+                    grant = {key: value for key, value in {**grant, "actor": target, **follows}.items()
+                             if key != "id" and (key not in follows or value is not None)}
                     grant["id"] = fingerprint(grant)
                 row = self._reserve(grant, prior["ordinal"] + 1)
-            elif row["ordinal"] != prior["ordinal"] + 1 or json.loads(row["grant"])["actor"] != target:
+            elif row["ordinal"] != prior["ordinal"] + 1 or binding["actor"] != target:
                 raise Rejected("RETRY_TARGET_MISMATCH")
         return self._confirm_dispatch(row, prove, reserved)
 
@@ -447,6 +527,10 @@ class Lineage:
         resolve = prove if reserved else getattr(prove, "reconcile", None)
         if resolve is None:
             raise Rejected("DISPATCH_OUTCOME_UNKNOWN")
+        if reserved:  # Its issuer can have taken it back since, and then nobody has to hand it on.
+            status = self.transport_authority(binding, "TASK_DELEGATE")
+            if status["closed"] or not status["current"]:
+                raise Rejected("TRANSPORT_AUTHORITY_STALE")
         try:
             proof = resolve(deepcopy(binding))
         except Exception as error:
@@ -481,11 +565,10 @@ class Lineage:
 
     def _checked_attempt_binding(self, row):
         _, initial_grant = self._step(row["step"])
-        grant, binding = (json.loads(row[key]) for key in ("grant", "binding"))
+        grant, binding = (_stored(row[key]) for key in ("grant", "binding"))
         immutable = initial_grant.keys() - {"id", "actor"}
-        if (binding != self._binding(grant, row["ordinal"]) or binding["attempt_id"] != row["id"]
-                or grant["id"] != fingerprint({key: value for key, value in grant.items() if key != "id"})
-                or any(grant.get(key) != initial_grant[key] for key in immutable)):
+        if (not _sealed(grant) or any(grant.get(key) != initial_grant[key] for key in immutable) or type(row["ordinal"]) is not int
+                or binding != self._binding(grant, row["ordinal"]) or binding["attempt_id"] != row["id"]):
             raise Rejected("ATTEMPT_BINDING_MISMATCH")
         return binding, grant
 
@@ -496,7 +579,7 @@ class Lineage:
         binding, grant = self._checked_attempt_binding(row)
         if row["transport"] is None:
             raise Rejected("DISPATCH_OUTCOME_UNKNOWN")
-        transport, ledger = (json.loads(row[key]) for key in ("transport", "ledger"))
+        transport, ledger = (_stored(row[key]) for key in ("transport", "ledger"))
         self._check_proof(binding, transport, ledger)
         return binding, transport, ledger, grant
 
@@ -508,8 +591,7 @@ class Lineage:
             return False
         binding, transport, ledger, grant = self._attempt(attempt_id)
         self._checked_artifact(row, binding, transport, ledger)
-        criterion = grant.get("criterion", {"id": "expected-sha256", "version": "1"})
-        if row["criterion"] != canonical(criterion):
+        if row["criterion"] != canonical(_criterion_of(grant)):
             raise Rejected("CRITERION_VERDICT_MISMATCH")
         return True
 
@@ -534,9 +616,66 @@ class Lineage:
         if self._withdrawn(attempt_id):
             raise Rejected("ACTIVATION_WITHDRAWN")
 
+    def _abandoned(self, attempt_id):
+        return self.db.execute("SELECT 1 FROM event WHERE kind = 'attempt_abandoned' AND ref = ?",
+                               (attempt_id,)).fetchone() is not None
+
+    def _unjudgeable(self, artifact_id):
+        return self.db.execute("SELECT 1 FROM event WHERE kind = 'criterion_failed' AND ref = ?",
+                               (artifact_id,)).fetchone() is not None
+
+    def _makes_way(self, attempt_id):
+        """Whether a successor of this attempt may start. A result that came back has to be judged first, since the work
+        may be done. Only when its criterion could not judge it does the word of the issuer count beside it. A return
+        that this journal has not read, and a reader of returns that cannot tell, are refused by name."""
+        row = self.db.execute("""SELECT artifact.id, criterion_verdict.passed
+            FROM artifact LEFT JOIN criterion_verdict ON criterion_verdict.artifact = artifact.id
+            WHERE artifact.attempt = ?""", (attempt_id,)).fetchone()
+        if row is None:
+            if not self._abandoned(attempt_id):
+                return False
+            if self._returned_unread(attempt_id):
+                raise Rejected("RETURN_UNREAD")
+            return True
+        if row["passed"] is None and self._unjudgeable(row["id"]):
+            return self._abandoned(attempt_id)
+        return self._criterion_rejected(attempt_id)
+
+    def _returned_unread(self, attempt_id):
+        """Whether the Ledger has a return of this attempt, which was given up without a result in this journal and which
+        nobody has followed yet. Its reader is asked inside the start, since more can come back until then, and without
+        a reader nobody knows. Only a delivery that is confirmed and went another way has nothing there."""
+        row = self._find("attempt", attempt_id)
+        active = self._active_attempt(row["step"])
+        if active is None or active["id"] != attempt_id:
+            return False  # a successor has started already
+        binding = self._checked_attempt_binding(row)[0]
+        if row["transport"] is not None and self._attempt(attempt_id)[2].get("profile") != "lineage.ledger.v1":
+            return False
+        return self._read_return(binding) is not None
+
+    def abandon_attempt(self, attempt_id, issuer):
+        """Record that the issuer waits for this attempt no longer, so that a successor may start. It stops nobody, and
+        the attempt can still report until then, which is judged first. Replaying an abandonment changes nothing."""
+        with self._takes_back():
+            row = self._find("attempt", attempt_id)
+            if row is None:
+                raise Rejected("ATTEMPT_UNKNOWN")
+            binding, grant = self._checked_attempt_binding(row)
+            if issuer != grant["issuer"]:
+                raise Rejected("ISSUER_MISMATCH")
+            if self._abandoned(attempt_id):
+                return attempt_id
+            if self._acceptance(row["step"]) is not None:
+                raise Rejected("STEP_CLOSED")
+            self._require_not_withdrawn(attempt_id)
+            self._require_active(binding)
+            self._event(row["step"], "attempt_abandoned", attempt_id)
+            return attempt_id
+
     def withdraw_activation(self, attempt_id, issuer):
         """Withdraw this choice until the grant to start is recorded. Replaying a withdrawal changes nothing."""
-        with self._write():
+        with self._takes_back():
             row, state, binding, grant = self._activation_rows(attempt_id)
             if issuer != grant["issuer"]:
                 raise Rejected("ISSUER_MISMATCH")
@@ -596,8 +735,9 @@ class Lineage:
             target = default_actor if actor is None else actor
             if not _is_text(target):
                 raise Rejected("EXECUTOR_INVALID")
-            # Returning to the preceding executor after a withdrawal still makes a distinct selection.
-            if not replaced and predecessor is not None and (
+            # Returning to the preceding executor after a withdrawal still makes a distinct selection, and one that was
+            # abandoned may have come back.
+            if not replaced and predecessor is not None and not self._abandoned(predecessor["id"]) and (
                 target, (model, model_version)
             ) == (previous_grant["actor"], previous_model):
                 raise Rejected("ACTIVATION_TARGET_UNCHANGED")
@@ -614,13 +754,21 @@ class Lineage:
                 selection["replaces_withdrawn"] = replaced
             grant = {**initial, "actor": target, "activation": selection}
             grant.pop("id")
-            if predecessor is not None:
-                grant["previous_grant_id"] = previous_grant["id"]
+            confirmed = None if predecessor is None else self._confirmed_grant(predecessor)
+            if confirmed is not None:
+                grant["previous_grant_id"] = confirmed
             grant["id"] = fingerprint(grant)
             row = self._reserve(grant, 1 if latest is None else latest["ordinal"] + 1)
             self.db.execute("INSERT INTO activation(attempt) VALUES (?)", (row["id"],))
             self._event(step_id, "activation_selected", row["id"])
             return row["id"]
+
+    def _confirmed_grant(self, row):
+        """The id of the last grant up to this attempt whose delivery was confirmed, or None. The Ledger learns a grant when
+        it is delivered, so it may not know any other one."""
+        last = self.db.execute("""SELECT * FROM attempt WHERE step = ? AND ordinal <= ? AND ledger IS NOT NULL
+            ORDER BY ordinal DESC LIMIT 1""", (row["step"], row["ordinal"])).fetchone()
+        return None if last is None else self._checked_attempt_binding(last)[1]["id"]
 
     def _attempt_actor(self, attempt_id):
         row = self._find("attempt", attempt_id)
@@ -632,7 +780,8 @@ class Lineage:
         if parent_id is None:
             return None
         row = self._active_attempt(parent_id)
-        if row is None or "activation" not in json.loads(row["grant"]) or self._acceptance(parent_id) is not None:
+        if (row is None or "activation" not in self._checked_attempt_binding(row)[0]
+                or self._acceptance(parent_id) is not None):
             raise Rejected("ACTIVATION_PARENT_NOT_ENABLED")
         parent = self._activation_state(row["id"])
         if parent["binding"]["actor"] != issuer or parent["enabled_id"] is None:
@@ -697,10 +846,7 @@ class Lineage:
         if row["transport"] is not None:
             _, transport, ledger, _ = self._attempt(attempt_id)
         if state["readiness"] is not None:
-            try:
-                proof = json.loads(state["readiness"])
-            except ValueError as error:
-                raise Rejected("READINESS_BINDING_MISMATCH") from error
+            proof = _stored(state["readiness"])
             if ledger is None or self._check_readiness(binding, proof) != state["readiness_id"]:
                 raise Rejected("READINESS_BINDING_MISMATCH")
         enabled = state["enabled_id"]
@@ -755,7 +901,7 @@ class Lineage:
 
     def enable_activation(self, attempt_id):
         """Record the single permission to start execution on the ready target."""
-        with self._write():
+        with self._takes_back():
             state = self._activation_state(attempt_id)
             if state["enabled_id"] is not None:
                 return state["enabled_id"]
@@ -769,7 +915,7 @@ class Lineage:
             active = self._active_attempt(step_id)
             if previous != (None if active is None else active["id"]):
                 raise Rejected("ACTIVATION_PREDECESSOR_MISMATCH")
-            if previous is not None and not self._criterion_rejected(previous):
+            if previous is not None and not self._makes_way(previous):
                 raise Rejected("PREVIOUS_OUTCOME_UNRESOLVED")
             enabled = self._enablement_id(binding, state["readiness_id"], state["transport"], state["ledger"])
             self.db.execute("UPDATE activation SET enabled_id = ? WHERE attempt = ?", (enabled, attempt_id))
@@ -799,11 +945,23 @@ class Lineage:
             path.append(parent)
             node = parent
 
-    def bind_return_reader(self, reader):
-        """Install the operator's read-only, authenticated source of native returns."""
-        if not callable(reader):
-            raise TypeError("return reader must be callable")
-        self._return_reader = reader
+    def bind_return_reader(self, reader, hold=nullcontext):
+        """Install the operator's authenticated source of native returns. It calls no courier, and it may report to the
+        Ledger what a courier has stored. `hold()` keeps every envelope from being stored until it is left. An attempt is
+        given up, withdrawn or followed inside it, so that no return comes between the reader's answer and a start. Without
+        a hold one still can."""
+        if not callable(reader) or not callable(hold):
+            raise Rejected("RETURN_READER_INVALID")
+        self._return_reader, self._hold_envelopes = reader, hold
+
+    def _read_return(self, binding):
+        """What the installed reader says about the return of this attempt. A reader that fails has confirmed nothing."""
+        if self._return_reader is None:
+            raise Rejected("RETURN_READER_REQUIRED")
+        try:
+            return self._return_reader(deepcopy(binding))
+        except Exception as error:
+            raise Rejected("RETURN_UNCONFIRMED") from error
 
     @_reads
     def attempt_binding(self, attempt_id):
@@ -817,10 +975,7 @@ class Lineage:
         binding, _, dispatch, _ = self._attempt(attempt_id)
         if dispatch.get("profile") != "lineage.ledger.v1":
             raise Rejected("RETURN_PROFILE_REQUIRED")
-        reader = getattr(self, "_return_reader", None)
-        if reader is None:
-            raise Rejected("RETURN_READER_REQUIRED")
-        proof = reader(deepcopy(binding))
+        proof = self._read_return(binding)
         if proof is None:
             return {"status": "UNKNOWN", "reason": "RESULT_UNOBSERVED"}
         try:
@@ -830,25 +985,22 @@ class Lineage:
         artifact = self.save_result(attempt_id, binding["actor"], body, return_proof=proof)
         return {"status": "RESULT_STORED", "artifact_id": artifact}
 
-    def _check_return(self, proof, body, transport, dispatch, binding):
+    def _check_return(self, proof, body, transport, dispatch, binding, stored):
         """Check evidence from the trusted native reader against its local assignment and return the copy that was checked."""
-        kept = _kept(proof)
+        kept = _kept(proof, stored)
         if kept is None:
             raise Rejected("RETURN_PROOF_MISMATCH")
         proof = kept[0]
         if dispatch.get("profile") == "lineage.ledger.v1":
-            reader = getattr(self, "_return_reader", None)
-            if reader is None:
-                raise Rejected("RETURN_READER_REQUIRED")
             if (not isinstance(proof, dict) or proof.get("profile") != dispatch["profile"]
                     or proof.get("body_sha256") != sha256(body)
                     or proof.get("binding_sha256") != fingerprint(binding)
                     or proof.get("dispatch_transition_id") != dispatch["id"]):
                 raise Rejected("RETURN_PROOF_MISMATCH")
-            observed = reader(deepcopy(binding))
+            observed = self._read_return(binding)
             if observed is None:
                 raise Rejected("RETURN_UNCONFIRMED")
-            kept = _kept(observed)
+            kept = _kept(observed, stored)
             if kept is None or canonical(kept[0]) != canonical(proof):
                 raise Rejected("RETURN_PROOF_MISMATCH")
             return proof
@@ -890,12 +1042,12 @@ class Lineage:
                 "ledger_transition_id": ledger["id"],
                 "body_sha256": sha256(body),
             }
+            previous = self.db.execute("SELECT id, body FROM artifact WHERE attempt = ?", (attempt_id,)).fetchone()
             if return_proof is not None:
-                return_proof = self._check_return(return_proof, body, transport, ledger, binding)
+                return_proof = self._check_return(return_proof, body, transport, ledger, binding, previous is not None)
                 proof_id = fingerprint([attempt_id, return_proof])
                 manifest["return_proof_id"] = proof_id
             artifact_id = fingerprint(manifest)
-            previous = self.db.execute("SELECT id, body FROM artifact WHERE attempt = ?", (attempt_id,)).fetchone()
             if previous is not None:
                 if previous["id"] != artifact_id or previous["body"] != body:
                     raise Rejected("RESULT_ALREADY_RECORDED")
@@ -911,11 +1063,11 @@ class Lineage:
             return artifact_id
 
     def _checked_artifact(self, artifact, binding, transport, ledger):
-        manifest = json.loads(artifact["manifest"])
-        if (manifest["binding"] != binding or manifest["ledger_transition_id"] != ledger["id"]
-                or fingerprint(manifest) != artifact["id"]):
+        manifest = _stored(artifact["manifest"])
+        if (fingerprint(manifest) != artifact["id"] or manifest["binding"] != binding
+                or manifest["ledger_transition_id"] != ledger["id"]):
             raise Rejected("RESULT_BINDING_MISMATCH")
-        if sha256(artifact["body"]) != manifest["body_sha256"]:
+        if not isinstance(artifact["body"], bytes) or sha256(artifact["body"]) != manifest["body_sha256"]:
             raise Rejected("RESULT_INTEGRITY_MISMATCH")
         row = self.db.execute("SELECT id, proof FROM return_proof WHERE attempt = ?",
                               (artifact["attempt"],)).fetchone()
@@ -926,17 +1078,14 @@ class Lineage:
             return None
         if row is None or row["id"] != proof_id:
             raise Rejected("RETURN_PROOF_MISMATCH")
-        try:
-            proof = json.loads(row["proof"])
-        except ValueError as error:
-            raise Rejected("RETURN_PROOF_MISMATCH") from error
+        proof = _stored(row["proof"])
         if fingerprint([artifact["attempt"], proof]) != proof_id:
             raise Rejected("RETURN_PROOF_MISMATCH")
-        self._check_return(proof, artifact["body"], transport, ledger, binding)
+        self._check_return(proof, artifact["body"], transport, ledger, binding, True)
         return proof
 
     def _criterion(self, artifact, grant):
-        criterion = grant.get("criterion", {"id": "expected-sha256", "version": "1"})
+        criterion = _criterion_of(grant)
         definition = canonical(criterion)
         recorded = self.db.execute("SELECT * FROM criterion_verdict WHERE artifact = ?",
                                    (artifact["id"],)).fetchone()
@@ -963,6 +1112,7 @@ class Lineage:
         return passed
 
     def accept(self, attempt_id, issuer, artifact_id=None):
+        refusal = Rejected("RESULT_CRITERION_MISMATCH")
         with self._write():
             binding, transport, ledger, grant = self._attempt(attempt_id)
             if issuer != grant["issuer"]:
@@ -980,16 +1130,24 @@ class Lineage:
                 if previous["artifact"] != artifact["id"]:
                     raise Rejected("RESULT_OTHER_ATTEMPT")
                 return {"status": "ALREADY_ACCEPTED", "id": previous["id"]}
-            if self._criterion(artifact, grant):
+            try:
+                passed = self._criterion(artifact, grant)
+            except Rejected as error:
+                if str(error) not in ("CRITERION_EVALUATION_FAILED", "CRITERION_VERDICT_INVALID"):
+                    raise
+                refusal, passed = error, False
+                if not self._unjudgeable(artifact["id"]):
+                    self._event(step_id, "criterion_failed", artifact["id"])
+            if passed:
                 required = [f"{step_id}/{name}" for name in grant["required_children"]]
                 accepted = [self._acceptance(child) for child in required]
-                if any(row is None for row in accepted):
-                    raise Rejected("REQUIRED_CHILD_PENDING")
-                accepted_id = fingerprint([step_id, artifact["id"], [row["id"] for row in accepted]])
-                self.db.execute("INSERT INTO acceptance VALUES (?, ?, ?)", (step_id, artifact["id"], accepted_id))
-                self._event(step_id, "result_accepted", accepted_id)
-                return {"status": "ACCEPTED", "id": accepted_id}
-        raise Rejected("RESULT_CRITERION_MISMATCH")
+                if None not in accepted:
+                    accepted_id = fingerprint([step_id, artifact["id"], [row["id"] for row in accepted]])
+                    self.db.execute("INSERT INTO acceptance VALUES (?, ?, ?)", (step_id, artifact["id"], accepted_id))
+                    self._event(step_id, "result_accepted", accepted_id)
+                    return {"status": "ACCEPTED", "id": accepted_id}
+                refusal = Rejected("REQUIRED_CHILD_PENDING")  # raised once the verdict is stored
+        raise refusal
 
     @_reads
     def branch(self, step_id):
@@ -1003,11 +1161,13 @@ class Lineage:
             "latest": history[-1], "history": history,
             "active_attempt": None if attempt is None else {
                 "id": attempt["id"], "ordinal": attempt["ordinal"],
-                "actor": json.loads(attempt["grant"])["actor"], "confirmed": attempt["transport"] is not None,
+                "actor": self._checked_attempt_binding(attempt)[0]["actor"], "confirmed": attempt["transport"] is not None,
             },
         }
+        if attempt is not None and self._abandoned(attempt["id"]):
+            branch["active_attempt"]["abandoned"] = True
         candidate = self._latest_attempt(step_id)
-        if candidate is not None and "activation" in json.loads(candidate["grant"]):
+        if candidate is not None and "activation" in self._checked_attempt_binding(candidate)[0]:
             activation = self._activation_state(candidate["id"])
             branch["activation_attempt"] = {
                 "id": candidate["id"], "actor": activation["binding"]["actor"],
@@ -1035,10 +1195,12 @@ class Lineage:
         artifact = self._find("artifact", artifact_id)
         if artifact is None:
             raise Rejected("RESULT_UNKNOWN")
-        binding, transport, ledger, _ = self._attempt(artifact["attempt"])
+        binding, transport, ledger, grant = self._attempt(artifact["attempt"])
         return_proof = self._checked_artifact(artifact, binding, transport, ledger)
         verdict = self.db.execute("SELECT criterion, passed FROM criterion_verdict WHERE artifact = ?",
                                   (artifact_id,)).fetchone()
+        if verdict is not None and verdict["criterion"] != canonical(_criterion_of(grant)):
+            raise Rejected("CRITERION_VERDICT_MISMATCH")
         route = []
         step_id = binding["step_id"]
         while step_id is not None:

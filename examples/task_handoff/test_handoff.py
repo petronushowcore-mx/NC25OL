@@ -3155,18 +3155,25 @@ class HandoffTest(unittest.TestCase):
                 self.assertEqual(done["disposition"], "ALLOW")
         self.assertEqual(hashes, ["0" * 64] * 3)
 
-    def test_a_payload_without_a_json_form_is_refused_before_a_step(self):
-        looped, deep = [], []
+    def test_a_payload_without_a_json_form_or_too_deep_is_refused_before_a_step(self):
+        def nested(levels):
+            value = 1
+            for _ in range(levels):
+                value = [value]
+            return value
+
+        looped = []
         looped.append(looped)
-        # How deep a value the encoder can write depends on the interpreter and on its stack. This is past any in use.
-        for _ in range(1000000):
-            deep = [deep]
         for label, payload in (("no JSON type", {"goal": {1, 2}}), ("mixed names", {"goal": 1, 2: 3}),
-                               ("a loop", looped), ("too deep", deep), ("no number", {"goal": float("nan")}),
+                               ("a loop", looped), ("one level too deep", nested(65)),
+                               ("too deep for any interpreter", nested(1000000)), ("no number", {"goal": float("nan")}),
                                ("no end", {"goal": float("-inf")})):
             with self.subTest(payload=label), self.assertRaisesRegex(ValueError, "^DOCUMENT_ENCODING$"):
                 self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", payload, operation="op-1")
         self.assertEqual((self.family.step, self.family.operations, self.family._evaluating), (0, {}, {}))
+        # The deepest document that is taken gets as far as the Ledger, which finds no capsule in it.
+        answer = self.family.handoff("TASK_DELEGATE", TASK, "root", "coordinator", nested(64))
+        self.assertEqual((answer["disposition"], self.family.step), ("REFUSAL", 1))
 
     def test_a_name_of_another_type_is_an_unknown_name(self):
         with self.assertRaisesRegex(ValueError, "^HANDOFF_ACTION$"):

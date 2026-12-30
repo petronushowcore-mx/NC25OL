@@ -39,9 +39,10 @@ Six things stay outside its reach.
   receipt is let stand, because a false report by the executor looks the same.
 * Some words are compared with nothing. Among them are the role that an event gives its actor, the times and the
   structural figures that it repeats in its payload, and the moment that a withdrawal states for itself, because the
-  time and the place of the event decide. The gate bit, the engaged flag and the message code that the decision of a
-  permit repeats are among them too, and so is the id of a receipt. The reason of a check of the executor and the code
-  that answers a report are held to their form, and what a step says the clock was moved to is not read. Where no
+  time and the place of the event decide. The id of a receipt is among them too. The reason of a check of the
+  executor and the code that answers a report are held to their form, and what a step says the clock was moved to is
+  not read. Only a control has to show that its executor checked before it called. In any other release that check
+  may be missing or come after the call, and no line says so. Where no
   record derives the last refusal code of the rail for a transaction that it did not release, it is held to the
   registration alone. An earlier code, and any code beside a release, is held to nothing. A permit that the rail read
   as invalidated is judged in a release and in a refusal over a withdrawal, and whether it read the permit at all is
@@ -1285,8 +1286,8 @@ def verified(run: Run, verifier: str) -> bool:
 def agrees_with_itself(event: dict[str, Any], bodies: dict[str, dict[str, Any]]) -> bool:
     """Whether an event names one subject, intent and permit wherever it names them.
 
-    The body and the decision of a permit both have to say that its two gates were open, and a refusal may not say
-    ALLOW.
+    The body and the decision of a permit both have to say that its gates were open, the decision under the code of an
+    issued permit, and a refusal may not say ALLOW.
     """
     kind, payload, subject = event["event_type"], event["payload"], event["subject_ref"]
     if kind == "AUTHORITY_GRANTED":
@@ -1295,9 +1296,10 @@ def agrees_with_itself(event: dict[str, Any], bodies: dict[str, dict[str, Any]])
         return same(subject, payload["grant_id"])
     if kind == "PERMIT_ISSUED":
         body, decision = payload["permit_body"], payload["decision"]
-        gates = [said.get(gate) for said in (body, decision) for gate in ("structural_gate", "effect_gate")]
-        return same([subject, decision.get("intent_id"), decision.get("permit_hash"), *gates],
-                    [body["intent_id"], body["intent_id"], payload["permit_hash"], *[True] * 4])
+        gates = {"gate_engaged": True, "gate_bit": 1, "structural_gate": True, "effect_gate": True}
+        return same([subject, decision.get("intent_id"), decision.get("permit_hash"), decision.get("message_code"),
+                     *({gate: said.get(gate) for gate in gates} for said in (body, decision))],
+                    [body["intent_id"], body["intent_id"], payload["permit_hash"], "ALLOW_ISSUED", gates, gates])
     if kind == "INTENT_NON_EXECUTABLE":
         return same(subject, payload["intent_id"]) and payload.get("disposition") != "ALLOW"
     if kind in ("EXECUTION_RECORDED", "EXECUTION_REPORT_REFUSED"):

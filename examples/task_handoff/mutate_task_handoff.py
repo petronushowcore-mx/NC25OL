@@ -22,7 +22,7 @@ MUTATIONS = (
 def outcome(example):
     return subprocess.run(
         [sys.executable, "-B", str(example / "quickstart.py")], capture_output=True,
-        text=True, encoding="utf-8", timeout=60, check=False,
+        text=True, encoding="utf-8", errors="replace", timeout=60, check=False,
     )
 
 

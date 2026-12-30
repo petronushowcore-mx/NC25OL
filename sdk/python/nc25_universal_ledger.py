@@ -32,7 +32,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence, overload
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, overload
 
 # Import remains possible without cryptography so explicit HMAC demonstrations
 # can run. Working mode needs Ed25519 witness identities; constructing such a
@@ -504,10 +504,25 @@ class HmacDetachedSigner:
             return False
 
 
-def utc_text(value: datetime) -> str:
-    if value.tzinfo is None:
+def _in_utc(value: Any) -> datetime:
+    """A moment in UTC. A value that is no time, or one without a zone, is refused by name.
+
+    A zone that names no offset is none, since the library reads such a time as the local one of this computer.
+    """
+    try:
+        # The value is asked and then its zone, and that answer counts. The library would ask the zone once more, and one that
+        # is silent then leaves the time to this computer. What comes out is a plain time, whatever class the value has.
+        own, offset = value.utcoffset(), datetime.utcoffset(value)
+        moment = None if own is None or offset is None else datetime.combine(value.date(), value.time(), timezone(offset)).astimezone(timezone.utc)
+    except Exception as exc:  # a value or a zone that fails at a question, or a time at the edge of the calendar
+        raise ContractViolation("CLOCK_VALUE") from exc
+    if moment is None:
         raise ContractViolation("TIMEZONE_REQUIRED")
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return moment
+
+
+def utc_text(value: datetime) -> str:
+    return _in_utc(value).isoformat().replace("+00:00", "Z")
 
 
 def parse_utc(value: str) -> datetime:
@@ -519,6 +534,9 @@ def parse_utc(value: str) -> datetime:
     # refusal this function already raises; it adds no second one.
     # A lower-case z at the end is the same zone (RFC 3339), and the schemas' date-time admits it.
     # One in the place of the T only separates the date from the time, as any character does there.
+    # The library also passes over one character that is no digit right before the zone, and in
+    # Python 3.14, not in 3.12, it reads the hour 24 as the start of the next day. A stored grant may
+    # hold either, so refusing it here would close that store.
     try:
         if value.endswith("z"):
             value = value[:-1] + "Z"
@@ -1572,15 +1590,18 @@ class SystemClock:
 
 class FixedClock:
     def __init__(self, instant: datetime) -> None:
-        if instant.tzinfo is None:
-            raise ContractViolation("TIMEZONE_REQUIRED")
-        self._instant = instant.astimezone(timezone.utc)
+        self._instant = _in_utc(instant)
 
     def now(self) -> datetime:
         return self._instant
 
     def advance(self, **delta: int) -> None:
         self._instant += timedelta(**delta)
+
+
+def _clock_reading(clock: Any) -> datetime:
+    """What a clock says, in UTC."""
+    return _in_utc(clock.now())
 
 
 PUBLIC_MESSAGE_CODE_BY_DISPOSITION: dict[str, str] = {
@@ -1658,10 +1679,11 @@ def _signed_envelope(answer: Any) -> dict[str, Any]:
     """A signer's answer as the store gives it back, or {} where it has no such form.
 
     No check of an envelope accepts an empty one, so each of them refuses it by its own code.
+    A mapping of a signer's own class can raise anything when it is read.
     """
     try:
         return json.loads(canonical_json(dict(answer)))
-    except (ContractViolation, TypeError, ValueError):
+    except Exception:
         return {}
 
 
@@ -2163,6 +2185,8 @@ class SQLiteStateStore:
         if str(path) == ":memory:":
             raise ContractViolation("STATE_PATH_NOT_DURABLE")
         self.path = Path(path).expanduser().resolve()
+        if self.path.is_dir():
+            raise ContractViolation("STATE_PATH", "a directory")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = self._connect(require_table=False)
         try:
@@ -2655,6 +2679,8 @@ class DeclarationLineage:
         if not isinstance(path, (str, Path)) or str(path) == ":memory:":
             raise ContractViolation("LINEAGE_PATH")
         self._path = Path(path).expanduser().resolve()
+        if self._path.is_dir():
+            raise ContractViolation("LINEAGE_PATH", "a directory")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.execute(self._SCHEMA)
@@ -2933,7 +2959,8 @@ class DeclarationLineage:
             record = read(connector_id)
             if record is None:
                 raise ContractViolation("REVISION_LINEAGE_UNKNOWN", connector_id)
-            write({**record, "retired_event_key_ids": sorted({*record["retired_event_key_ids"], key_id})})
+            if key_id not in record["retired_event_key_ids"]:
+                write({**record, "retired_event_key_ids": sorted({*record["retired_event_key_ids"], key_id})})
 
     def close(
         self,
@@ -3386,7 +3413,7 @@ def _state_locked(required_scope: str) -> Any:
         @functools.wraps(method)
         def locked(self: Any, *args: Any, **kwargs: Any) -> Any:
             _require_scope(read_scope(self, args, kwargs), required_scope)
-            with self._state_lock:
+            with self._one_call(changes=True):
                 if self._protected_store is not None:
                     return self._protected_store.invoke(self, method, args, kwargs, write=True)
                 store = self._state_store
@@ -3496,11 +3523,12 @@ def _state_read_locked(required_scope: str) -> Any:
         @functools.wraps(method)
         def locked(self: Any, *args: Any, **kwargs: Any) -> Any:
             _require_scope(read_scope(self, args, kwargs), required_scope)
-            with self._state_lock:
+            with self._one_call(changes=False) as nested:
                 if self._protected_store is not None:
                     return self._protected_store.invoke(self, method, args, kwargs, write=False)
                 store = self._state_store
-                if store is not None:
+                # What is stored lacks what the call around this one has changed, so it is not loaded over that.
+                if store is not None and not nested:
                     persisted = store.read(
                         self.declaration_hash,
                         self.profile_hash,
@@ -3593,6 +3621,7 @@ class UniversalConnectionLedger:
         }
         self._revoked_permit_keys: set[str] = set()
         self._state_lock = threading.RLock()
+        self._answering = False
         if runtime_mode == "working":
             from nc25_state_witness import ProtectedStateStore
             if state_path is None or lineage is not None:
@@ -3656,6 +3685,24 @@ class UniversalConnectionLedger:
             )
             if persisted is not None:
                 self._restore_state(persisted)
+
+    @contextmanager
+    def _one_call(self, changes: bool) -> Iterator[bool]:
+        """Hold the engine for one call, and say whether another call of it is under way.
+
+        Only the thread of that call gets here then. It runs a clock, a signer or a resolver, which the engine asks
+        in the middle of a call. That one may read the engine. A change from there is refused, because the call around
+        it goes on with what it has read before, such as the place of its next event in the chain.
+        """
+        with self._state_lock:
+            nested = self._answering
+            if nested and changes:
+                raise ContractViolation("ENGINE_CALL_NESTED")
+            try:
+                self._answering = True
+                yield nested
+            finally:
+                self._answering = nested
 
     # ---- permit signing key custody (reference semantics) ------------------
     @staticmethod
@@ -4393,12 +4440,7 @@ class UniversalConnectionLedger:
             raise ContractViolation("STATE_SHAPE", "hash")
 
     def _now(self) -> datetime:
-        value = self.clock.now()
-        if not isinstance(value, datetime):
-            raise ContractViolation("CLOCK_VALUE")
-        if value.tzinfo is None:
-            raise ContractViolation("TIMEZONE_REQUIRED")
-        return value.astimezone(timezone.utc)
+        return _clock_reading(self.clock)
 
     def _assert_integrity(self) -> None:
         if sha256_hex(self.profile) != self.profile_hash:
@@ -5612,6 +5654,8 @@ class UniversalConnectionLedger:
                     if record.invalidated_reason == "PERMIT_EXPIRED":
                         raise ContractViolation("PERMIT_EXPIRED") from exc
                     return replay_refusal(exc.code)
+                # The check can wait for a service, and the permit can end meanwhile.
+                now = self._now()
                 self._purge_expired_reservations(now)
                 if record.consumed:
                     raise ContractViolation("PERMIT_ALREADY_CONSUMED")
@@ -6068,8 +6112,7 @@ class UniversalConnectionLedger:
         The commit calls this after it has stored the invalidation it refuses the report for and
         before it raises that refusal, outside the transaction whose failure restores the events,
         so the event stays when the refusal leaves. The permit it passes carries its invalidation
-        reason. The event is appended when the permit is not consumed, which a clock that calls the
-        engine back can have done meanwhile, and still hashes to its permit hash, when the
+        reason. The event is appended when the permit still hashes to its permit hash, when the
         report names the permit's own connector and this engine's binding, and when the chain
         holds no such event for the permit with the same outcome yet. A report of a release after
         a refused report of a failure is another fact and is recorded beside it. A report that
@@ -6100,8 +6143,7 @@ class UniversalConnectionLedger:
         """
         try:
             if (
-                record.consumed
-                or sha256_hex(record.body) != record.permit_hash
+                sha256_hex(record.body) != record.permit_hash
                 or execution_request["connector_id"] != record.body["connector_id"]
                 or not self._binding_matches(execution_request["binding"])
                 or self._refused_report_recorded(record.permit_hash, execution_request["outcome"])

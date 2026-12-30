@@ -84,7 +84,9 @@ Required Notice: Copyright 2026 Maksim Barziankou (MxBv)
    made. The full licence text is at
    https://creativecommons.org/licenses/by-nc/4.0/legalcode
 
-   The attribution is the one of section 1.
+   The model weights with their configuration and vocabulary come from the work Weights
+   Propose, Code and the Ledger Decide and keep its attribution, Maksim Barziankou
+   (MxBv), The Urgrund RnD, Our-Family. The rest has the attribution of section 1.
 
 This file, LICENSE, states the terms and is itself licensed under none of them. Between
 the four lists above and this sentence, every file the package ships is accounted for.

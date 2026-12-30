@@ -114,8 +114,8 @@ def _key(value: Any, expected_fingerprint: str | None) -> tuple[dict[str, Any], 
     _text(key["key_id"], "PUBLIC_KEY_ID_INVALID")
     _hex(key["fingerprint_sha256"], "KEY_FINGERPRINT_INVALID")
     try:
-        raw = base64.b64decode(key["raw_base64"], validate=True)
-    except (TypeError, ValueError) as exc:
+        raw = base64.b64decode(_text(key["raw_base64"], "PUBLIC_KEY_BYTES_INVALID"), validate=True)
+    except ValueError as exc:
         raise ReaderError("PUBLIC_KEY_BYTES_INVALID") from exc
     if len(raw) != 32:
         raise ReaderError("PUBLIC_KEY_BYTES_INVALID")

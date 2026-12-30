@@ -77,7 +77,7 @@ def main():
         (folder/'test_exchange.py').write_text(test_text,encoding='utf-8',newline='\n')
         shutil.copy2(__file__,folder/'mutate_exchange.py')
         cp=subprocess.run([sys.executable,'-B',str(folder/'mutate_exchange.py'),'--child'],cwd=folder,
-                          capture_output=True,text=True,encoding='utf-8',timeout=30,env=CHILD_ENV)
+                          capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30,env=CHILD_ENV)
         (folder/'stdout.txt').write_text(cp.stdout,encoding='utf-8');(folder/'stderr.txt').write_text(cp.stderr,encoding='utf-8')
         data=json.loads(cp.stdout);data['exit']=cp.returncode
         return data

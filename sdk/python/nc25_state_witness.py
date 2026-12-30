@@ -14,6 +14,7 @@ import http.client
 import json
 import re
 import secrets
+import socket
 import socketserver
 import sqlite3
 import time
@@ -135,6 +136,8 @@ class WitnessClient:
     HTTPS is required except for explicit loopback development transports. No key
     or endpoint is learned from the response. Redirects are not followed. An answer has
     arrived within `timeout` seconds of the call, its headers included, or it is refused.
+    The lookup of the witness's name, the connection to each of its addresses and the TLS
+    handshake count into that time. The lookup is the one step that no limit here ends.
     """
     def __init__(self, url, connector_id, signer, verifier, *, loopback_development=False, timeout=10):
         # The text itself is asked first, since the parser drops line ends and tabs and would ask another host. User
@@ -162,6 +165,29 @@ class WitnessClient:
     def _exchange(self, envelope):
         ends = time.monotonic() + self.timeout
 
+        def left():
+            remaining = ends - time.monotonic()
+            if remaining <= 0:  # zero included, since a socket with that timeout does not wait and gives nothing
+                raise TimeoutError('the answer took too long')
+            return remaining
+
+        def reach(address, _timeout, source):
+            # The library gives each address of a name the whole timeout again. Here they share what is
+            # left, so one that does not answer leaves time for the next.
+            targets = [found[4] for found in socket.getaddrinfo(*address, type=socket.SOCK_STREAM)]
+            for after, (host, port, *scope) in zip(reversed(range(len(targets))), targets):
+                zone = f'%{scope[1]}' if scope and scope[1] else ''  # the interface of a link-local address
+                try:
+                    sock = socket.create_connection((host + zone, port), left() / (after + 1), source)
+                    break
+                except OSError:
+                    if not after:
+                        raise
+            else:
+                raise OSError('the name has no address')
+            sock.settimeout(max(ends - time.monotonic(), 0.001))  # a TLS handshake runs under this
+            return sock
+
         class Answer(http.client.HTTPResponse):
             # A socket's own timeout holds for one read, so an answer that comes a piece at a time would
             # have no limit, and the caller holds the local store meanwhile. Every read here, those of the
@@ -172,16 +198,24 @@ class WitnessClient:
                 read = raw.readinto
 
                 def readinto(buffer):
-                    left = ends - time.monotonic()
-                    if left <= 0:  # zero included, since a socket with that timeout does not wait and gives nothing
-                        raise TimeoutError('the answer took too long')
-                    sock.settimeout(left)
+                    sock.settimeout(left())
                     return read(buffer)
                 raw.readinto = readinto
 
         class Timed:
             def do_open(self, http_class, req, **settings):
-                return super().do_open(type('Timed', (http_class,), {'response_class': Answer}), req, **settings)
+                class Connection(http_class):
+                    response_class = Answer
+
+                    def connect(self):
+                        self._create_connection = reach
+                        super().connect()
+                        self.sock.settimeout(left())  # the request is sent under this
+
+                    def _tunnel(self):
+                        super()._tunnel()
+                        self.sock.settimeout(left())  # and so is the handshake behind a proxy
+                return super().do_open(Connection, req, **settings)
 
         class Http(Timed, urllib.request.HTTPHandler):
             pass

@@ -4,7 +4,9 @@ Run it from this directory with `python -B test_lineage.py`. Several cases chang
 journal's back, since the journal holds the rows of its store to one another.
 """
 
-from contextlib import closing
+from base64 import b64encode
+from contextlib import closing, contextmanager, suppress
+from functools import partial
 import json
 from pathlib import Path
 import sqlite3
@@ -13,11 +15,26 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lineage import MAX_DEPTH, Lineage, Rejected, _kept, canonical, fingerprint, sha256
+from lineage import MAX_DEPTH, MAX_NESTING, Lineage, Rejected, _kept, canonical, fingerprint, sha256
 
 
 OWNER, WORKER, BODY = "owner", "worker", b"the result"
 NATIVE = "lineage.ledger.v1"
+# The digests of the definitions that a store made by 01.13.03 holds. It keeps them when a later version opens it.
+KEPT_LAYOUT = {
+    "step": "875f9aa20e90a55dfc0e8ac09f3e7c373036bca914a49c7cc560fadc49210fb2",
+    "attempt": "5068cc0bcbf327fd376b7d207b22e4e306455a095b3689a9da438d3435d8868d",
+    "attempt_grants": "c3deb41f5c25f3c87bd4c3c3e288b8b26a1c94336a99ee2f2108eda2ce85ebee",
+    "activation": "87dfe0b14965dd84a7595b07b0ded28bba8365298d436bd3d23c8a4c57d6db64",
+    "artifact": "c698ba5fea72bd5115da0a500dfef796daab1695efb07f8458b88a88239acd40",
+    "acceptance": "9350a625e3f840e2751cb644992234f79e0a90095d2c4b6ec1085095346245a4",
+    "return_proof": "4895d676df1879cf0e937ea0ae7c38852d890e18adc75a9d28142ad162e79b62",
+    "criterion_verdict": "b83da4abf412a19316264548e7abdd735704b74657f5685eefb2220f38769ddd",
+    "event": "3ff9fd1505020311e2e68bb370912b709f9578d6e7a39000844fdcecd9a17de8",
+    "withdrawn_activation": "b127eedfcc48166340fb0a8286c825ea4a82aae58c60c37edc7a1a30b93858c3",
+    "withdrawn_stays_inactive": "0702605d3b25164c1197e08f5d2cea338f8a1e8ad8c08f497a2b55d5b476a416",
+    "events_by_step": "daac2895afcb1332420bd1d24ae9881e936a28bafc2630da345f1fa7ab96ab02",
+}
 
 
 def delivered(binding):
@@ -45,6 +62,8 @@ def sealed(grant, **changed):
 
 
 class JournalTests(unittest.TestCase):
+    maxDiff = None
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="lineage-test-")
         self.addCleanup(folder.cleanup)
@@ -119,17 +138,25 @@ class JournalTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
                 connection.execute("SELECT 1")
 
-    def test_every_call_names_a_store_that_was_damaged_meanwhile(self):
-        journal = self.journal()
+    def test_every_call_names_a_store_that_was_damaged_or_closed_meanwhile(self):
+        for way in ("damaged", "closed"):
+            with self.subTest(way=way):
+                self.every_call_names_its_store(way)
+
+    def every_call_names_its_store(self, way):
+        journal = self.fresh()
         root, step, attempt = self.attempted(journal)
         artifact = journal.save_result(attempt, WORKER, BODY)
         binding, row = journal.attempt_binding(attempt), journal._latest_attempt(step)
-        self.path.write_bytes(b"not a database, and long enough to be read as the header of one" * 40)
+        if way == "closed":
+            journal.db.close()
+        else:
+            self.path.write_bytes(b"not a database, and long enough to be read as the header of one" * 40)
         calls = {
             "root": (OWNER, "act", b"", (), 0), "delegate": (root, OWNER, "B", WORKER, "produce", BODY),
             "dispatch_grants": (attempt,), "transport_authority": (binding, "TASK_DELEGATE"),
             "dispatch": (step, OWNER, delivered), "select_activation": (step, OWNER),
-            "withdraw_activation": (attempt, OWNER),
+            "withdraw_activation": (attempt, OWNER), "abandon_attempt": (attempt, OWNER),
             "deliver_activation": (attempt, delivered), "readiness_binding": (attempt,),
             "confirm_readiness": (attempt, ready), "enable_activation": (attempt,), "activation": (attempt,),
             "attempt_binding": (attempt,), "recover_return": (attempt,), "save_result": (attempt, WORKER, BODY),
@@ -229,10 +256,10 @@ class JournalTests(unittest.TestCase):
         self.keeps_references(self.journal())
 
     def test_what_a_store_can_keep_reads_back_as_the_same_form(self):
-        def nested(levels):
-            value = []
+        def nested(levels, around=lambda value: [value]):
+            value = 1
             for _ in range(levels):
-                value = [value]
+                value = around(value)
             return value
 
         class Changing(dict):
@@ -241,7 +268,6 @@ class JournalTests(unittest.TestCase):
 
         circle = []
         circle.append(circle)
-        # How deep a value can be written depends on the interpreter and on its stack. A million levels is past any in use.
         for label, value in {"an object": object(), "bytes": {"body": b""}, "keys of two kinds": {1: 1, "a": 1},
                              "text without a UTF-8 form": "\ud800", "a circle": circle, "too deep": nested(1_000_000),
                              "keys in the order of numbers": {2: "a", 10: "b"}, "no number": {"at": float("nan")},
@@ -251,12 +277,152 @@ class JournalTests(unittest.TestCase):
         for value in (None, {}, {"a": ["\u0430", 1, None, 0.5]}, ({"a": 1}, {"b": 2}), {1: "a", 2: "b"}):
             with self.subTest(value=value):
                 self.assertEqual(canonical(_kept(value)), canonical([value]))
-        # The deepest value it takes leaves room for the list that a fingerprint puts around it.
-        taken, refused = 1, 1_000_000
-        while refused - taken > 1:
-            middle = (taken + refused) // 2
-            taken, refused = (middle, refused) if _kept(nested(middle)) else (taken, middle)
-        self.assertEqual(len(fingerprint(["attempt", nested(taken)])), 64)
+        # The limit is the journal's own, so a process with a large stack keeps nothing that another one cannot read.
+        self.assertEqual(MAX_NESTING, 64)
+        for label, around in {"lists": lambda value: [value], "objects": lambda value: {"a": value},
+                              "one place of many": lambda value: [1, value, "a"]}.items():
+            with self.subTest(nested=label):
+                self.assertEqual(_kept(nested(64, around)), [nested(64, around)])
+                self.assertIsNone(_kept(nested(65, around)))
+
+    def test_a_store_of_the_release_before_has_the_layout_of_a_new_one(self):
+        layout = {name: sha256(sql.encode("utf-8")) for name, sql in self.journal().db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL")}
+        for name, digest in KEPT_LAYOUT.items():
+            with self.subTest(name=name):
+                self.assertEqual(layout.pop(name), digest, "an older store keeps the older definition unless it is rebuilt")
+        self.assertEqual(list(layout), ["abandoned_attempt"], "what is new since 01.13.03, and made when a store is opened")
+        old = self.fresh()
+        _root, step, attempt = self.attempted(old)
+        with old.db:
+            old.db.execute("DROP INDEX abandoned_attempt")
+        again = self.journal()
+        again.abandon_attempt(attempt, OWNER)
+        self.assertTrue(again.branch(step)["active_attempt"]["abandoned"])
+        with self.assertRaises(sqlite3.IntegrityError), again.db:
+            again._event(step, "attempt_abandoned", attempt)
+
+    def test_a_deep_return_that_the_release_before_stored_is_still_read(self):
+        deep = 1
+        for _ in range(MAX_NESTING + 1):
+            deep = [deep]
+        journal = self.journal()
+        _root, _step, attempt = self.attempted(journal, prove=natively)
+        journal.bind_return_reader(lambda binding: {
+            "profile": NATIVE, "body_sha256": sha256(BODY), "binding_sha256": fingerprint(binding),
+            "dispatch_transition_id": "ledger-" + fingerprint(binding),
+            "detail": {"payload": {"body_b64": b64encode(BODY).decode()}, "deep": deep}})
+        self.refused("RETURN_PROOF_MISMATCH", journal.recover_return, attempt)
+        with patch("lineage.MAX_NESTING", MAX_DEPTH):  # 01.13.03 had no limit
+            artifact = journal.recover_return(attempt)["artifact_id"]
+        self.assertEqual(journal.recover_return(attempt)["artifact_id"], artifact)
+        self.assertEqual(journal.trace_result(artifact)["manifest"]["binding"]["attempt_id"], attempt)
+        self.assertEqual(journal.accept(attempt, OWNER, artifact)["status"], "ACCEPTED")
+
+    def test_a_damaged_row_is_refused_by_name(self):
+        journal = self.journal()
+        root, step, top = self.branch_of_two(journal)
+        first = journal.dispatch(step, OWNER, natively)
+        binding = journal.attempt_binding(first)
+        proof = {"profile": NATIVE, "body_sha256": sha256(BODY + b"!"), "binding_sha256": fingerprint(binding),
+                 "dispatch_transition_id": "ledger-" + fingerprint(binding)}
+        journal.bind_return_reader(lambda _binding: proof)
+        artifact = journal.save_result(first, WORKER, BODY + b"!", return_proof=proof)
+        self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER, artifact)
+        choice = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+        journal.deliver_activation(choice, delivered)
+        journal.confirm_readiness(choice, ready)
+        chosen = journal.activation(choice)["binding"]
+        calls = {
+            "branch": (step,), "follow": (["B"],), "trace_result": (artifact,), "attempt_binding": (first,),
+            "activation": (choice,), "readiness_binding": (choice,), "dispatch_grants": (first,),
+            "transport_authority": (binding, "RESULT_RETURN"), "recover_return": (first,),
+            "confirm_readiness": (choice, ready), "accept": (first, OWNER, artifact),
+            "save_result": (first, WORKER, BODY + b"!"), "delegate": (root, OWNER, "C", WORKER, "produce", BODY),
+            "dispatch": (step, OWNER, natively), "deliver_activation": (choice, delivered),
+            "abandon_attempt": (first, OWNER), "withdraw_activation": (top, OWNER), "enable_activation": (choice,),
+            "select_activation": (root, OWNER),
+        }
+        clean = self.path.read_bytes()
+        texts = [("step", '"grant"'), ("attempt", '"grant"'), ("attempt", "binding"), ("attempt", "transport"),
+                 ("attempt", "ledger"), ("attempt_grants", "snapshots"), ("activation", "readiness"),
+                 ("artifact", "manifest"), ("return_proof", "proof"), ("criterion_verdict", "criterion")]
+        for table, column in texts:
+            for damage in ("{", "7", "null", "[]", '{"id": "x"}', '{"a": "\\ud800"}', b"\xff", "[" * 100_000 + "]" * 100_000):
+                with self.subTest(table=table, column=column, damage=damage[:12]):
+                    self.path.write_bytes(clean)
+                    self.tamper(f"UPDATE {table} SET {column} = ? WHERE {column} IS NOT NULL", damage)
+                    named = set()
+                    with Lineage(self.path) as damaged:
+                        damaged.bind_return_reader(lambda _binding: proof)
+                        for name, arguments in calls.items():
+                            try:
+                                getattr(damaged, name)(*arguments)
+                            except Rejected as refusal:
+                                named.add(str(refusal))
+                        try:
+                            damaged.transport_authority(chosen, "TASK_DELEGATE")
+                            damaged.retry(step, OWNER, natively, after_attempt=first)
+                        except Rejected as refusal:
+                            named.add(str(refusal))
+                    self.assertTrue(named & {
+                        "GRANT_SNAPSHOT_MISMATCH", "ATTEMPT_BINDING_MISMATCH", "TRANSPORT_UNVERIFIED",
+                        "LEDGER_TRANSITION_UNVERIFIED", "READINESS_BINDING_MISMATCH", "RESULT_BINDING_MISMATCH",
+                        "RETURN_PROOF_MISMATCH", "CRITERION_VERDICT_MISMATCH"}, "no call has noticed the damage")
+
+    def test_a_value_of_another_type_is_refused_by_name(self):
+        """Every column of every table holds a text, bytes, a number or nothing in turn, wherever the store lets it."""
+        ran, raw = [], []
+        for finished in (False, True):
+            journal = self.fresh()
+            root, step, top = self.branch_of_two(journal)
+            first = journal.dispatch(step, OWNER, natively)
+            binding = journal.attempt_binding(first)
+            body = BODY if finished else BODY + b"!"
+            proof = {"profile": NATIVE, "body_sha256": sha256(body), "binding_sha256": fingerprint(binding),
+                     "dispatch_transition_id": "ledger-" + fingerprint(binding)}
+            journal.bind_return_reader(lambda _binding: proof)
+            artifact = journal.save_result(first, WORKER, body, return_proof=proof)
+            calls = {"branch": (step,), "follow": (["B"],), "trace_result": (artifact,), "attempt_binding": (first,), "activation": (top,),
+                     "readiness_binding": (top,), "dispatch_grants": (first,), "transport_authority": (binding, "RESULT_RETURN"),
+                     "recover_return": (first,), "accept": (first, OWNER), "save_result": (first, WORKER, body), "dispatch": (step, OWNER, natively),
+                     "delegate": (root, OWNER, "C", WORKER, "produce", BODY), "abandon_attempt": (first, OWNER)}
+            if finished:
+                journal.accept(first, OWNER)
+                whole = journal.save_result(top, OWNER, b"all")
+                calls |= {"accept_whole": (top, OWNER, whole)}
+            else:
+                self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER)
+                choice = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                journal.deliver_activation(choice, delivered)
+                journal.confirm_readiness(choice, ready)
+                calls |= {"confirm_readiness": (choice, ready), "deliver_activation": (choice, delivered), "enable_activation": (choice,),
+                          "select_activation": (root, OWNER), "withdraw_activation": (choice, OWNER)}
+            clean = self.path.read_bytes()
+            columns = [(table["name"], column["name"])
+                       for table in journal.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                       for column in journal.db.execute(f"PRAGMA table_info({table['name']})").fetchall()]
+            for table, column in columns:
+                for damage in ("text", b"bytes", 7, 1.5, None):
+                    self.path.write_bytes(clean)
+                    with closing(sqlite3.connect(self.path)) as store:
+                        try:
+                            with store:
+                                store.execute(f'UPDATE {table} SET "{column}" = ? WHERE rowid = (SELECT max(rowid) FROM {table})', (damage,))
+                        except sqlite3.IntegrityError:
+                            continue  # the store itself does not take this value
+                    ran.append((table, column))
+                    with Lineage(self.path) as damaged:
+                        damaged.bind_return_reader(lambda _binding: proof)
+                        for name, arguments in calls.items():
+                            try:
+                                getattr(damaged, name.removesuffix("_whole"))(*arguments)
+                            except Rejected:
+                                pass
+                            except Exception as error:  # noqa: BLE001  whatever comes out is the finding
+                                raw.append((table, column, damage, name, repr(error)[:90]))
+        self.assertEqual(sorted({(t, c, type(d).__name__, n, e) for t, c, d, n, e in raw}), [])
+        self.assertGreater(len(set(ran)), 25, "the sweep reached fewer columns than the store has")
 
     def test_a_step_is_read_only_in_its_task_and_under_its_parent(self):
         journal = self.journal()
@@ -270,6 +436,10 @@ class JournalTests(unittest.TestCase):
                 self.tamper("UPDATE step SET parent = ? WHERE id = ?", parent, step)
                 self.refused("STEP_PARENT_MISMATCH", journal.branch, step)
         self.tamper("UPDATE step SET parent = ? WHERE id = ?", root, step)
+        own = canonical(journal.branch(step)["grant"])
+        self.tamper('UPDATE step SET "grant" = ? WHERE id = ?', canonical(journal.branch(root)["grant"]), step)
+        self.refused("GRANT_SNAPSHOT_MISMATCH", journal.branch, step)
+        self.tamper('UPDATE step SET "grant" = ? WHERE id = ?', own, step)
         self.tamper("UPDATE step SET parent = ? WHERE id = ?", step, root)
         self.refused("STEP_PARENT_MISMATCH", journal.branch, root)
 
@@ -498,9 +668,14 @@ class JournalTests(unittest.TestCase):
                 choice = app.select_activation(step, OWNER, actor="other", after_attempt=second)
                 if withdrawn:
                     app.withdraw_activation(choice, OWNER)
-                self.refused("ACTIVATION_SELECTION_REQUIRED", app.retry, step, OWNER, reader, after_attempt=first)
+                # The retry that was made is read again. Another one, or one after the attempt the choice follows, is not.
+                self.refused("RETRY_TARGET_MISMATCH", app.retry, step, OWNER, reader, after_attempt=first, actor="x")
+                self.assertEqual(app.retry(step, OWNER, reader, after_attempt=first), second)
                 self.assertEqual(app.dispatch(step, OWNER, reader), second)
                 self.assertTrue(app.branch(step)["active_attempt"]["confirmed"])
+                self.refused("RESULT_CRITERION_MISMATCH", app.accept, second, OWNER,
+                             app.save_result(second, WORKER, b"wrong"))
+                self.refused("ACTIVATION_SELECTION_REQUIRED", app.retry, step, OWNER, reader, after_attempt=second)
 
     def test_two_readers_of_one_delivery_record_it_once(self):
         journal = self.journal()
@@ -701,6 +876,31 @@ class JournalTests(unittest.TestCase):
         journal.accept(attempt, OWNER, journal.save_result(attempt, WORKER, BODY))
         self.assertEqual(journal.accept(whole, OWNER, artifact)["status"], "ACCEPTED")
 
+    def test_a_verdict_is_kept_while_a_child_is_pending(self):
+        answers = [ValueError("the criterion is busy"), True]
+
+        def judges(_body):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        journal = self.journal(criteria={("criterion", "1"): judges})
+        root = journal.root(OWNER, "assemble", {"id": "criterion", "version": "1"}, ("B",), 2)
+        step = journal.delegate(root, OWNER, "B", WORKER, "produce", BODY)
+        whole = journal.dispatch(root, OWNER, delivered)
+        journal.save_result(whole, OWNER, b"all")
+        self.refused("CRITERION_EVALUATION_FAILED", journal.accept, whole, OWNER)
+        self.refused("REQUIRED_CHILD_PENDING", journal.accept, whole, OWNER)
+        # It could not be judged once and has passed since, so the word of the issuer does not free the step any more.
+        journal.abandon_attempt(whole, OWNER)
+        self.refused("RETRY_REJECTION_REQUIRED", journal.retry, root, OWNER, self.fail, after_attempt=whole)
+        self.refused("REQUIRED_CHILD_PENDING", journal.accept, whole, OWNER)
+        child = journal.dispatch(step, OWNER, delivered)
+        journal.accept(child, OWNER, journal.save_result(child, WORKER, BODY))
+        self.assertEqual(journal.accept(whole, OWNER)["status"], "ACCEPTED")
+        self.assertEqual(answers, [], "the criterion judges a result once")
+
     # ---- native returns ------------------------------------------------------------------
     def test_a_native_result_needs_its_native_return(self):
         journal = self.journal()
@@ -712,8 +912,16 @@ class JournalTests(unittest.TestCase):
         save = lambda returned: journal.save_result(attempt, WORKER, BODY, return_proof=returned)
         self.refused("RETURN_READER_REQUIRED", save, proof)
         self.refused("RETURN_READER_REQUIRED", journal.recover_return, attempt)
-        with self.assertRaises(TypeError):
-            journal.bind_return_reader(None)
+        for given in ((None,), (lambda _binding: None, None)):
+            self.refused("RETURN_READER_INVALID", journal.bind_return_reader, *given)
+        failure = RuntimeError("the reader went away")
+
+        def fails(_binding):
+            raise failure
+
+        journal.bind_return_reader(fails)
+        for call in (lambda: save(proof), lambda: journal.recover_return(attempt)):
+            self.assertIs(self.refused("RETURN_UNCONFIRMED", call).__cause__, failure)
         journal.bind_return_reader(lambda _binding: proof)
         self.refused("RETURN_PROOF_REQUIRED", journal.save_result, attempt, WORKER, BODY)
         self.refused("RETURN_PROOF_MISMATCH", save, {**proof, "more": object()})
@@ -743,8 +951,9 @@ class JournalTests(unittest.TestCase):
         journal.bind_return_reader(lambda _binding: proof)
         self.assertEqual(journal.trace_result(artifact)["return_proof"], proof)
         self.refused("RESULT_ALREADY_RECORDED", save, None)
-        journal.bind_return_reader(lambda _binding: None)
-        self.refused("RETURN_UNCONFIRMED", journal.trace_result, artifact)
+        for reader in (lambda _binding: None, fails):
+            journal.bind_return_reader(reader)
+            self.refused("RETURN_UNCONFIRMED", journal.trace_result, artifact)
         journal.bind_return_reader(lambda _binding: proof)
         journal.db.execute("PRAGMA foreign_keys = OFF")
         name = journal.db.execute("SELECT id FROM return_proof").fetchone()[0]
@@ -782,7 +991,7 @@ class JournalTests(unittest.TestCase):
     def test_a_return_by_capsule_is_held_field_by_field(self):
         dispatch = {"id": "AB" * 32, "capsule_sha256": "c" * 64}
         transport = {"attempt_id": "courier-1"}
-        check = self.journal()._check_return
+        check = partial(self.journal()._check_return, stored=False)
 
         def returned(doc=(), permit=(), seed=(), courier=(), proof=()):
             document = {"kind": "result_record", "schema": 1, "capsule": dispatch["capsule_sha256"], "task_id": "t",
@@ -1139,7 +1348,524 @@ class JournalTests(unittest.TestCase):
                 chosen = leaf(journal.select_activation(step, OWNER, actor="x", after_attempt=plain))
                 self.assertEqual(chosen["activation"]["anchor"], anchor)
                 self.assertEqual(chosen["activation"]["previous_attempt"], plain)
-                self.assertEqual(chosen["previous_grant_id"], leaf(plain)["id"])
+                # The Ledger may never have seen the grant of an attempt whose delivery is not confirmed.
+                self.assertEqual(chosen.get("previous_grant_id"), leaf(plain)["id"] if prove is delivered else None)
+
+    # ---- giving up ---------------------------------------------------------------------------
+    def silent(self, journal, step, after=None):
+        """The attempt of a dispatch, or of a retry after another one, that nobody has confirmed. The Ledger has no return of it."""
+        journal.bind_return_reader(lambda _binding: None)
+        call = (lambda prove: journal.dispatch(step, OWNER, prove)) if after is None else (
+            lambda prove: journal.retry(step, OWNER, prove, **after))
+        self.refused("DISPATCH_OUTCOME_UNKNOWN", call, lambda _binding: None)
+        return journal.branch(step)["active_attempt"]["id"]
+
+    def test_only_the_issuer_gives_up_and_only_the_attempt_it_waits_for(self):
+        journal = self.journal()
+        root, step, top = self.branch_of_two(journal)
+        for unknown in ("none", None, [top]):
+            with self.subTest(attempt=unknown):
+                self.refused("ATTEMPT_UNKNOWN", journal.abandon_attempt, unknown, OWNER)
+        choice = journal.select_activation(step, OWNER)
+        self.refused("ISSUER_MISMATCH", journal.abandon_attempt, choice, WORKER)
+        self.refused("STEP_OUTSIDE_TASK", self.journal(task_id="other").abandon_attempt, choice, OWNER)
+        self.refused("ACTIVATION_NOT_ENABLED", journal.abandon_attempt, choice, OWNER)
+        journal.withdraw_activation(choice, OWNER)
+        self.refused("ACTIVATION_WITHDRAWN", journal.abandon_attempt, choice, OWNER)
+        running = self.enabled(journal, step, OWNER, after_attempt=choice)
+        self.assertNotIn("abandoned", journal.branch(step)["active_attempt"])
+        for app in (journal, journal, self.journal()):
+            self.assertEqual(app.abandon_attempt(running, OWNER), running)
+        self.refused("ISSUER_MISMATCH", journal.abandon_attempt, running, WORKER)
+        self.assertEqual([event["ref"] for event in journal.branch(step)["history"]
+                          if event["kind"] == "attempt_abandoned"], [running])
+        self.assertIs(self.journal().branch(step)["active_attempt"]["abandoned"], True)
+        later = self.enabled(journal, step, OWNER, actor="x", after_attempt=running)
+        self.assertEqual(journal.abandon_attempt(running, OWNER), running)
+        self.assertNotIn("abandoned", journal.branch(step)["active_attempt"])
+        journal.accept(later, OWNER, journal.save_result(later, "x", BODY))
+        self.refused("STEP_CLOSED", journal.abandon_attempt, later, OWNER)
+        journal = self.fresh()
+        _root, step, first = self.attempted(journal)
+        self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER, journal.save_result(first, WORKER, b"wrong"))
+        journal.retry(step, OWNER, delivered, after_attempt=first)
+        self.refused("ATTEMPT_SUPERSEDED", journal.abandon_attempt, first, OWNER)
+
+    def test_a_successor_starts_once_the_silent_executor_is_given_up(self):
+        for again in ({"actor": "x"}, {"model": "m", "model_version": "2"}, {"model": "m", "model_version": "1"}):
+            with self.subTest(successor=again):
+                journal = self.fresh()
+                _root, step, _top = self.branch_of_two(journal)
+                running = self.enabled(journal, step, OWNER, model="m", model_version="1")
+                same = again == {"model": "m", "model_version": "1"}
+                if same:
+                    self.refused("ACTIVATION_TARGET_UNCHANGED", journal.select_activation, step, OWNER, **again, after_attempt=running)
+                    journal.abandon_attempt(running, OWNER)
+                chosen = journal.select_activation(step, OWNER, **again, after_attempt=running)
+                self.assertEqual(journal.select_activation(step, OWNER, **again, after_attempt=running), chosen)
+                journal.deliver_activation(chosen, delivered)
+                journal.confirm_readiness(chosen, ready)
+                if not same:
+                    self.refused("PREVIOUS_OUTCOME_UNRESOLVED", journal.enable_activation, chosen)
+                    self.journal().abandon_attempt(running, OWNER)
+                self.assertEqual(journal.branch(step)["active_attempt"]["id"], running)
+                journal.enable_activation(chosen)
+                self.assertEqual(journal.branch(step)["active_attempt"]["id"], chosen)
+                self.refused("ATTEMPT_SUPERSEDED", journal.save_result, running, WORKER, BODY)
+                actor = again.get("actor", WORKER)
+                self.assertEqual(journal.accept(chosen, OWNER, journal.save_result(chosen, actor, BODY))["status"], "ACCEPTED")
+
+    def test_a_late_result_counts_until_a_successor_starts(self):
+        journal = self.journal()
+        _root, step, _top = self.branch_of_two(journal)
+        running = self.enabled(journal, step, OWNER)
+        journal.abandon_attempt(running, OWNER)
+        binding = journal.attempt_binding(running)
+        self.assertEqual(journal.transport_authority(binding, "RESULT_RETURN"), {"closed": False, "current": True})
+        chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=running)
+        journal.deliver_activation(chosen, delivered)
+        journal.confirm_readiness(chosen, ready)
+        self.assertEqual(journal.accept(running, OWNER, journal.save_result(running, WORKER, BODY))["status"], "ACCEPTED")
+        self.refused("STEP_CLOSED", journal.enable_activation, chosen)
+        self.assertFalse(journal.branch(step)["waiting"])
+
+    def test_a_result_that_came_back_is_judged_before_a_successor_starts(self):
+        for body in (BODY, b"wrong"):
+            for way in ("a choice", "a retry"):
+                with self.subTest(result=body, successor=way):
+                    journal = self.fresh()
+                    if way == "a choice":
+                        _root, step, _top = self.branch_of_two(journal)
+                        first = self.enabled(journal, step, OWNER)
+                        chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                        journal.deliver_activation(chosen, delivered)
+                        journal.confirm_readiness(chosen, ready)
+                        start, code = (lambda: journal.enable_activation(chosen)), "PREVIOUS_OUTCOME_UNRESOLVED"
+                    else:
+                        _root, step, first = self.attempted(journal)
+                        start = lambda: journal.retry(step, OWNER, delivered, after_attempt=first)
+                        code = "RETRY_REJECTION_REQUIRED"
+                    journal.abandon_attempt(first, OWNER)
+                    journal.save_result(first, WORKER, body)
+                    self.refused(code, start)
+                    if body == BODY:
+                        self.assertEqual(journal.accept(first, OWNER)["status"], "ACCEPTED")
+                        self.refused("STEP_CLOSED", start)
+                    else:
+                        self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER)
+                        start()
+                        self.assertNotEqual(journal.branch(step)["active_attempt"]["id"], first)
+        # What passed waits for the children of its step, and no other attempt does the work again.
+        journal = self.fresh()
+        root, _step = self.assigned(journal)
+        whole = journal.dispatch(root, OWNER, delivered)
+        journal.save_result(whole, OWNER, b"all")
+        journal.abandon_attempt(whole, OWNER)
+        self.refused("REQUIRED_CHILD_PENDING", journal.accept, whole, OWNER)
+        self.refused("RETRY_REJECTION_REQUIRED", journal.retry, root, OWNER, self.fail, after_attempt=whole)
+
+    def test_a_result_that_no_criterion_can_judge_holds_the_step_no_longer_than_its_issuer_wants(self):
+        def breaks(_body):
+            raise ValueError("no form that this criterion reads")
+
+        for criterion, code in ((breaks, "CRITERION_EVALUATION_FAILED"), (len, "CRITERION_VERDICT_INVALID")):
+            for first in ("the criterion", "the issuer"):
+                with self.subTest(refusal=code, first=first):
+                    journal = self.fresh(criteria={("criterion", "1"): criterion})
+                    _root, step, attempt = self.attempted(journal, expected={"id": "criterion", "version": "1"})
+                    artifact = journal.save_result(attempt, WORKER, b"wrong")
+                    acts = [lambda: [self.refused(code, journal.accept, attempt, OWNER) for _ in range(2)],
+                            lambda: journal.abandon_attempt(attempt, OWNER)]
+                    for act in acts if first == "the criterion" else reversed(acts):
+                        self.refused("RETRY_REJECTION_REQUIRED", journal.retry, step, OWNER, self.fail, after_attempt=attempt)
+                        act()
+                    second = journal.retry(step, OWNER, delivered, after_attempt=attempt)
+                    self.assertEqual(journal.branch(step)["active_attempt"]["id"], second)
+                    self.assertEqual([event["ref"] for event in journal.branch(step)["history"]
+                                      if event["kind"] == "criterion_failed"], [artifact])
+
+    def test_the_start_of_a_successor_asks_for_a_return_that_the_journal_has_not_seen(self):
+        def returned(binding, body=b"late"):
+            return {"profile": NATIVE, "body_sha256": sha256(body), "binding_sha256": fingerprint(binding),
+                    "dispatch_transition_id": "ledger-" + fingerprint(binding),
+                    "detail": {"payload": {"body_b64": b64encode(body).decode()}}}
+
+        def fails(_binding):
+            raise RuntimeError("the reader went away")
+
+        def store_is_locked():
+            with closing(sqlite3.connect(self.path, timeout=0)) as other:
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    return True
+                return False
+
+        for way in ("a choice", "a retry"):
+            with self.subTest(successor=way):
+                journal, asked, answers = self.fresh(), [], {"reader": returned}
+
+                def reader(binding):
+                    asked.append((binding["attempt_id"], store_is_locked()))
+                    return answers["reader"](binding)
+
+                journal.bind_return_reader(reader)
+                if way == "a choice":
+                    _root, step, _top = self.branch_of_two(journal)
+                    first = journal.select_activation(step, OWNER)
+                    journal.deliver_activation(first, natively)
+                    journal.confirm_readiness(first, ready)
+                    journal.enable_activation(first)
+                    chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                    journal.deliver_activation(chosen, natively)
+                    journal.confirm_readiness(chosen, ready)
+                    start, code = (lambda: journal.enable_activation(chosen)), "PREVIOUS_OUTCOME_UNRESOLVED"
+                else:
+                    root, step, first = self.attempted(journal, prove=natively)
+                    start = lambda: journal.retry(step, OWNER, natively, after_attempt=first)
+                    code = "RETRY_REJECTION_REQUIRED"
+                self.refused(code, start)
+                self.assertEqual(asked, [], "an attempt that still works is not asked about")
+                journal.abandon_attempt(first, OWNER)
+                self.refused("RETURN_UNREAD", start)
+                self.assertEqual(asked, [(first, True)], "the reader is asked once, with the store locked")
+                answers["reader"] = fails
+                self.refused("RETURN_UNCONFIRMED", start)
+                answers["reader"] = returned
+                self.assertEqual(journal.recover_return(first)["status"], "RESULT_STORED")
+                self.refused(code, start)
+                self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER)
+                start()
+                now = journal.branch(step)["active_attempt"]["id"]
+                self.assertNotEqual(now, first)
+                start()
+                self.assertEqual(journal.branch(step)["active_attempt"]["id"], now)
+                # One that returned nothing makes way. What comes after the start is late, and nobody asks for it.
+                journal.abandon_attempt(now, OWNER)
+                answers["reader"] = lambda binding: None
+                if way == "a choice":
+                    later = self.enabled(journal, step, OWNER, actor="y", after_attempt=now)
+                else:
+                    later = journal.retry(step, OWNER, delivered, after_attempt=now)
+                    answers["reader"] = returned
+                    self.assertEqual(journal.retry(step, OWNER, delivered, after_attempt=now), later)
+                    self.enabled(journal, root, OWNER)
+                # A result without a native return comes to this journal alone, so there is nobody to ask.
+                answers["reader"] = returned
+                asked.clear()
+                journal.abandon_attempt(later, OWNER)
+                self.enabled(journal, step, OWNER, actor="z", after_attempt=later)
+                self.assertEqual(asked, [])
+
+    def test_a_start_asks_a_reader_unless_the_delivery_is_known_to_have_gone_another_way(self):
+        for way in ("a choice", "a retry"):
+            for sent, prove, code in (("through the Ledger", natively, "RETURN_READER_REQUIRED"), ("another way", delivered, None),
+                                      ("nobody knows how", None, "RETURN_READER_REQUIRED")):
+                with self.subTest(successor=way, sent=sent):
+                    journal = self.fresh()
+                    root, step = self.assigned(journal)
+                    first = self.silent(journal, step) if prove is None else journal.dispatch(step, OWNER, prove)
+                    # Another process on the same store, which nobody gave a reader.
+                    peer = self.journal()
+                    peer.abandon_attempt(first, OWNER)
+                    if way == "a choice":
+                        self.enabled(journal, root, OWNER)
+                        chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                        journal.deliver_activation(chosen, delivered)
+                        journal.confirm_readiness(chosen, ready)
+                        start = lambda: peer.enable_activation(chosen)
+                    else:
+                        start = lambda: peer.retry(step, OWNER, delivered, after_attempt=first)
+                    if code is not None:
+                        self.refused(code, start)
+                        self.assertEqual(journal.branch(step)["active_attempt"]["id"], first)
+                        peer.bind_return_reader(lambda _binding: None)
+                    start()
+                    self.assertNotEqual(journal.branch(step)["active_attempt"]["id"], first)
+
+    def test_a_return_waits_for_the_delivery_that_the_journal_never_learned_of(self):
+        body = b"late"
+        returned = lambda binding: {
+            "profile": NATIVE, "body_sha256": sha256(body), "binding_sha256": fingerprint(binding),
+            "dispatch_transition_id": "ledger-" + fingerprint(binding), "detail": {"payload": {"body_b64": b64encode(body).decode()}}}
+        for way in ("a choice", "a retry"):
+            with self.subTest(successor=way):
+                journal = self.fresh()
+                root, step = self.assigned(journal)
+                first = self.silent(journal, step)
+                journal.abandon_attempt(first, OWNER)
+                if way == "a choice":
+                    self.enabled(journal, root, OWNER)
+                    chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                    journal.deliver_activation(chosen, natively)
+                    journal.confirm_readiness(chosen, ready)
+                    start, code = (lambda: journal.enable_activation(chosen)), "PREVIOUS_OUTCOME_UNRESOLVED"
+                else:
+                    start = lambda: journal.retry(step, OWNER, natively, after_attempt=first)
+                    code = "RETRY_REJECTION_REQUIRED"
+                journal.bind_return_reader(returned)
+                self.refused("RETURN_UNREAD", start)
+                self.refused("DISPATCH_OUTCOME_UNKNOWN", journal.recover_return, first)
+                self.assertEqual(journal.dispatch(step, OWNER, SimpleNamespace(reconcile=natively)), first)
+                self.assertEqual(journal.recover_return(first)["status"], "RESULT_STORED")
+                self.refused(code, start)
+                self.refused("RESULT_CRITERION_MISMATCH", journal.accept, first, OWNER)
+                start()
+                self.assertNotEqual(journal.branch(step)["active_attempt"]["id"], first)
+        # Nothing holds the step when the reader has seen no return.
+        journal = self.fresh()
+        _root, step = self.assigned(journal)
+        first = self.silent(journal, step)
+        journal.abandon_attempt(first, OWNER)
+        journal.bind_return_reader(lambda _binding: None)
+        self.assertNotEqual(journal.retry(step, OWNER, natively, after_attempt=first), first)
+
+    def test_an_assignment_that_was_given_up_is_not_sent_late(self):
+        journal = self.journal()
+        _root, step = self.assigned(journal)
+        ask, seen = journal.transport_authority, []
+
+        def slow(binding):
+            seen.append(ask(binding, "TASK_DELEGATE"))
+            self.journal().abandon_attempt(binding["attempt_id"], OWNER)
+            seen.extend(ask(binding, action) for action in ("TASK_DELEGATE", "RESULT_RETURN"))
+            raise OSError("the authority to send was gone")
+
+        self.refused("DISPATCH_OUTCOME_UNKNOWN", journal.dispatch, step, OWNER, slow)
+        self.assertEqual(seen, [{"closed": False, "current": True}, {"closed": False, "current": False},
+                                {"closed": False, "current": True}])
+        # What was delivered before that is still read, and it changes nothing about the abandonment.
+        reader = SimpleNamespace(reconcile=delivered)
+        attempt = journal.dispatch(step, OWNER, reader)
+        self.assertEqual(journal.branch(step)["active_attempt"], {
+            "id": attempt, "ordinal": 1, "actor": WORKER, "confirmed": True, "abandoned": True})
+
+    def test_an_assignment_that_was_taken_back_is_not_handed_to_its_prover(self):
+        """Its issuer can take it back after the attempt is reserved and before the prover is called."""
+        for way in ("a plain assignment", "a retry", "a choice"):
+            with self.subTest(way=way):
+                journal = self.fresh()
+                root, step = self.assigned(journal)
+                call = partial(journal.dispatch, step, OWNER)
+                if way == "a retry":
+                    first = self.silent(journal, step)
+                    journal.abandon_attempt(first, OWNER)
+                    call = partial(journal.retry, step, OWNER, after_attempt=first)
+                elif way == "a choice":
+                    self.enabled(journal, root, OWNER)
+                    call = partial(journal.deliver_activation, journal.select_activation(step, OWNER))
+                hand_on = journal._confirm_dispatch
+
+                def taken_back(row, *arguments):
+                    peer = self.journal()
+                    (peer.withdraw_activation if way == "a choice" else peer.abandon_attempt)(row["id"], OWNER)
+                    return hand_on(row, *arguments)
+
+                with patch.object(journal, "_confirm_dispatch", taken_back):
+                    self.refused("TRANSPORT_AUTHORITY_STALE", call, self.fail)
+
+    def test_an_authority_is_taken_back_while_no_envelope_is_stored(self):
+        """An address asks the journal and then stores. No envelope is stored from the check on until the change can be read,
+        and the connectors do not wait as well while the store is waited for."""
+        def store():
+            """What another process reads in the store, and whether it could write there."""
+            with closing(sqlite3.connect(self.path, timeout=0)) as other:
+                rows = sum(other.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("attempt", "event"))
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    return rows, "locked"
+                return rows, "free"
+
+        for call in ("give up", "withdraw", "start a choice", "start a retry"):
+            with self.subTest(call=call):
+                journal = self.fresh()
+                _root, step, _top = self.branch_of_two(journal)
+                first = journal.dispatch(step, OWNER, delivered)
+                act = partial(journal.abandon_attempt, first, OWNER)
+                if call != "give up":
+                    act()
+                    act = partial(journal.retry, step, OWNER, delivered, after_attempt=first)
+                if call in ("withdraw", "start a choice"):
+                    chosen = journal.select_activation(step, OWNER, actor="x", after_attempt=first)
+                    act = partial(journal.withdraw_activation, chosen, OWNER)
+                if call == "start a choice":
+                    journal.deliver_activation(chosen, delivered)
+                    journal.confirm_readiness(chosen, ready)
+                    act = partial(journal.enable_activation, chosen)
+                before, seen, failure = store()[0], [], OSError("the index of the connector is away")
+
+                @contextmanager
+                def hold():
+                    seen.append(store())
+                    yield
+                    seen.append(store())
+
+                def fails():
+                    raise failure
+
+                journal.bind_return_reader(lambda _binding: None, fails)
+                self.assertIs(self.refused("STORE_UNAVAILABLE", act).__cause__, failure)
+                journal.bind_return_reader(lambda _binding: None, hold)
+                act()
+                self.assertEqual(seen[0], (before, "locked"), "a connector waits only for a start that has the store")
+                self.assertGreater(seen[1], (before, "locked"), "the envelopes are held until the change is recorded")
+
+    def test_what_a_call_asks_cannot_end_its_transaction(self):
+        """A criterion, a reader of returns and a hold run inside the transaction of the journal that asks them."""
+        for asked in ("a criterion", "a reader", "a hold"):
+            with self.subTest(asked=asked):
+                inside = []
+
+                def calls_back(given=None):
+                    self.refused("STORE_UNAVAILABLE", journal.abandon_attempt, first, OWNER)
+                    inside.append(journal.db.in_transaction)
+                    return True if given == BODY else None
+
+                @contextmanager
+                def hold():
+                    if asked == "a hold":
+                        calls_back()
+                    yield
+
+                journal = self.fresh(criteria={("c", "1"): calls_back})
+                step = journal.root(OWNER, "assemble", {"id": "c", "version": "1"}, (), 0)
+                if asked == "a criterion":
+                    first = journal.dispatch(step, OWNER, delivered)
+                    journal.save_result(first, OWNER, BODY)
+                    self.assertEqual(journal.accept(first, OWNER)["status"], "ACCEPTED")
+                else:
+                    first = self.silent(journal, step)
+                    journal.abandon_attempt(first, OWNER)
+                    journal.bind_return_reader(calls_back if asked == "a reader" else lambda _binding: None, hold)
+                    journal.retry(step, OWNER, delivered, after_attempt=first)
+                    self.assertEqual(journal.branch(step)["active_attempt"]["ordinal"], 2)
+                self.assertEqual(inside, [True])
+
+    def test_a_transaction_that_somebody_else_left_open_is_not_ended(self):
+        journal = self.journal()
+        journal.db.execute("CREATE TABLE note (text TEXT)")
+        journal.db.execute("INSERT INTO note VALUES ('kept')")
+        self.refused("STORE_UNAVAILABLE", self.assigned, journal)
+        journal.db.commit()
+        self.assigned(journal)
+        self.assertEqual([row["text"] for row in journal.db.execute("SELECT text FROM note")], ["kept"])
+
+    def test_a_call_whose_transaction_ended_inside_records_nothing(self):
+        """SQLite ends a transaction itself when its disk fails, for example under a read of a criterion that then goes on."""
+        def criterion(_body):
+            if not asked:
+                asked.append("once")
+                raise ValueError("no verdict")
+            journal.db.rollback()
+            for each in (journal, self.journal()):
+                try:
+                    each.retry(step, OWNER, delivered, after_attempt=first)
+                except Rejected as refusal:
+                    asked.append(str(refusal))
+            return True
+
+        asked, journal = [], self.journal(criteria={("c", "1"): criterion})
+        step = journal.root(OWNER, "assemble", {"id": "c", "version": "1"}, (), 0)
+        first = journal.dispatch(step, OWNER, delivered)
+        journal.save_result(first, OWNER, BODY)
+        self.refused("CRITERION_EVALUATION_FAILED", journal.accept, first, OWNER)
+        journal.abandon_attempt(first, OWNER)
+        self.refused("STORE_UNAVAILABLE", journal.accept, first, OWNER)
+        self.assertEqual(asked, ["once", "STORE_UNAVAILABLE"], "the call around it is still under way, and only another journal goes on")
+        branch = journal.branch(step)
+        self.assertEqual((branch["waiting"], branch["active_attempt"]["ordinal"]), (True, 2))
+        self.assertNotIn("result_accepted", [event["kind"] for event in branch["history"]])
+
+    def test_a_connector_that_does_not_let_go_changes_no_answer_of_the_journal(self):
+        journal, failure = self.journal(), OSError("the index of the connector is away")
+        _root, step = self.assigned(journal)
+        first = self.silent(journal, step)
+        journal.abandon_attempt(first, OWNER)
+
+        @contextmanager
+        def fails():
+            yield
+            raise failure
+
+        @contextmanager
+        def swallows():
+            with suppress(Rejected):
+                yield
+
+        start = partial(journal.retry, step, OWNER, self.fail, after_attempt=first)
+        for hold in (fails, swallows):
+            journal.bind_return_reader(lambda _binding: None, hold)
+            self.refused("EXECUTOR_INVALID", start, actor=7)
+        journal.bind_return_reader(lambda _binding: None, fails)
+        self.assertIs(self.refused("ENVELOPES_STILL_HELD", start).__cause__, failure)
+        self.assertEqual(journal.branch(step)["active_attempt"]["ordinal"], 2, "the start is recorded")
+
+    def test_a_lost_assignment_is_followed_by_a_retry_that_says_so(self):
+        journal = self.journal()
+        _root, step = self.assigned(journal)
+        leaf = lambda attempt: journal.dispatch_grants(attempt)[-1]
+        first = self.silent(journal, step)
+        self.refused("RETRY_REJECTION_REQUIRED", journal.retry, step, OWNER, self.fail, after_attempt=first)
+        journal.abandon_attempt(first, OWNER)
+        again = {"after_attempt": first}
+        second = self.silent(journal, step, again)
+        self.assertEqual((leaf(second), journal.branch(step)["active_attempt"]["ordinal"]), (leaf(first), 2),
+                         "the same executor works under the same grant")
+        journal.abandon_attempt(second, OWNER)
+        third = self.silent(journal, step, {"after_attempt": second, "actor": "x"})
+        self.assertEqual({key: value for key, value in leaf(third).items() if key != "id"},
+                         {**{key: value for key, value in leaf(first).items() if key != "id"},
+                          "actor": "x", "replaces_unconfirmed": second})
+        journal.abandon_attempt(third, OWNER)
+        fourth = journal.retry(step, OWNER, delivered, after_attempt=third, actor="y")
+        self.assertEqual(leaf(fourth)["replaces_unconfirmed"], third)
+        journal.abandon_attempt(fourth, OWNER)
+        fifth = self.silent(journal, step, {"after_attempt": fourth, "actor": "z"})
+        self.assertEqual(leaf(fifth)["previous_grant_id"], leaf(fourth)["id"])
+        self.assertNotIn("replaces_unconfirmed", leaf(fifth), "the grant of a confirmed attempt is named itself")
+        # The last grant that was confirmed stays the predecessor, over a lost retry and for a choice alike.
+        journal.abandon_attempt(fifth, OWNER)
+        sixth = journal.retry(step, OWNER, delivered, after_attempt=fifth, actor="w")
+        self.assertEqual((leaf(sixth)["previous_grant_id"], leaf(sixth)["replaces_unconfirmed"]), (leaf(fourth)["id"], fifth))
+        self.assertEqual(journal.accept(sixth, OWNER, journal.save_result(sixth, "w", BODY))["status"], "ACCEPTED")
+        journal = self.fresh()
+        _root, step, _top = self.branch_of_two(journal)
+        first = journal.dispatch(step, OWNER, delivered)
+        journal.abandon_attempt(first, OWNER)
+        lost = self.silent(journal, step, {"after_attempt": first, "actor": "x"})
+        journal.abandon_attempt(lost, OWNER)
+        chosen = self.enabled(journal, step, OWNER, actor="x", after_attempt=lost)
+        self.assertEqual(leaf(chosen)["previous_grant_id"], leaf(first)["id"])
+        self.assertEqual(leaf(chosen)["activation"]["previous_attempt"], lost)
+        self.assertNotIn("replaces_unconfirmed", leaf(chosen))
+
+    def test_a_grant_that_an_earlier_attempt_brought_to_the_ledger_stays_the_predecessor(self):
+        for way in ("a choice", "a retry"):
+            with self.subTest(successor=way):
+                journal = self.fresh()
+                leaf = lambda attempt: journal.dispatch_grants(attempt)[-1]
+                root, step, first = self.attempted(journal)
+                journal.abandon_attempt(first, OWNER)
+                again = self.silent(journal, step, {"after_attempt": first})
+                self.assertEqual(leaf(again), leaf(first), "the same executor works under the same grant")
+                journal.abandon_attempt(again, OWNER)
+                if way == "a retry":
+                    later = journal.retry(step, OWNER, delivered, after_attempt=again, actor="x")
+                    self.assertEqual(leaf(later)["replaces_unconfirmed"], again)
+                else:
+                    self.enabled(journal, root, OWNER)
+                    later = journal.select_activation(step, OWNER, actor="x", after_attempt=again)
+                self.assertEqual(leaf(later)["previous_grant_id"], leaf(first)["id"])
+
+    def test_a_step_with_children_is_given_up_and_keeps_its_actor(self):
+        journal = self.journal()
+        root = journal.root(OWNER, "assemble", b"all", ("B",), 1)
+        first = self.silent(journal, root)
+        journal.abandon_attempt(first, OWNER)
+        self.refused("DELEGATION_TRANSFER_REQUIRED", journal.retry, root, OWNER, self.fail, after_attempt=first, actor="x")
+        second = journal.retry(root, OWNER, delivered, after_attempt=first)
+        self.assertEqual(journal.dispatch_grants(second), journal.dispatch_grants(first))
 
     def test_a_choice_without_an_executor_keeps_the_one_of_its_predecessor(self):
         journal = self.journal()

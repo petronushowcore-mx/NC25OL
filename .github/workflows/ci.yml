@@ -11,11 +11,14 @@ permissions:
   contents: read
 
 jobs:
+  # Two cells for each system and interpreter, one for the acceptance suite and one for the checks beside it. The suite
+  # alone took three and a half hours on the slowest runner, and a job may take six.
   acceptance:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        part: [suite, beside]
         # Linux x86_64 and ARM64, Windows x64, Windows on ARM and macOS ARM64.
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
         python-version: ["3.11", "3.12", "3.14"]
@@ -45,47 +48,72 @@ jobs:
         run: python -m pip install --require-hashes -r requirements-lock.txt
 
       - name: Run the acceptance suite
+        if: ${{ matrix.part == 'suite' }}
         run: python -B tests/run_acceptance.py
 
+      # Every step from here on belongs to the second cell. It runs also after a failed one, so that one run names every
+      # failure.
       - name: Check adapter schema ingress
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tests/test_adapter_schema_gate.py
 
       - name: Break adapter schema ingress
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tests/mutate_adapter_schema_gate.py
 
+      - name: Check the independent reader
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
+        run: python -B tests/test_reader.py
+
       - name: Break independent reader JSON refusals
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tests/mutate_reader_json.py
 
       - name: Check how the package opens SQLite files
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tests/test_sqlite_connection_hygiene.py
 
       - name: Break the check of SQLite connections
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tests/mutate_sqlite_hygiene.py
 
       - name: Check local Spectrum observations
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B -m unittest discover -s examples/spectrum_observation -p "test_*.py" -v
 
       - name: Run Spectrum observation source mutations
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B examples/spectrum_observation/mutate_spectrum_observation.py --scratch "${{ runner.temp }}"
 
       - name: Check local Spectrum source releases
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B -m unittest discover -s examples/spectrum_release -p "test_*.py" -v
 
       - name: Run Spectrum source-release mutations
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B examples/spectrum_release/mutate_spectrum_release.py --scratch "${{ runner.temp }}"
 
       - name: Check the weights-propose profile
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B -m unittest discover -s profiles/weights-propose -p "test_*.py" -v
 
       - name: Run weights-propose source mutations
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B profiles/weights-propose/mutate_weights_propose.py --scratch "${{ runner.temp }}"
+
+      - name: Check the bytes, the pins and the imports of the Lineage profile
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
+        working-directory: profiles/lineage
+        run: python -B check_package.py --imports
 
       # The report goes to a new temporary directory, so the package stays as its manifest lists it.
       - name: Reproduce the Lineage scenarios
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B reproduce.py --input reproduce-input.json
 
       - name: Check each rule of the Lineage journal and of its runner adapter
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B -m unittest test_lineage test_runner_readiness
 
@@ -94,6 +122,7 @@ jobs:
       # file's bytes as committed, since the profile checks their digest. Each scenario runs in a working
       # directory of its own.
       - name: Fetch the Coura connector the Lineage profile pins
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         shell: bash
         run: |
           commit=$(python -c "import json; print(json.load(open('profiles/lineage/ledger_profile/dependency-pins.json'))['coura']['commit'])")
@@ -101,24 +130,29 @@ jobs:
           git -C "${{ runner.temp }}/lineage-deps/coura" -c core.autocrlf=false -c advice.detachedHead=false checkout --quiet --detach "$commit"
 
       - name: Check the Lineage profile
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B ledger_profile/test_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-profile"
 
       - name: Check the Lineage profile in demonstration mode
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B ledger_profile/test_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-profile-demonstration" --demonstration
 
       - name: Check the Lineage profile switch
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B ledger_profile/test_switch_profile.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-switch"
 
       - name: Check each rule of the Lineage profile
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         run: python -B ledger_profile/test_profile_checks.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-checks"
 
       # Bash stops at the first failing command on every runner, so a failing working mode is not hidden
       # behind a passing demonstration mode.
       - name: Check the Lineage profile's execution read
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         working-directory: profiles/lineage
         shell: bash
         run: |
@@ -126,6 +160,7 @@ jobs:
           python -B ledger_profile/test_execution_read.py --deps "${{ runner.temp }}/lineage-deps" --work "${{ runner.temp }}/lineage-read-demonstration" --demonstration
 
       - name: Build the source bundle and verify it is manifest-bound
+        if: ${{ !cancelled() && matrix.part == 'beside' }}
         run: python -B tools/build_review_bundle.py --output "${{ runner.temp }}/review-bundle.md"
 
   # The Rust reader of the event chain, held to the vectors the Python reference writes.

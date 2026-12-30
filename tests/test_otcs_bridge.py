@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import itertools
 import json
 import sqlite3
 from pathlib import Path
@@ -5690,6 +5691,174 @@ class OTCSBridgeRegressions(unittest.TestCase):
                     self.assertEqual((client.calls, client.effects), (1, int(port == "appends")))
                 at += 1
             self.assertGreater(readings, 6, "the clock was read too few times to mean anything")
+
+    def test_a_clock_that_names_no_time_once_is_refused_by_name(self) -> None:
+        """Such a reading, wherever it falls, has the engine's own code, and a later recovery ends the row."""
+        class NamesNoTimeOnce:
+            def __init__(self, clock, answer) -> None:
+                self.clock, self.answer, self.at, self.readings = clock, answer, 0, 0
+
+            def now(self):
+                self.readings += 1
+                return self.answer if self.readings == self.at else self.clock.now()
+
+        for (answer, code), refusal in itertools.product(((None, "CLOCK_VALUE"), ("2026-08-01T10:00:00Z", "CLOCK_VALUE"),
+                                                          (datetime(2026, 8, 1, 10), "TIMEZONE_REQUIRED")), (None, "OTCS_STALE_HEAD")):
+            readings = 0
+            for at in range(1000):  # the first run has no such reading and counts them all
+                if at > readings:
+                    break
+                with self.subTest(answer=answer, refusal=refusal, reading=at):
+                    self.setUp()
+                    client = FakeOTCSClient(self.bundle["downstream_receipt"], reject_code=refusal)
+                    clock = NamesNoTimeOnce(self.clock, answer)
+                    worker = self.worker(client, clock)
+                    clock.at, clock.readings = at, 0
+                    if not at:
+                        worker.execute(*self.submission())
+                        readings = clock.readings
+                        continue
+                    with self.assertRaises(ContractViolation) as raised:
+                        worker.execute(*self.submission())
+                    self.assertEqual(raised.exception.code, code)
+                    later, key = self.bridge(client), self.operation_key()
+                    row = later.outbox_record(*key)
+                    # A refusal of the port that got no time of its own is not stored, and the refusal of a retry settles nothing.
+                    unstored = refusal and client.calls and row["state"] == "CALLING"
+                    if row is None:
+                        later.execute(*self.submission())
+                    else:
+                        if row["state"] == "CALLING":  # held by the lease of the call that failed
+                            self.clock.advance(seconds=later._call_lease_seconds)
+                        with suppress(OTCSReconciliationRequired):
+                            later.recover(*key)
+                    ends = "RECONCILIATION_REQUIRED" if unstored else "LOCAL_FAILED" if refusal else "LOCAL_COMMITTED"
+                    self.assertEqual((later.outbox_record(*key)["state"], client.effects), (ends, 0 if refusal else 1))
+            self.assertGreater(readings, 6, "the clock was read too few times to mean anything")
+
+    def test_a_recovery_from_inside_a_call_of_the_engine_leaves_the_row_as_it_is(self) -> None:
+        """A clock of the engine recovers a row here. The engine refuses that report, which says nothing of the permit."""
+        class Recovers:
+            def now(this):
+                if not inside:
+                    inside.append("asked")
+                    with self.assertRaises(ContractViolation) as raised:
+                        bridge.recover(*key)
+                    inside[0] = raised.exception.code
+                return self.clock.now()
+
+        for options, stored, ends in (({}, "DOWNSTREAM_COMMITTED", "LOCAL_COMMITTED"),
+                                      ({"reject_code": "OTCS_STALE_HEAD"}, "DOWNSTREAM_REJECTED", "LOCAL_FAILED")):
+            with self.subTest(stored=stored):
+                self.setUp()
+                client, key, inside = FakeOTCSClient(self.bundle["downstream_receipt"], **options), self.operation_key(), []
+                bridge = self.bridge(client)
+                with patch.object(self.engine, "commit_execution", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    bridge.execute(*self.submission())
+                row = bridge.outbox_record(*key)
+                self.assertEqual(row["state"], stored)
+                with patch.object(self.engine, "clock", Recovers()):
+                    self.engine.architect_permit_verification(row["permit_hash"], ROLE_ARCHITECT, state_anchor_hash="0" * 64)
+                self.assertEqual((inside, bridge.outbox_record(*key)["state"]), (["ENGINE_CALL_NESTED"], stored))
+                bridge.recover(*key)
+                self.assertEqual((bridge.outbox_record(*key)["state"], client.calls), (ends, 1))
+
+    def test_a_check_that_outlasts_the_lease_or_the_permit_sends_nothing(self) -> None:
+        """The check under the lease can wait for a signing service, here for longer than the lease or the permit lasts."""
+        for waits, lease, said, state in (
+                (120, 120, "OTCS_LEASE_LOST", "PREPARED"), (300, 120, "NOT_EXECUTED", "NOT_EXECUTED"),
+                (300, 900, "NOT_EXECUTED", "NOT_EXECUTED"), (299, 900, "COMMITTED", "LOCAL_COMMITTED")):
+            with self.subTest(waits=waits, lease=lease):
+                self.setUp()
+                client, checks = FakeOTCSClient(self.bundle["downstream_receipt"]), []
+                bridge = OTCSBridge(self.engine, client, self.outbox_path, call_lease_seconds=lease)
+                verify = self.engine.architect_permit_verification
+
+                def slow(*args, **options):
+                    answer = verify(*args, **options)
+                    checks.append(answer)
+                    if len(checks) == 2:  # the first one runs before the lease
+                        self.clock.advance(seconds=waits)
+                    return answer
+
+                with patch.object(self.engine, "architect_permit_verification", slow):
+                    try:
+                        answer = bridge.execute(*self.submission())["status"]
+                    except OTCSBridgeError as exc:
+                        answer = exc.code
+                self.assertEqual((answer, bridge.outbox_record(*self.operation_key())["state"], client.calls),
+                                 (said, state, int(said == "COMMITTED")), "[CONTRACT:check_in_time]")
+                if state == "PREPARED":
+                    self.assertEqual(bridge.recover(*self.operation_key())["status"], "COMMITTED")
+
+    def test_a_worker_that_reads_the_lease_of_another_sends_nothing(self) -> None:
+        """It stalls between writing its lease and reading the row back, and by then another worker holds the row."""
+        client, key = FakeOTCSClient(self.bundle["downstream_receipt"]), self.operation_key()
+        bridge, other = self.bridge(client), self.worker(client, self.clock)
+        read = bridge._outbox.get
+
+        def stalled(*selectors):
+            row = read(*selectors)
+            if row is not None and row["state"] == "CALLING":
+                bridge._outbox.get = read
+                self.clock.advance(seconds=121)
+                now = self.clock.now()
+                row = other._outbox.transition(
+                    *key, {"CALLING"}, "CALLING", lease=("f" * 32, lambda: utc_text(now + timedelta(seconds=120))), now=now)
+            return row
+
+        bridge._outbox.get = stalled
+        try:
+            answer = bridge.execute(*self.submission())["status"]
+        except OTCSBridgeError as exc:
+            answer = exc.code
+        self.assertEqual((answer, bridge.outbox_record(*key)["lease_owner"], client.calls), ("OTCS_LEASE_LOST", "f" * 32, 0),
+                         "[CONTRACT:own_lease]")
+
+    def test_a_submission_another_worker_admitted_is_answered_from_its_row(self) -> None:
+        """The other worker has it between this one's look at the outbox and its question to the engine. Its grant is withdrawn
+        then, its permit is spent or ends, this one asks for something else, or the other one ended before its row."""
+        class LosesItsAnswer(FakeOTCSClient):
+            def append_event(self, request):
+                super().append_event(request)
+                raise ConnectionError("the answer was lost")
+
+        def ends_before_its_row(*_arguments):
+            raise ConnectionError("the process ended")
+
+        def something_else():
+            operation, intent, evidence = copy.deepcopy(self.submission())
+            evidence["items"][0]["ref"] += "/changed"
+            return operation, intent, evidence
+
+        expires = lambda: self.clock.advance(seconds=300)
+        for port, prepare, later, asks, expected in (
+            (LosesItsAnswer, None, self._revoke_the_grant, self.submission, ("OTCS_RECOVERY_REQUIRED", 1)),
+            (LosesItsAnswer, None, expires, self.submission, ("OTCS_RECOVERY_REQUIRED", 1)),
+            (FakeOTCSClient, None, lambda: None, self.submission, ("COMMITTED", 1)),
+            (FakeOTCSClient, None, lambda: None, something_else, ("OTCS_IDEMPOTENCY_CONFLICT", 1)),
+            (FakeOTCSClient, ends_before_its_row, expires, self.submission, ("PERMIT_EXPIRED", 0)),
+        ):
+            with self.subTest(expected=expected, port=port.__name__):
+                self.setUp()
+                client = port(self.bundle["downstream_receipt"])
+                late, first = self.bridge(client), self.worker(client, self.clock)
+                look = late._outbox.get
+                first._outbox.prepare = prepare or first._outbox.prepare
+
+                def another_worker_first(*selectors):
+                    row, late._outbox.get = look(*selectors), look
+                    with suppress(ConnectionError):
+                        first.execute(*self.submission())
+                    later()
+                    return row
+
+                late._outbox.get = another_worker_first
+                try:
+                    said = late.execute(*asks())["status"]
+                except (ContractViolation, OTCSBridgeError) as exc:
+                    said = exc.code
+                self.assertEqual((said, client.effects), expected, "[CONTRACT:the_row_answers]")
 
     def test_a_worker_whose_clock_reads_before_the_permit_sends_nothing(self) -> None:
         """Such a clock judges no permit. The row stays, and a worker with the right time ends it."""

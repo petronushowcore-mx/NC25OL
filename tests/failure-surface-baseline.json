@@ -1,46 +1,42 @@
 {
   "accepted_regression": {
     "losses": [
-      "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_state_witness.py:readinto:caught-parser-sentinel#0']"
+      "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_otcs_bridge.py:_advance:re-raise#6', 'sdk/python/nc25_otcs_bridge.py:execute:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:execute:re-raise#1', 'sdk/python/nc25_state_witness.py:left:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:reach:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:reach:re-raise#0']",
+      "REGENERATION_LOSES:assertion_sites ['engine|DECLARATION_OUTSIDE_VALIDITY|test_semantic_contracts.SemanticContractTests.test_a_report_made_by_the_clock_of_another_report_leaves_no_refusal_beside_the_execution@assertEqual', 'engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_an_answer_is_refused_when_exactly_nothing_is_left_of_its_time@assertRaisesRegex']"
     ],
     "previous": {
       "losses": [
-        "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_otcs_bridge.py:_advance:re-raise#4', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#5', 'sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#1', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#2']",
-        "REGENERATION_LOSES:asserted_codes ['AUTHORITY_NOT_YET_VALID']",
-        "REGENERATION_LOSES:assertion_sites ['engine|AUTHORITY_NOT_YET_VALID|test_contract_regressions.ContractRegressions.test_evidence_resolver_does_not_run_before_authority_or_binding_failures@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.BankingConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.DocumentReleaseConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.OTCSConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex']",
-        "REGENERATION_LOSES:constructed_engine_codes ['AUTHORITY_NOT_YET_VALID']",
-        "REGENERATION_GROWS_DEBT ['AUTHORITY_NOT_YET_VALID']",
-        "REGENERATION_LOSES:witnessed_codes ['AUTHORITY_NOT_YET_VALID']"
+        "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_state_witness.py:readinto:caught-parser-sentinel#0']"
       ],
       "previous": {
         "losses": [
-          "REGENERATION_LOSES:assertion_sites ['bridge|OTCS_OUTBOX_COLUMNS|test_otcs_bridge.OTCSBridgeRegressions.test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name@assertEqual', 'engine|AUTHORITY_REVOKED|test_universal_connection.BankingConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|AUTHORITY_REVOKED|test_universal_connection.DocumentReleaseConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|AUTHORITY_REVOKED|test_universal_connection.OTCSConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.BankingConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.DocumentReleaseConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.OTCSConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex']"
+          "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_otcs_bridge.py:_advance:re-raise#4', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#5', 'sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#1', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#2']",
+          "REGENERATION_LOSES:asserted_codes ['AUTHORITY_NOT_YET_VALID']",
+          "REGENERATION_LOSES:assertion_sites ['engine|AUTHORITY_NOT_YET_VALID|test_contract_regressions.ContractRegressions.test_evidence_resolver_does_not_run_before_authority_or_binding_failures@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.BankingConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.DocumentReleaseConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex', 'engine|AUTHORITY_NOT_YET_VALID|test_universal_connection.OTCSConnectionTests.test_each_refusal_that_invalidates_a_permit_at_commit_records_its_report@assertRaisesRegex']",
+          "REGENERATION_LOSES:constructed_engine_codes ['AUTHORITY_NOT_YET_VALID']",
+          "REGENERATION_GROWS_DEBT ['AUTHORITY_NOT_YET_VALID']",
+          "REGENERATION_LOSES:witnessed_codes ['AUTHORITY_NOT_YET_VALID']"
         ],
         "previous": {
           "losses": [
-            "REGENERATION_LOSES:assertion_sites ['bridge|OTCS_OUTBOX_COLUMNS|test_otcs_bridge.OTCSBridgeRegressions.test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable@assertEqual']"
+            "REGENERATION_LOSES:assertion_sites ['bridge|OTCS_OUTBOX_COLUMNS|test_otcs_bridge.OTCSBridgeRegressions.test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name@assertEqual', 'engine|AUTHORITY_REVOKED|test_universal_connection.BankingConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|AUTHORITY_REVOKED|test_universal_connection.DocumentReleaseConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|AUTHORITY_REVOKED|test_universal_connection.OTCSConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.BankingConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.DocumentReleaseConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex', 'engine|EXECUTION_UNKNOWN|test_universal_connection.OTCSConnectionTests.test_a_refused_report_of_a_revoked_permit_is_recorded_once@assertRaisesRegex']"
           ],
           "previous": {
             "losses": [
-              "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_state_witness.py:_exchange:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#1', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#2', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#3', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#4', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#5', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#6', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#1', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#2', 'sdk/python/nc25_state_witness.py:invoke:re-raise#0', 'sdk/python/nc25_state_witness.py:invoke:re-raise#1', 'sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#0']"
+              "REGENERATION_LOSES:assertion_sites ['bridge|OTCS_OUTBOX_COLUMNS|test_otcs_bridge.OTCSBridgeRegressions.test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable@assertEqual']"
             ],
             "previous": {
               "losses": [
-                "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_otcs_bridge.py:_advance:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#2', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#3', 'sdk/python/nc25_otcs_bridge.py:_connect:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_connect:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_permit_not_live_reason:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_permit_not_live_reason:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_translate:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#1', 'sdk/python/nc25_universal_adapter.py:__call__:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#1', 'sdk/python/nc25_universal_ledger.py:_restore_state:integrity-translation-of-engine-code#0', 'sdk/python/nc25_universal_ledger.py:_restore_state:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_translate:re-raise#0', 'sdk/python/nc25_universal_ledger.py:begin_immediate:re-raise#0', 'sdk/python/nc25_universal_ledger.py:canonical_json:re-raise#0', 'sdk/python/nc25_universal_ledger.py:commit_execution:re-raise#0', 'sdk/python/nc25_universal_ledger.py:evaluate_intent:re-raise#0', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#0', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#1', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#2', 'sdk/python/nc25_universal_ledger.py:read:re-raise#0', 'sdk/python/nc25_universal_ledger.py:refuse_stored_artefact:re-raise#0']"
+                "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_state_witness.py:_exchange:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#1', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#2', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#3', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#4', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#5', 'sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#6', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#0', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#1', 'sdk/python/nc25_state_witness.py:do_POST:caught-parser-sentinel#2', 'sdk/python/nc25_state_witness.py:invoke:re-raise#0', 'sdk/python/nc25_state_witness.py:invoke:re-raise#1', 'sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#0']"
               ],
               "previous": {
                 "losses": [
-                  "REGENERATION_LOSES:constructed_wire_codes ['LEDGER_TAMPERED']",
-                  "REGENERATION_LOSES:foreign_translated_codes ['LEDGER_TAMPERED']"
+                  "REGENERATION_GROWS_DYNAMIC ['sdk/python/nc25_otcs_bridge.py:_advance:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#2', 'sdk/python/nc25_otcs_bridge.py:_advance:re-raise#3', 'sdk/python/nc25_otcs_bridge.py:_connect:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_connect:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_permit_not_live_reason:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_permit_not_live_reason:re-raise#1', 'sdk/python/nc25_otcs_bridge.py:_translate:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#0', 'sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#1', 'sdk/python/nc25_universal_adapter.py:__call__:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_connect:re-raise#1', 'sdk/python/nc25_universal_ledger.py:_restore_state:integrity-translation-of-engine-code#0', 'sdk/python/nc25_universal_ledger.py:_restore_state:re-raise#0', 'sdk/python/nc25_universal_ledger.py:_translate:re-raise#0', 'sdk/python/nc25_universal_ledger.py:begin_immediate:re-raise#0', 'sdk/python/nc25_universal_ledger.py:canonical_json:re-raise#0', 'sdk/python/nc25_universal_ledger.py:commit_execution:re-raise#0', 'sdk/python/nc25_universal_ledger.py:evaluate_intent:re-raise#0', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#0', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#1', 'sdk/python/nc25_universal_ledger.py:locked:re-raise#2', 'sdk/python/nc25_universal_ledger.py:read:re-raise#0', 'sdk/python/nc25_universal_ledger.py:refuse_stored_artefact:re-raise#0']"
                 ],
                 "previous": {
                   "losses": [
-                    "REGENERATION_LOSES:engine_refusal_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
-                    "REGENERATION_LOSES:constructed_engine_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
-                    "REGENERATION_LOSES:constructed_wire_codes ['EXECUTION_BINDING_MISMATCH']",
-                    "REGENERATION_GROWS_DEBT ['OBSERVER_EXPORT_ENGINE', 'OBSERVER_EXPORT_SIGNER']",
-                    "REGENERATION_LOSES:witnessed_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
-                    "REGENERATION_LOSES:constructed_wire_codes ['ACTIVATE_BODY', 'ACTIVATION_EVIDENCE_REQUIRED', 'AMBIGUITY_FLAGS', 'AUTHORITY_ACTIONS', 'AUTHORITY_BINDING_MISMATCH', 'AUTHORITY_EVIDENCE_REQUIRED', 'AUTHORITY_GRANT_FIELDS', 'AUTHORITY_IDENTIFIER', 'AUTHORITY_MESSAGE_TYPE', 'AUTHORITY_TARGETS', 'DOWNSTREAM_RECEIPT_HASH', 'EVIDENCE_BUNDLE_FIELDS', 'EVIDENCE_HASH', 'EVIDENCE_INTENT_MISMATCH', 'EVIDENCE_ITEM', 'EVIDENCE_ITEMS', 'EVIDENCE_MESSAGE_TYPE', 'EVIDENCE_REFERENCE', 'EVIDENCE_STATUS', 'EVIDENCE_TYPE', 'EXECUTION_CONNECTOR', 'EXECUTION_FIELDS', 'EXECUTION_MESSAGE_TYPE', 'EXECUTION_OUTCOME', 'EXECUTION_PERMIT_HASH', 'EXECUTION_STATE_ANCHOR', 'INTENT_BINDING', 'INTENT_FIELDS', 'INTENT_HASH', 'INTENT_IDENTIFIER', 'INTENT_MESSAGE_TYPE', 'INTENT_SCOPE', 'INTENT_SCOPE_DIMENSION', 'INVALID_TIMESTAMP', 'OPERATOR_BODY', 'RESOURCE_CLAIMS', 'RESOURCE_CLAIM_AMOUNT', 'RESOURCE_CLAIM_ID', 'REVOCATION_ACTOR', 'REVOCATION_DECLARATION_HASH', 'REVOCATION_EVIDENCE_REQUIRED', 'REVOCATION_FIELDS', 'REVOCATION_GRANT_ID', 'REVOCATION_MESSAGE_TYPE', 'REVOCATION_REASON']"
+                    "REGENERATION_LOSES:constructed_wire_codes ['LEDGER_TAMPERED']",
+                    "REGENERATION_LOSES:foreign_translated_codes ['LEDGER_TAMPERED']"
                   ],
                   "previous": {
                     "losses": [
@@ -48,25 +44,36 @@
                       "REGENERATION_LOSES:constructed_engine_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
                       "REGENERATION_LOSES:constructed_wire_codes ['EXECUTION_BINDING_MISMATCH']",
                       "REGENERATION_GROWS_DEBT ['OBSERVER_EXPORT_ENGINE', 'OBSERVER_EXPORT_SIGNER']",
-                      "REGENERATION_LOSES:witnessed_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']"
+                      "REGENERATION_LOSES:witnessed_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
+                      "REGENERATION_LOSES:constructed_wire_codes ['ACTIVATE_BODY', 'ACTIVATION_EVIDENCE_REQUIRED', 'AMBIGUITY_FLAGS', 'AUTHORITY_ACTIONS', 'AUTHORITY_BINDING_MISMATCH', 'AUTHORITY_EVIDENCE_REQUIRED', 'AUTHORITY_GRANT_FIELDS', 'AUTHORITY_IDENTIFIER', 'AUTHORITY_MESSAGE_TYPE', 'AUTHORITY_TARGETS', 'DOWNSTREAM_RECEIPT_HASH', 'EVIDENCE_BUNDLE_FIELDS', 'EVIDENCE_HASH', 'EVIDENCE_INTENT_MISMATCH', 'EVIDENCE_ITEM', 'EVIDENCE_ITEMS', 'EVIDENCE_MESSAGE_TYPE', 'EVIDENCE_REFERENCE', 'EVIDENCE_STATUS', 'EVIDENCE_TYPE', 'EXECUTION_CONNECTOR', 'EXECUTION_FIELDS', 'EXECUTION_MESSAGE_TYPE', 'EXECUTION_OUTCOME', 'EXECUTION_PERMIT_HASH', 'EXECUTION_STATE_ANCHOR', 'INTENT_BINDING', 'INTENT_FIELDS', 'INTENT_HASH', 'INTENT_IDENTIFIER', 'INTENT_MESSAGE_TYPE', 'INTENT_SCOPE', 'INTENT_SCOPE_DIMENSION', 'INVALID_TIMESTAMP', 'OPERATOR_BODY', 'RESOURCE_CLAIMS', 'RESOURCE_CLAIM_AMOUNT', 'RESOURCE_CLAIM_ID', 'REVOCATION_ACTOR', 'REVOCATION_DECLARATION_HASH', 'REVOCATION_EVIDENCE_REQUIRED', 'REVOCATION_FIELDS', 'REVOCATION_GRANT_ID', 'REVOCATION_MESSAGE_TYPE', 'REVOCATION_REASON']"
                     ],
-                    "reason": "Strict A removes format-only declaration fields, not externally established facts"
+                    "previous": {
+                      "losses": [
+                        "REGENERATION_LOSES:engine_refusal_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
+                        "REGENERATION_LOSES:constructed_engine_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']",
+                        "REGENERATION_LOSES:constructed_wire_codes ['EXECUTION_BINDING_MISMATCH']",
+                        "REGENERATION_GROWS_DEBT ['OBSERVER_EXPORT_ENGINE', 'OBSERVER_EXPORT_SIGNER']",
+                        "REGENERATION_LOSES:witnessed_codes ['DECLARATION_EVIDENCE', 'ENVIRONMENT_IDS', 'INTERFACE_ID', 'INTERFACE_ROLE_OVERLAP', 'PREDECESSOR_HASH', 'SELECTOR_ID', 'STRUCTURAL_PROVENANCE', 'STRUCTURAL_UNIT', 'WORKLOAD_IDENTITY_ISSUER']"
+                      ],
+                      "reason": "Strict A removes format-only declaration fields, not externally established facts"
+                    },
+                    "reason": "Declaration revision retires nine field-only engine codes. The historical EXECUTION_BINDING_MISMATCH wire-observation gap is separate from its retained engine assertion; OBSERVER_EXPORT_ENGINE and OBSERVER_EXPORT_SIGNER remain unwitnessed engine guards, not retired codes. Schema-first ingress now returns BODY_SCHEMA with a field path before domain validation for schema-invalid POST bodies, so 45 former wire constructions leave this selected run. Published code vocabularies and engine witnesses have no further loss. The prior reason and all prior loss strings are preserved; this is not a complete-coverage claim."
                   },
-                  "reason": "Declaration revision retires nine field-only engine codes. The historical EXECUTION_BINDING_MISMATCH wire-observation gap is separate from its retained engine assertion; OBSERVER_EXPORT_ENGINE and OBSERVER_EXPORT_SIGNER remain unwitnessed engine guards, not retired codes. Schema-first ingress now returns BODY_SCHEMA with a field path before domain validation for schema-invalid POST bodies, so 45 former wire constructions leave this selected run. Published code vocabularies and engine witnesses have no further loss. The prior reason and all prior loss strings are preserved; this is not a complete-coverage claim."
+                  "reason": "L3-foreign-LEDGER_TAMPERED-was-a-name-a-test-invented-and-is-dropped-STATE_ROLLBACK-and-architect_permit_verification-are-added-no-witness-given-up-on-purpose"
                 },
-                "reason": "L3-foreign-LEDGER_TAMPERED-was-a-name-a-test-invented-and-is-dropped-STATE_ROLLBACK-and-architect_permit_verification-are-added-no-witness-given-up-on-purpose"
+                "reason": "01.09.03 adds 26 dynamic emission points since the committed baseline: 25 bare re-raises in the engine, bridge and adapter error and rollback paths, and one integrity translation in _restore_state that carries an existing engine code. No refusal code is added: the engine closed world stays at 294. Growth of the dynamic inventory is accepted for this release and recorded for narrowing afterwards."
               },
-              "reason": "01.09.03 adds 26 dynamic emission points since the committed baseline: 25 bare re-raises in the engine, bridge and adapter error and rollback paths, and one integrity translation in _restore_state that carries an existing engine code. No refusal code is added: the engine closed world stays at 294. Growth of the dynamic inventory is accepted for this release and recorded for narrowing afterwards."
+              "reason": "Working-mode state witness adds 14 classified dynamic sites: 11 caught parser sentinels map inside their handlers to PROTECTED_STATE_INTEGRITY, WITNESS_UNAVAILABLE or HTTP 409; three caught-contract re-raises preserve the original code. No removed vocabulary or lost runtime witness was reported. This is an explicit extension of the named dynamic boundary, not a claim of complete refusal coverage."
             },
-            "reason": "Working-mode state witness adds 14 classified dynamic sites: 11 caught parser sentinels map inside their handlers to PROTECTED_STATE_INTEGRITY, WITNESS_UNAVAILABLE or HTTP 409; three caught-contract re-raises preserve the original code. No removed vocabulary or lost runtime witness was reported. This is an explicit extension of the named dynamic boundary, not a claim of complete refusal coverage."
+            "reason": "Test renamed with the OTCS outbox row MAC. test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable is now test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name, which still asserts OTCS_OUTBOX_COLUMNS for the eleven-column table, so the assertion site moved and no coverage is given up."
           },
-          "reason": "Test renamed with the OTCS outbox row MAC. test_a_calling_row_an_earlier_version_wrote_is_migrated_and_recoverable is now test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name, which still asserts OTCS_OUTBOX_COLUMNS for the eleven-column table, so the assertion site moved and no coverage is given up."
+          "reason": "Two tests were renamed with the behaviour they check. test_a_refused_report_of_a_revoked_permit_is_recorded_once is now test_a_refused_report_of_a_revoked_permit_is_recorded_once_for_each_outcome and still asserts AUTHORITY_REVOKED and EXECUTION_UNKNOWN. test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name is now test_an_outbox_an_earlier_version_wrote_is_migrated_only_without_rows and still asserts OTCS_OUTBOX_COLUMNS. The assertion sites moved and no coverage is given up."
         },
-        "reason": "Two tests were renamed with the behaviour they check. test_a_refused_report_of_a_revoked_permit_is_recorded_once is now test_a_refused_report_of_a_revoked_permit_is_recorded_once_for_each_outcome and still asserts AUTHORITY_REVOKED and EXECUTION_UNKNOWN. test_a_row_an_earlier_version_wrote_is_migrated_and_refused_by_name is now test_an_outbox_an_earlier_version_wrote_is_migrated_only_without_rows and still asserts OTCS_OUTBOX_COLUMNS. The assertion sites moved and no coverage is given up."
+        "reason": "AUTHORITY_NOT_YET_VALID is now only the decision of an evaluation before the grant opens. A commit under an issued permit and the check before a send no longer ask for the start of the grant, which had begun when the permit was issued, so nothing raises the code, and the four assertion sites that met it at a commit are gone. test_evidence_resolver_does_not_run_before_authority_or_binding_failures and the mutation of a future grant still hold the decision to it. Four dynamic sites are new, two in _advance of the OTCS bridge, one in invoke of the state witness and one in _connect of the lineage registry, and each raises the caught error again with its own code."
       },
-      "reason": "AUTHORITY_NOT_YET_VALID is now only the decision of an evaluation before the grant opens. A commit under an issued permit and the check before a send no longer ask for the start of the grant, which had begun when the permit was issued, so nothing raises the code, and the four assertion sites that met it at a commit are gone. test_evidence_resolver_does_not_run_before_authority_or_binding_failures and the mutation of a future grant still hold the decision to it. Four dynamic sites are new, two in _advance of the OTCS bridge, one in invoke of the state witness and one in _connect of the lineage registry, and each raises the caught error again with its own code."
+      "reason": "The read of a witness answer refuses by an explicit TimeoutError once no time is left for it, zero included. _exchange, the method around that read, catches the error and names it WITNESS_UNAVAILABLE, so the new site emits no code of its own, and no coverage is given up."
     },
-    "reason": "The read of a witness answer refuses by an explicit TimeoutError once no time is left for it, zero included. _exchange, the method around that read, catches the error and names it WITNESS_UNAVAILABLE, so the new site emits no code of its own, and no coverage is given up."
+    "reason": "test_an_answer_is_refused_when_exactly_nothing_is_left_of_its_time still asserts WITNESS_UNAVAILABLE, now with assertEqual on the code it caught, so that a raw error of the socket or of the reader reddens the test under its own name. The assertion site changed its form and no coverage is given up. test_a_report_made_by_the_clock_of_another_report_leaves_no_refusal_beside_the_execution is replaced. The engine took such a report before, and it refuses it now with ENGINE_CALL_NESTED, which test_what_a_call_asks_can_read_the_engine_and_cannot_change_it asserts for the clock, the signers and the resolvers. DECLARATION_OUTSIDE_VALIDITY, which the replaced test met on its way, keeps its other assertion sites. Three dynamic sites are new. _advance of the OTCS bridge raises again the refusal of a clock that names no time and that of a report from inside another call, reach of the state witness raises again the error of the last address of a name, and left of the state witness raises the TimeoutError that readinto raised before. _in_utc has one raise site less than before, since the question to the class of a time refuses what is no time."
   },
   "architect_decision_codes": [
     "ACTION_OUT_OF_SCOPE",
@@ -189,6 +196,7 @@
     "sdk/python/nc25_otcs_bridge.py:_advance:re-raise#3",
     "sdk/python/nc25_otcs_bridge.py:_advance:re-raise#4",
     "sdk/python/nc25_otcs_bridge.py:_advance:re-raise#5",
+    "sdk/python/nc25_otcs_bridge.py:_advance:re-raise#6",
     "sdk/python/nc25_otcs_bridge.py:_connect:re-raise#0",
     "sdk/python/nc25_otcs_bridge.py:_connect:re-raise#1",
     "sdk/python/nc25_otcs_bridge.py:_permit_not_live_reason:re-raise#0",
@@ -196,6 +204,8 @@
     "sdk/python/nc25_otcs_bridge.py:_translate:re-raise#0",
     "sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#0",
     "sdk/python/nc25_otcs_bridge.py:_validate_row_admission:re-raise#1",
+    "sdk/python/nc25_otcs_bridge.py:execute:re-raise#0",
+    "sdk/python/nc25_otcs_bridge.py:execute:re-raise#1",
     "sdk/python/nc25_state_witness.py:_exchange:caught-parser-sentinel#0",
     "sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#0",
     "sdk/python/nc25_state_witness.py:_read:caught-parser-sentinel#1",
@@ -210,7 +220,9 @@
     "sdk/python/nc25_state_witness.py:invoke:re-raise#0",
     "sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#0",
     "sdk/python/nc25_state_witness.py:invoke:re-raise-captured-contract#1",
-    "sdk/python/nc25_state_witness.py:readinto:caught-parser-sentinel#0",
+    "sdk/python/nc25_state_witness.py:left:caught-parser-sentinel#0",
+    "sdk/python/nc25_state_witness.py:reach:caught-parser-sentinel#0",
+    "sdk/python/nc25_state_witness.py:reach:re-raise#0",
     "sdk/python/nc25_universal_adapter.py:__call__:re-raise#0",
     "sdk/python/nc25_universal_adapter.py:_dispatch:wire-translation-of-engine-code#0",
     "sdk/python/nc25_universal_ledger.py:_connect:re-raise#0",
@@ -236,8 +248,8 @@
     "sdk/python/nc25_universal_ledger.py:restore_pairs:restore-pairs-interpolation#0",
     "sdk/python/nc25_universal_ledger.py:restore_pairs:restore-pairs-interpolation#1"
   ],
-  "emission_points_all": 863,
-  "emission_points_static": 810,
+  "emission_points_all": 870,
+  "emission_points_static": 812,
   "engine_refusal_codes": [
     "ACTION_DESCRIPTION",
     "ACTION_RESOURCE_IDS",
@@ -302,6 +314,7 @@
     "ED25519_UNAVAILABLE",
     "EFFECTFUL_ACTION_ZERO_COST",
     "EMPTY_SCOPE_CONSTRAINTS",
+    "ENGINE_CALL_NESTED",
     "ESCROW_ACTION_NOT_EFFECTFUL",
     "ESCROW_AMOUNT_MISMATCH",
     "ESCROW_HOLD_AND_DRAW",
@@ -765,6 +778,7 @@
       "ED25519_UNAVAILABLE",
       "EFFECTFUL_ACTION_ZERO_COST",
       "EMPTY_SCOPE_CONSTRAINTS",
+      "ENGINE_CALL_NESTED",
       "ESCROW_ACTION_NOT_EFFECTFUL",
       "ESCROW_AMOUNT_MISMATCH",
       "ESCROW_HOLD_AND_DRAW",
@@ -1287,7 +1301,9 @@
       "engine|CANONICAL_JSON_INVALID|test_semantic_contracts.SemanticContractTests.test_a_mapping_that_cannot_be_read_has_no_canonical_form@assertEqual",
       "engine|CHANGE_CONTROL|test_contract_regressions.ContractRegressions.test_profile_validator_refuses_each_code_by_name@assertRaisesRegex",
       "engine|CHANGE_CONTROL|test_semantic_contracts.SemanticContractTests.test_every_object_of_a_profile_has_exactly_its_fields@assertEqual",
+      "engine|CLOCK_VALUE|test_contract_regressions.ContractRegressions.test_a_time_needs_its_zone_and_either_letter_names_utc@assertEqual",
       "engine|CLOCK_VALUE|test_contract_regressions.ContractRegressions.test_declaration_lifecycle_checks_status_and_time@assertRaisesRegex",
+      "engine|CLOCK_VALUE|test_otcs_bridge.OTCSBridgeRegressions.test_a_clock_that_names_no_time_once_is_refused_by_name@assertEqual",
       "engine|CONNECTOR_ID|test_contract_regressions.ContractRegressions.test_declaration_validator_refuses_each_code_by_name@assertRaisesRegex",
       "engine|CONNECTOR_NOT_FOUND|test_contract_regressions.ContractRegressions.test_architect_selectors_and_registry_projection_contracts@assertRaisesRegex",
       "engine|CONNECTOR|test_contract_regressions.ContractRegressions.test_declaration_validator_refuses_each_code_by_name@assertRaisesRegex",
@@ -1316,7 +1332,6 @@
       "engine|DECLARATION_NOT_ACTIVE|test_contract_regressions.ContractRegressions.test_declaration_lifecycle_checks_status_and_time@assertRaisesRegex",
       "engine|DECLARATION_OUTSIDE_VALIDITY|test_contract_regressions.ContractRegressions.test_a_close_holds_a_given_successor_to_its_place_and_its_contract@assertEqual",
       "engine|DECLARATION_OUTSIDE_VALIDITY|test_contract_regressions.ContractRegressions.test_declaration_lifecycle_checks_status_and_time@assertRaisesRegex",
-      "engine|DECLARATION_OUTSIDE_VALIDITY|test_semantic_contracts.SemanticContractTests.test_a_report_made_by_the_clock_of_another_report_leaves_no_refusal_beside_the_execution@assertEqual",
       "engine|DECLARATION_OUTSIDE_VALIDITY|test_semantic_contracts.SemanticContractTests.test_a_retry_after_the_declaration_ended_is_refused_for_the_declaration@assertEqual",
       "engine|DECLARATION_OUTSIDE_VALIDITY|test_universal_connection.BankingConnectionTests.test_a_report_after_the_end_of_the_declaration_is_recorded@assertRaisesRegex",
       "engine|DECLARATION_OUTSIDE_VALIDITY|test_universal_connection.DocumentReleaseConnectionTests.test_a_report_after_the_end_of_the_declaration_is_recorded@assertRaisesRegex",
@@ -1357,6 +1372,8 @@
       "engine|EFFECTFUL_ACTION_ZERO_COST|test_contract_regressions.ContractRegressions.test_profile_validator_refuses_each_code_by_name@assertRaisesRegex",
       "engine|EFFECTFUL_ACTION_ZERO_COST|test_semantic_contracts.SemanticContractTests.test_effectful_action_cannot_be_free@assertRaisesRegex",
       "engine|EMPTY_SCOPE_CONSTRAINTS|test_contract_regressions.ContractRegressions.test_declaration_validator_refuses_each_code_by_name@assertRaisesRegex",
+      "engine|ENGINE_CALL_NESTED|test_semantic_contracts.SemanticContractTests.test_what_a_call_asks_can_read_the_engine_and_cannot_change_it@assertEqual",
+      "engine|ENGINE_CALL_NESTED|test_state_witness.ProtectedStateTests.test_what_a_call_asks_can_read_a_witnessed_engine_and_cannot_change_it@assertRaisesRegex",
       "engine|ESCROW_ACTION_NOT_EFFECTFUL|test_contract_regressions.ContractRegressions.test_the_escrow_is_held_and_drawn_by_paired_effectful_actions_at_one_amount@assertRaisesRegex",
       "engine|ESCROW_ACTION_NOT_EFFECTFUL|test_semantic_contracts.SemanticContractTests.test_an_action_without_an_external_effect_neither_fills_nor_draws_the_escrow@assertEqual",
       "engine|ESCROW_AMOUNT_MISMATCH|test_contract_regressions.ContractRegressions.test_a_number_python_does_not_print_keeps_the_code_of_its_field@assertEqual",
@@ -1611,6 +1628,7 @@
       "engine|PERMIT_ALREADY_CONSUMED|test_universal_connection.DocumentReleaseConnectionTests.test_idempotent_replay_and_conflict@assertRaisesRegex",
       "engine|PERMIT_ALREADY_CONSUMED|test_universal_connection.OTCSConnectionTests.test_idempotent_replay_and_conflict@assertRaisesRegex",
       "engine|PERMIT_EXPIRED|test_contract_regressions.ContractRegressions.test_a_refused_report_that_cannot_be_appended_leaves_the_refusal_as_it_was@assertRaisesRegex",
+      "engine|PERMIT_EXPIRED|test_contract_regressions.ContractRegressions.test_a_replay_that_outlasts_its_permit_does_not_answer_with_it@assertEqual",
       "engine|PERMIT_EXPIRED|test_contract_regressions.ContractRegressions.test_restore_holds_a_refused_report_to_its_form_and_to_the_permit_it_names@assertRaisesRegex",
       "engine|PERMIT_EXPIRED|test_contract_regressions.ContractRegressions.test_state_restore_keeps_non_event_terminal_facts@assertRaisesRegex",
       "engine|PERMIT_EXPIRED|test_semantic_contracts.SemanticContractTests.test_a_report_is_taken_until_the_instant_the_permit_ends@assertEqual",
@@ -2051,6 +2069,7 @@
       "engine|TARGET_OFF_LIMITS_OVERLAP|test_semantic_contracts.SemanticContractTests.test_target_cannot_be_off_limits@assertRaisesRegex",
       "engine|TIMEZONE_REQUIRED|test_contract_regressions.ContractRegressions.test_a_time_needs_its_zone_and_either_letter_names_utc@assertEqual",
       "engine|TIMEZONE_REQUIRED|test_contract_regressions.ContractRegressions.test_declaration_lifecycle_checks_status_and_time@assertRaisesRegex",
+      "engine|TIMEZONE_REQUIRED|test_otcs_bridge.OTCSBridgeRegressions.test_a_clock_that_names_no_time_once_is_refused_by_name@assertEqual",
       "engine|TIMEZONE_REQUIRED|test_semantic_contracts.SemanticContractTests.test_a_time_that_cannot_be_read_is_refused_by_name@assertEqual",
       "engine|UNKNOWN_DISPOSITION|test_contract_regressions.ContractRegressions.test_operator_message_code_is_bound_to_disposition@assertRaisesRegex",
       "engine|UNKNOWN_EFFECT_CLASS|test_contract_regressions.ContractRegressions.test_profile_validator_refuses_each_code_by_name@assertRaisesRegex",
@@ -2112,13 +2131,14 @@
       "engine|WITNESS_TLS_REQUIRED|test_state_witness.ProtectedStateTests.test_configuration_and_service_refusals_are_explicit@assertRaisesRegex",
       "engine|WITNESS_TLS_REQUIRED|test_state_witness.ProtectedStateTests.test_plain_http_is_for_a_loopback_host_in_explicit_development_alone@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_a_broken_answer_is_a_failure_of_the_witness@assertEqual",
+      "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_a_handshake_runs_under_what_is_left@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_a_redirect_is_refused_and_its_target_is_never_asked@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_a_refused_request_keeps_no_connection_open@assertRaisesRegex",
-      "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_an_answer_is_refused_when_exactly_nothing_is_left_of_its_time@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_an_answer_that_arrives_too_slowly_is_refused_in_time@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_empty_registry_and_unknown_identity_cannot_enrol_at_runtime@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_identical_digest_is_not_another_operations_receipt@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_other_client_cannot_advance_registered_identity@assertRaisesRegex",
+      "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_the_addresses_of_a_name_share_one_time@assertRaisesRegex",
       "engine|WITNESS_UNAVAILABLE|test_state_witness.ProtectedStateTests.test_witness_failure_after_otcs_effect_stays_recoverable@assertRaisesRegex"
     ],
     "constructed_bridge_codes": [
@@ -2266,6 +2286,7 @@
       "ED25519_UNAVAILABLE",
       "EFFECTFUL_ACTION_ZERO_COST",
       "EMPTY_SCOPE_CONSTRAINTS",
+      "ENGINE_CALL_NESTED",
       "ESCROW_ACTION_NOT_EFFECTFUL",
       "ESCROW_AMOUNT_MISMATCH",
       "ESCROW_HOLD_AND_DRAW",
@@ -2608,7 +2629,7 @@
     "script_markers": {
       "test_contract_conformance": "85/85",
       "test_safety_mutations": "58/58",
-      "test_state_witness_mutations": "23/23"
+      "test_state_witness_mutations": "25/25"
     },
     "script_suites": [
       "test_contract_conformance",
@@ -2624,7 +2645,7 @@
       "test_state_witness",
       "test_reader"
     ],
-    "unittest_test_count": 777,
+    "unittest_test_count": 791,
     "unwitnessed_bridge_codes": [],
     "unwitnessed_codes": [
       "AUTHORITY_NOT_YET_VALID"
@@ -2774,6 +2795,7 @@
       "ED25519_UNAVAILABLE",
       "EFFECTFUL_ACTION_ZERO_COST",
       "EMPTY_SCOPE_CONSTRAINTS",
+      "ENGINE_CALL_NESTED",
       "ESCROW_ACTION_NOT_EFFECTFUL",
       "ESCROW_AMOUNT_MISMATCH",
       "ESCROW_HOLD_AND_DRAW",

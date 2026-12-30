@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PARTS = ('sdk', 'tests', 'profiles', 'core', 'protocol', 'examples')
 # name / test suffix / old model code / replacement model code
 MUTATIONS = (
+ ('no_time_left','an_answer_is_refused_when_exactly_nothing_is_left_of_its_time',"if remaining <= 0:","if remaining < 0:"),
+ ('time_of_each_address','the_addresses_of_a_name_share_one_time',"left() / (after + 1), source)","_timeout, source)"),
  ('write_interleaving','later_writer_cannot_be_overwritten_after_pending_commit',"if committed['head'] != _head(value['head']['sequence'] + 1, sha256_hex(bundle)):","if False:"),
  ('commit_binding','malformed_response_and_wrong_commit_are_refused',"if confirmed != target:","if False:"),
  ('terminal_fact_rollback','non_event_key_revocation_cannot_be_rolled_back',"elif latest != value['head']:","elif False:"),
@@ -141,7 +143,7 @@ def run_scenario(root, test, contract, *, timeout=45):
                 '--result', str(output)]
     try:
         process = subprocess.run(command, cwd=root, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
-                                 capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
     except subprocess.TimeoutExpired:
         return {'status': 'CHECK_ERROR', 'reason': 'TIMEOUT'}
     try:

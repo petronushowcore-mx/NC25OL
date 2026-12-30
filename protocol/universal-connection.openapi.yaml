@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NC25OL - Navigational Cybernetics 2.5 Open Ledger API
-  version: 01.13.03
+  version: 01.13.04
   description: >-
     Role-separated reference contract for activating one connection
     declaration, issuing and revoking workload authority, evaluating bound
@@ -853,6 +853,7 @@ components:
             - ED25519_UNAVAILABLE
             - EFFECTFUL_ACTION_ZERO_COST
             - EMPTY_SCOPE_CONSTRAINTS
+            - ENGINE_CALL_NESTED
             - ESCROW_ACTION_NOT_EFFECTFUL
             - ESCROW_AMOUNT_MISMATCH
             - ESCROW_HOLD_AND_DRAW

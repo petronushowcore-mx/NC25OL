@@ -177,6 +177,11 @@ The authority issuer creates a time-bounded grant for the following.
 
 Grant scope must be a subset of the active declaration.
 
+The same grant issued again answers its hash and appends nothing. So issue it at every
+start, and a connector that stopped between its activation and its grant goes on.
+Another grant under a used `grant_id` is refused with `AUTHORITY_ID_CONFLICT`, and a
+grant that was revoked with `AUTHORITY_REVOKED`.
+
 ## 6. Submit intent and evidence
 
 The operator submits an intent containing the following.
@@ -431,6 +436,22 @@ receipt. Keep that external receipt and reconcile outside the reference engine.
 Rejection does not prove that no external effect occurred and does not grant a
 new authorization.
 
+An executor can stop after the effect and before its report, and the engine then
+answers `EXECUTION_UNKNOWN` for work that is done. So store the permit and the
+identifier of the downstream call before you make the call, and the downstream receipt
+before you report it. After a restart ask `architect_execution` about each stored
+permit. Where no execution is recorded and the receipt is there, report again while the
+permit lives. Where the receipt is missing too, the effect may have happened all the
+same. Read it from the downstream by the identifier of the call, and where the
+downstream cannot tell, the case goes to a person. A clock that stepped back to more
+than five seconds before the issue of the permit makes a report wait. It is refused with
+`EXECUTION_TIME_PRECEDES_PERMIT`, the permit stays live, and a new report is taken once
+the clock is right. When another process of the executor has reported meanwhile, a
+report that differs from the recorded one is refused with
+`EXECUTION_REPLAY_CONFLICT`, and the recorded execution is the one to read. Until the
+outcome is settled, give the same work to nobody else, since a second attempt would do
+it twice.
+
 If a safe fallback is needed, submit it as a new intent. A refusal is never
 converted into execution inside the current request.
 
@@ -552,12 +573,14 @@ The operational sequence runs as follows.
    `CALLING` or `AMBIGUOUS` is not a failed execution, because the earlier call may
    have committed, so the bridge stops in `RECONCILIATION_REQUIRED` with
    `OTCS_REJECTED_AFTER_PRIOR_CALL`. A call in flight holds its row under a
-   lease, so set `call_lease_seconds` above the port's call timeout. The lease
-   begins under the write lock of the outbox and is counted from the clock's
-   reading there or from the end of the permit, whichever is earlier. A `recover`
-   that meets a live lease is refused with `OTCS_CALL_IN_FLIGHT` and changes
-   nothing; retry it after the lease expires. A worker whose lease was taken
-   over gets `OTCS_LEASE_LOST` and must not act on its own call's outcome.
+   lease, so set `call_lease_seconds` above the port's call timeout and the check
+   of the permit before it together. The lease begins under the write lock of the
+   outbox and is counted from the clock's reading there or from the end of the
+   permit, whichever is earlier. A `recover` that meets a live lease is refused
+   with `OTCS_CALL_IN_FLIGHT` and changes nothing; retry it after the lease
+   expires. A worker whose lease was taken over gets `OTCS_LEASE_LOST` and must
+   not act on its own call's outcome. The same code ends a worker whose check of
+   the permit outlasted its lease, before it has sent anything.
    One that meets a row moved by another worker gets `OTCS_OUTBOX_CONFLICT`
    before it sends anything, so read the row and call `recover` again. A worker
    whose clock is behind gets `OTCS_CLOCK_BEFORE_PERMIT` before a send, or
@@ -647,7 +670,9 @@ The same adapter must not forward connector-asserted control or evidence truth
 values as trusted input. Permit signatures and ledger-event signatures are both
 versioned detached envelopes. The permit surface is signed by the pluggable
 `permit_signer` (reference default `HmacDetachedSigner`; `Ed25519DetachedSigner`
-is a drop-in through the same protocol), and the event chain is signed by the
+is a drop-in through the same protocol). The engine checks each envelope with the
+signer's own `verify` before it issues the permit, so that call has to work in every
+process that issues permits. The event chain is signed by the
 independent `event_signer`. The SQLite state MAC stays HMAC; substituting it
 still requires an explicit reviewed contract version.
 

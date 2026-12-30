@@ -1,8 +1,8 @@
 # NC25OL Acceptance Report
 
-Version: `01.13.03`
+Version: `01.13.04`
 
-Verification date: `2026-12-27 UTC`
+Verification date: `2026-12-30 UTC`
 
 Status: `PASS`
 
@@ -27,10 +27,10 @@ ACCEPTANCE_STEPS=11/11 PASS
 | Named safety mutations | `58/58 PASS` |
 | JSON Schema and OpenAPI conformance | `85/85 PASS` |
 | Declaration field census | `11/11 PASS` |
-| Contract regression cases | `229/229 PASS` |
-| OTCS bridge behaviour and refusal vocabulary | `127/127 PASS` |
-| Independent state witness and recovery | `69/69 PASS` |
-| State-witness causal mutations | `23/23 PASS` |
+| Contract regression cases | `234/234 PASS` |
+| OTCS bridge behaviour and refusal vocabulary | `132/132 PASS` |
+| Independent state witness and recovery | `72/72 PASS` |
+| State-witness causal mutations | `25/25 PASS` |
 | Failure-surface ratchet | `1/1 PASS` |
 | Package integrity checks | `69/69 PASS` |
 
@@ -63,9 +63,9 @@ fail-closed behavior.
 ## Bound bytes
 
 This report was generated for one exact tree. The manifest entries it
-certifies, every entry except this report, digest to `472B71484DA7C1161655568343D9439CED600F83C710DBA66B914E0FA598F575`
+certifies, every entry except this report, digest to `5E0E6E33DD632DF4A1597ACD8420F4FD69AAB58732207A95F4A1A8DD47E799D1`
 as path-ordered (path, SHA-256, byte length) triples; the specification
-document the geometry below describes has SHA-256 `025057BB8F549D18B7BA5A0882A47491245C49BD9E159A7B13B146D3253124D7`.
+document the geometry below describes has SHA-256 `176DA9B05E8ACCD7970D06CA640DBD47A4B7530A05EDE21E196CAE3BB0FAE1D4`.
 The package verifier recomputes both from the shipped bytes and refuses
 this report when either differs.
 
@@ -88,9 +88,9 @@ not the availability of this exact file.
 ## Failure-surface figures
 
 The failure-surface step measured, for the exact bytes this report
-certifies, 358 engine refusal codes and 18 wire error codes in the
-closed world; raise and helper-emission points all=863, static=810, dynamic=53;
-357 engine refusal codes constructed and 357 witnessed during the
+certifies, 359 engine refusal codes and 18 wire error codes in the
+closed world; raise and helper-emission points all=870, static=812, dynamic=58;
+358 engine refusal codes constructed and 358 witnessed during the
 recorded run; 1 code unwitnessed; 0 codes re-emitted by the
 translation site belonging to neither vocabulary; and 80 OTCS bridge refusal codes in a closed world of their own. Each figure is a property
 of the named procedure recorded in the baseline, not of the engine in the

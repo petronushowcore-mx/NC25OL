@@ -35,10 +35,10 @@ CASES = [
     ('file_existence_ignored', 41, 'and file.is_file()', 'and True'),
     ('post_blob_snapshot_ignored', 7, 'observation.source_snapshot(root, revision) == snapshot', 'True'),
     ('module_binding_ignored', 8,
-     'all(path in members and digest(members[path]) == snapshot["source_sha256"][name]\n                for name, path in files.items())', 'True'),
+     'path in members and digest(members[path]) == value', 'True'),
     ('launcher_and_layer_modules_not_required', 9,
-     'files = dict(observation.MODULES, **observation.LAUNCHER_MODULES, **observation.LAYER_MODULES)',
-     'files = dict(observation.MODULES)'),
+     'for name, value in snapshot["source_sha256"].items()))',
+     'for name, value in snapshot["source_sha256"].items() if name in observation.MODULES))'),
     ('zip_drops_unused_file', 10, 'for name, raw in sorted(members.items()):',
      'for name, raw in sorted((k, v) for k, v in members.items() if k != "docs/unused.md"):'),
     ('zip_mode_lost', 10, 'int(modes.get(name, "100644"), 8) << 16', 'int("100644", 8) << 16'),
@@ -46,7 +46,8 @@ CASES = [
     ('zip_member_set_ignored', 11, ' and {e.filename for e in entries} == set(expected)', ''),
     ('zip_bytes_ignored', 12, 'entry.file_size == len(wanted) and archive.read(entry) == wanted', 'True'),
     ('zip_size_ignored', 13, 'type(raw) is bytes and 0 < len(raw) <= scenario.dr.MAX_BODY // 2', 'True'),
-    ('zip_type_ignored', 13, 'and stat.S_ISREG(entry.external_attr >> 16)', 'and True'),
+    ('zip_type_ignored', 13, 'and found >> 12 == mode >> 12', 'and True'),
+    ('zip_mode_not_compared', 13, 'require(found == mode, ', 'require(True, '),
     ('zip_decoder_error_not_mapped', 13, 'except Exception as exc:  # The reader', 'except zipfile.BadZipFile as exc:  # The reader'),
     ('zip_upper_bound_ignored', 39, 'type(raw) is bytes and 0 < len(raw) <= scenario.dr.MAX_BODY // 2',
      'type(raw) is bytes and 0 < len(raw)'),
@@ -187,7 +188,7 @@ def main():
         start = time.monotonic()
         try:
             cp = subprocess.run([sys.executable, '-B', str(runner), '--child'], cwd=folder,
-                                capture_output=True, encoding='utf-8', timeout=150, env=env)
+                                capture_output=True, encoding='utf-8', errors='replace', timeout=150, env=env)
         except subprocess.TimeoutExpired as exc:
             (folder/'stdout.txt').write_bytes(exc.stdout or b'')
             (folder/'stderr.txt').write_bytes(exc.stderr or b'')

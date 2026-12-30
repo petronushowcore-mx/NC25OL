@@ -25,7 +25,7 @@ from nc25_universal_ledger import (
 )
 from nc25_state_witness import WitnessStore, WitnessClient, ProtectedStateStore, empty_bundle, witness_server
 from test_universal_connection import (
-    banking_fixtures, document_release_fixtures, otcs_fixtures, unique_intent, ConnectionSuite, DeclaredResolver,
+    banking_fixtures, document_release_fixtures, otcs_fixtures, unique_intent, CallsBack, ConnectionSuite, DeclaredResolver,
 )
 
 
@@ -971,28 +971,128 @@ class ProtectedStateTests(unittest.TestCase):
     def test_an_answer_that_arrives_too_slowly_is_refused_in_time(self):
         # Each piece comes well inside the timeout of one read, and the whole of it does not.
         answer = b'HTTP/1.1 200 OK\r\nContent-Length: 600\r\nX: ' + b'x'*600 + b'\r\n\r\n' + b' '*600
-        cases = (('headers', answer, 40), ('body', answer, 660), ('continue', b'HTTP/1.1 100 Continue\r\n\r\n'*40, 0))
+        cases = (('headers', answer, 40), ('body', answer, 660), ('continue', b'HTTP/1.1 100 Continue\r\n\r\n'*40, 0), ('proxy', answer, 40))
         for label, raw, at_once in cases:
             with self.subTest(slow=label):
-                client = self.answered_by(raw, at_once=at_once)
+                client, proxies = self.answered_by(raw, at_once=at_once), {}
+                if label == 'proxy':  # the same endpoint stands before a witness reached over TLS
+                    proxies, client.url = {'https': client.url}, 'https://witness.invalid/state'
                 client.timeout = 0.5
                 began = time.monotonic()
-                with self.assertRaisesRegex(IntegrityViolation, '^WITNESS_UNAVAILABLE(?:$|:)'):
+                with patch('urllib.request.getproxies', lambda: proxies), patch('urllib.request.proxy_bypass', lambda _host: False), \
+                        self.assertRaisesRegex(IntegrityViolation, '^WITNESS_UNAVAILABLE(?:$|:)'):
                     client.read()
                 took = time.monotonic() - began
                 self.assertTrue(0.4 < took < 5, f'refused after {took:.1f} s')
 
     def test_an_answer_is_refused_when_exactly_nothing_is_left_of_its_time(self):
         # A clock that moves in steps can say so. A socket with a timeout of zero does not wait, and a read gives None.
-        answer = b'HTTP/1.1 200 OK\r\nContent-Length: 600\r\nX: ' + b'x'*60 + b'\r\n\r\n' + b' '*600
-        for reads in (1, 2, 4):
+        # The answer itself can be read, so only the time can be the reason.
+        answer = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: ' + b'x'*60 + b'\r\n\r\n{}'
+        for reads in (1, 2, 3, 4, 5, 7):  # the first three belong to the connection
             with self.subTest(reads_before=reads):
                 client = self.answered_by(answer, at_once=40)
                 said = iter([0.0] + [1.0]*reads)
                 stepped = SimpleNamespace(monotonic=lambda: next(said, float(client.timeout)))
                 with patch('nc25_state_witness.time', stepped):
-                    with self.assertRaisesRegex(IntegrityViolation, '^WITNESS_UNAVAILABLE(?:$|:)'):
-                        client.read()
+                    try:
+                        said = client.read()
+                    except Exception as exc:  # a raw error of the socket or of the reader is no refusal either
+                        cause = getattr(exc.__cause__, 'reason', exc.__cause__)
+                        said = getattr(exc, 'code', type(exc).__name__), type(cause).__name__
+                self.assertEqual(said, ('WITNESS_UNAVAILABLE', 'TimeoutError'), '[CONTRACT:no_time_left]')
+
+    def test_the_addresses_of_a_name_share_one_time(self):
+        # None answers, or only the last one does, a second later. What is left then is for the handshake and the request.
+        # A slow lookup of the name takes from the same time, and a name can turn out to have no address. What an
+        # address that refuses at once leaves of its share goes to the others.
+        found = [('fe80::2', 80, 0, 3), ('2001:db8::2', 80, 0, 0), ('192.0.2.1', 80), ('192.0.2.2', 80)]
+        names = ['fe80::2%3', '2001:db8::2', '192.0.2.1', '192.0.2.2']
+        for given, lookup, answering, refuses, shares, later, ends in (
+                (found, 0, None, None, [2.5]*4, [], 10.0),
+                (found, 0, None, 1, [2.5, 3.0, 3.0, 3.0], [], 10.0),
+                (found, 2, '192.0.2.2', None, [2.0]*4, [('settimeout', 1.0), ('settimeout', 0.5)], 9.5),
+                ([], 0, None, None, [], [], 0.0)):
+            now, asked = [0.0], []
+
+            class Reached:
+                def settimeout(self, seconds):
+                    asked.append(('settimeout', seconds))
+
+                def setsockopt(self, *_):
+                    now[0] += 0.5  # as long as a handshake
+
+                def sendall(self, _data):
+                    raise OSError('gone')
+
+                def close(self):
+                    pass
+
+            def connect(address, timeout, _source):
+                asked.append((address[0], timeout))
+                now[0] += 1 if address[0] == answering else refuses if refuses and len(asked) == 1 else timeout
+                if address[0] != answering:
+                    raise TimeoutError('timed out')
+                return Reached()
+
+            def addresses(*_, type):
+                now[0] += lookup
+                return [(0, type, 6, '', target) for target in given]
+
+            network = SimpleNamespace(SOCK_STREAM=socket.SOCK_STREAM, create_connection=connect, getaddrinfo=addresses)
+            with self.subTest(addresses=len(given), answering=answering, refuses=refuses), patch('nc25_state_witness.socket', network), \
+                    patch('nc25_state_witness.time', SimpleNamespace(monotonic=lambda: now[0])):
+                with self.assertRaisesRegex(IntegrityViolation, '^WITNESS_UNAVAILABLE(?:$|:)'):
+                    self.make_client(self.client.connector_id).read()
+                self.assertEqual((asked, now[0]), ([*zip(names, shares)] + later, ends),
+                                 'ONE_TIME_FOR_EVERY_ADDRESS [CONTRACT:time_of_each_address]')
+
+    def test_a_handshake_runs_under_what_is_left(self):
+        # The connection, or the answer of a proxy before it, takes nine of the ten seconds, and one is left for the handshake.
+        now, limits = [0.0], []
+
+        class Late(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                now[0] = 9.0
+                answer = b'HTTP/1.1 200 OK\r\n\r\n'
+                buffer[:len(answer)] = answer
+                return len(answer)
+
+        class Proxy:
+            def settimeout(self, seconds):
+                self.limit = seconds
+
+            def makefile(self, *_mode):
+                return io.BufferedReader(Late())
+
+            setsockopt = sendall = close = lambda *_: None
+
+        def handshake(_context, sock, **_options):
+            limits.append(sock.limit)
+            raise OSError('gone')
+
+        client = self.make_client(self.client.connector_id)
+        client.url = 'https://witness.invalid/state'
+        for proxies in ({}, {'https': 'http://proxy.invalid:3128'}):
+            def connect(*_):
+                now[0] = 0.0 if proxies else 9.0
+                return Proxy()
+
+            network = SimpleNamespace(SOCK_STREAM=socket.SOCK_STREAM, create_connection=connect,
+                                      getaddrinfo=lambda *_, type: [(0, type, 6, '', ('192.0.2.1', 3128))])
+            now[0] = 0.0
+            limits.clear()
+            with self.subTest(proxies=proxies), patch('nc25_state_witness.socket', network), \
+                    patch('ssl.SSLContext.wrap_socket', handshake), \
+                    patch('nc25_state_witness.time', SimpleNamespace(monotonic=lambda: now[0])), \
+                    patch('urllib.request.getproxies', lambda: proxies), \
+                    patch('urllib.request.proxy_bypass', lambda _host: False):
+                with self.assertRaisesRegex(IntegrityViolation, '^WITNESS_UNAVAILABLE(?:$|:)'):
+                    client.read()
+                self.assertEqual(limits, [1.0], '[CONTRACT:time_of_the_handshake]')
 
     def test_a_peer_that_sends_nothing_does_not_keep_its_thread(self):
         with patch.object(self.server.RequestHandlerClass, 'timeout', 0.2):
@@ -1252,6 +1352,32 @@ class ProtectedStateTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityViolation, '^PERMIT_KEY_UNKNOWN(?:$|:)'):
             engine.evaluate_intent(self.intent, self.fx.evidence, actor_scope='nc25.operator')
         self.assertEqual((engine.permits, len(engine.ledger.events_copy())), ({}, 2))
+
+    def test_what_a_call_asks_can_read_a_witnessed_engine_and_cannot_change_it(self):
+        """Such a change used to break the chain, and nobody could open the witnessed store any more. It is refused now."""
+        calls = CallsBack()
+        engine = self.engine(**calls.options)
+        engine.activate(self.fx.approval_owner, 'evidence://test/activation', actor_scope='nc25.governance')
+        engine.issue_grant(self.grant, actor_scope='nc25.governance')
+        calls.watch(self.clock)
+
+        def reads():
+            engine.ledger_head(actor_scope='nc25.architect')
+
+        def changes():
+            with self.assertRaisesRegex(ContractViolation, '^ENGINE_CALL_NESTED(?:$|:)'):
+                engine.issue_grant({}, actor_scope='nc25.governance')
+
+        for number, (part, act) in enumerate((part, act) for part in CallsBack.PARTS for act in (reads, changes)):
+            with self.subTest(part=part, act=act.__name__):
+                intent, evidence = unique_intent(self.intent, self.fx.evidence, f'nested-{number}')
+                calls.part, calls.act, calls.questions = part, act, 0
+                result = engine.evaluate_intent(intent, evidence, actor_scope='nc25.operator')
+                request = ConnectionSuite.execution_request(self, engine, result, intent)
+                engine.commit_execution(request, actor_scope='nc25.executor', route_permit_hash=request['permit_hash'])
+                calls.part = None
+                self.assertGreater(calls.questions, 0)
+                self.assertEqual(self.engine(**calls.options)._snapshot_state(), engine._snapshot_state(), 'STORE_OPENS')
 
     def test_the_protected_store_is_held_to_its_form_behind_the_mac(self):
         # Written by the store itself, so each value carries a good MAC and only its form is wrong.

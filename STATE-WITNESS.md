@@ -111,7 +111,9 @@ A call that the contract refuses keeps what the refusal itself records, for exam
 invalidation of a permit and its `EXECUTION_REPORT_REFUSED` event. If the call had
 already changed the lineage, what was refused is the event that belongs to that change,
 by its signer for example. Then nothing of the call stays, neither the change nor the
-event, and the same call can be made again.
+event, and the same call can be made again. On a store that an earlier version wrote, the
+first call that can write also puts the lineage record into the form of this version. That
+moves the head once, even if the call itself is refused and changes nothing else.
 
 One process at a time holds the local store, for its whole call and the exchanges
 with the witness in it, apart from a moment after it has stored the pending operation.
@@ -125,7 +127,10 @@ them, show what its last call left and ask no store.
 
 A call that changes the state exchanges four signed answers with the witness, and six
 when it first completes a pending operation. Each answer has the whole of the client's
-`timeout`, ten seconds by default, in which it must arrive with its headers. Slow
+`timeout`, ten seconds by default, in which it must arrive with its headers. The
+connection to the witness and its TLS handshake count into that time. The addresses of
+its name share it, so one that does not answer leaves time for the next. The system's
+lookup of the name counts into it too, but the client cannot end a lookup that hangs. Slow
 answers can therefore add up to more than the 30 seconds another process waits, at the
 default timeout too. A process that this wait refuses at the start of its call has
 changed nothing. A call can also lose the store after its pending operation is stored,

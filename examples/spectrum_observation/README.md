@@ -70,7 +70,9 @@ The collector checks the selected revision, all thirteen layer pins (eleven gitl
 and the Probe VI and Crown 2 tree pins) and every measured source file before and after
 execution, namely the six XIV/XV harness modules, the launcher program (`tectonica.py`
 and its eleven stitch children), the entry file each layer must supply, and the
-executed Delta E and Crown 2 modules. It
+modules of Delta E and Crown 2 that their stitches start from. The report gives each
+of these files a digest of its own. What they load in turn is held by the pinned
+revisions and the clean checkout alone. It
 checks the thirteen `NAME_COMMIT` header lines against the pinned revisions, the
 six module paths and byte digests reported by Spectrum's first child, the exact
 scenario and control-name sets, the limited transport verdict, and every later
@@ -90,6 +92,25 @@ report no source hashes to compare. A measured file that the checkout lacks give
 `REFUSED` with the refusal's reason code; an incomplete run or unclassified
 process failure becomes `NOT_MEASURED`. Both remain non-executable.
 
+A pinned commit may have a trajectory observer, `trajectory_stitch.py` with the modules
+below `layers/Trajectory/`. Each Python file that the commit has there gets a digest under its
+path. The Crown 2 child then prints one more line, a report with the schema
+`spectrum.trajectory.v1`. The collector requires that line from such a commit and
+refuses it from any other with `OUTPUT_TAIL`. Spectrum `v00.13.02`, which the recorded
+runs use, has no such observer. The report has to name the thirteen commits, the mode
+`retained` and the choice `FAR`, and to repeat the snapshot and the epoch of the Crown 2
+report above it. It begins with the stages `mary`, `mirrors`, `dynamics`, `witness` and `body`,
+in this order. The third has to say that every decision is viable. The witness stage has to
+have at least one branch and to say that `release` is `false`. A commit may have later stages
+behind these five. The collector does not know what they say and keeps them as they are. Each
+stage from the witness on has to be available, and no stage at all may say that it releases
+something.
+Any other report is refused with `CONNECTION_RESULT`. The whole report is kept as
+`facts.trajectory`, and its exact bytes are measured under `facts.connections.trajectory_stitch`,
+so that a later step can cite this observation for what it takes from it. The observer works
+on finite models, and the collector does not repeat their arithmetic. An order in which it
+renews witnesses is no permission to renew one.
+
 The live session keeps its report digest outside the report. `receive(raw)`
 accepts only the exact bytes produced by that session, once, while its source
 snapshot and Ledger registry projection still match. A different session cannot
@@ -99,7 +120,7 @@ is not a proof that every internal engine field is unchanged.
 
 The caller must serialize session use and keep the trusted checkout quiescent.
 The before/after checks are not a filesystem lock, so a concurrent change followed
-by restoration is outside this example's guarantee. The 300-second launcher
+by restoration is outside this example's guarantee. The 900-second launcher
 timeout bounds the single direct child that runs all eleven stitches in sequence. The output size check happens after capture and is
 not a hostile-process memory limit. Durable replay protection, remote identity,
 trusted clock attestation and a proof mapping actual deployment objects to these

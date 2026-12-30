@@ -10,8 +10,8 @@ abstract: >-
   HMAC demonstration mode (working mode needs the pinned cryptography wheel),
   a wire contract, and an executable conformance suite.
 type: software
-version: "01.13.03"
-license-url: "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.03/LICENSE"
+version: "01.13.04"
+license-url: "https://github.com/petronushowcore-mx/NC25OL/blob/v01.13.04/LICENSE"
 authors:
   - family-names: Barziankou
     given-names: Maksim

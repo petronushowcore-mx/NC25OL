@@ -59,9 +59,12 @@ LAUNCHER_MODULES = {
     "deltae_stitch": "deltae_stitch.py",
     "crown2_stitch": "crown2_stitch.py",
 }
-# Every layer file the launcher executes or reads. The ProbeVI certificate is
-# pinned with its harness although the launcher does not read it: the owner's
-# rule is that every harness file shipped with an executed companion is pinned.
+# The layer files that the children start from, each with a digest of its own in
+# the report. What those files load in turn, such as the other modules of Delta E
+# and Crown 2, is held by the pinned revisions and the clean checkout alone. The
+# ProbeVI certificate is pinned with its harness although the launcher does not
+# read it: the owner's rule is that every harness file shipped with an executed
+# companion is pinned.
 LAYER_MODULES = {
     "xiv_stitch": "layers/XV/harness/xiv_stitch.py",
     "identity_switch": "layers/Identity/harness/switch_transport.py",
@@ -85,6 +88,20 @@ LAYER_MODULES = {
     "ncnc_control": "layers/NCNC/harness/ncnc/control.py",
     "ncnc_scenarios": "layers/NCNC/harness/ncnc/scenarios.py",
 }
+# The trajectory observer, for a pinned commit that has it. The launcher's last child,
+# the one of Crown 2, then prints the report of that observer after its own. The commit
+# decides: the report is required from such a commit, and refused from any other as
+# output that nobody announced. These are the files of the observer that lie outside its
+# folder. The commit names the Python files below the folder, and each of them gets a
+# digest under its path.
+TRAJECTORY_MODULES = {
+    "trajectory_stitch": "trajectory_stitch.py",
+    "trajectory_mirrors_harness": "layers/Crown2-Mirrors/companion/harness.py",
+    "trajectory_body_harness": "layers/Crown2-BodyIV/companion/harness.py",
+    "witness_routes": "layers/WitnessRoutes/witness_routes_stitch.py",
+    "crown2_witness_routes": "layers/WitnessRoutes/crown2_witness_routes.py",
+}
+TRAJECTORY_FOLDER = "layers/Trajectory"
 # The launcher's eleven children in run order, mapped to the layers whose result
 # each child reports. Recomposition and Severance are root-local adapters with
 # no layer of their own; they are recorded as connections, not layers.
@@ -102,10 +119,13 @@ CONNECTIONS = (
     ("crown2_stitch", ("Crown2",)),
 )
 
-# Per-child output contracts for the two JSON-report children. Their whole
-# section is one JSON line; the marker is None and the walker decodes it.
+# The contracts of the sections that are one JSON line each, which the last two
+# children print. Their marker is None and the walker decodes the line.
 DELTAE_KEYS = {"acting_mask", "selected"}
 CROWN2_SCHEMA = "spectrum.crown2.v1"
+TRAJECTORY_SCHEMA = "spectrum.trajectory.v1"
+# The stages that are read here. A commit may have later ones behind them.
+TRAJECTORY_STAGES = ["mary", "mirrors", "dynamics", "witness", "body"]
 # Exact row contracts of the children that print named check rows.
 RECOMPOSITION_CHECKS = (
     "actual_source_burden", "excision_breaks_route", "fold_preserves_burden",
@@ -152,6 +172,7 @@ CONNECTION_CONTRACTS = {
     "ncnc_stitch": (("ok ", NCNC_CHECKS), None, "NCNC CONTEXT: 7/7; first_red=-"),
     "deltae_stitch": (None, None, None),
     "crown2_stitch": (None, None, None),
+    "trajectory_stitch": (None, None, None),
 }
 SCENARIOS = {
     "SIMPLE", "SELF_LOOP", "REPEATED_EDGE", "NU_NOT_BUDGET_RESPECTING",
@@ -176,8 +197,9 @@ HEADER_LINES = len(LAYERS)
 PINNED_SPAN = (HEADER_LINES, HEADER_LINES + 48)
 MAX_OUTPUT = 1024 * 1024
 # The launcher runs eleven finite stitch children in sequence. The timeout
-# bounds the direct launcher process. Runtime varies with the platform.
-LAUNCH_TIMEOUT = 300
+# bounds the direct launcher process. Runtime varies with the platform, and a commit
+# with the trajectory observer takes longer, more than six minutes on a crowded Linux runner.
+LAUNCH_TIMEOUT = 900
 # Per-connection output budgets in bytes, sized from the reference v00.09.02
 # launch with generous headroom and each below MAX_OUTPUT, so every budget can
 # fire while the total cap still holds. A child outgrowing its own budget
@@ -193,16 +215,16 @@ CONNECTION_LIMITS = {
     "common_control_stitch": 256 * 1024,
     "double_fibre_stitch": 896 * 1024,
     "ncnc_stitch": 256 * 1024,
-    # The Delta E and Crown 2 sections are single JSON reports; real sizes are
-    # NOT MEASURED here (their children read Git history this checkout lacks),
-    # so these budgets are generous estimates, each still below MAX_OUTPUT.
+    # The last three sections are single JSON reports. In real runs each had less
+    # than ten kilobytes, so these budgets are generous, each still below MAX_OUTPUT.
     "deltae_stitch": 256 * 1024,
     "crown2_stitch": 896 * 1024,
+    "trajectory_stitch": 64 * 1024,
 }
 JSON_HEADS = ("identity_stitch", "poa_stitch", "recomposition_stitch",
               "person_stitch", "common_control_stitch", "double_fibre_stitch")
-JSON_REPORTS = ("deltae_stitch", "crown2_stitch")
-# The launcher and every stitch child report refusals on stderr as
+JSON_REPORTS = ("deltae_stitch", "crown2_stitch", "trajectory_stitch")
+# The launcher and most stitch children report refusals on stderr as
 # "<NAME>: REFUSED <CODE>[: <DETAIL>]"; the code is the reason, the optional
 # detail usually names the layer or file that refused.
 NAMED_REFUSAL = re.compile(
@@ -218,7 +240,10 @@ XIV_REFUSAL = re.compile(
 # or "Crown 2: ..." on stderr with exit 2, without a "REFUSED" word.
 LAUNCHER_ERROR = re.compile(
     rb"(?P<subject>Delta E|Crown 2): (?P<code>[A-Z0-9_]+)(?:: (?P<detail>[^\r\n]+))?\r?\n?")
-SUBJECT_CANONICAL = {"Delta E": "deltae_stitch", "Crown 2": "crown2_stitch"}
+# The trajectory observer writes "TRAJECTORY REFUSED <CODE>[<separator><detail>]" with exit 2.
+TRAJECTORY_ERROR = re.compile(
+    rb"(?P<subject>TRAJECTORY) REFUSED (?P<code>[A-Z0-9_]+)(?::? (?P<detail>[^\r\n]+))?\r?\n?")
+SUBJECT_CANONICAL = {"Delta E": "deltae_stitch", "Crown 2": "crown2_stitch", "TRAJECTORY": "trajectory_stitch"}
 # With empty stderr a failing child names its reason on stdout, in place of a
 # check row or, for NCNC, in its context line.
 FAILED_ROW = re.compile(r"(?:FAIL|RED) ([^\s:]+)")
@@ -249,6 +274,11 @@ def git(root, *args):
         raise Refusal("SOURCE_UNAVAILABLE") from exc
     require(result.returncode == 0, "SOURCE_GIT")
     return result.stdout.rstrip("\r\n")
+
+
+def connections(snapshot):
+    """The sections that the launcher of the pinned commit prints, in order, with the layers that each reports."""
+    return CONNECTIONS + ((("trajectory_stitch", ()),) if "trajectory_stitch" in snapshot["source_sha256"] else ())
 
 
 def source_snapshot(root, expected_revision):
@@ -283,9 +313,14 @@ def source_snapshot(root, expected_revision):
                 "SOURCE_HIDDEN_FLAGS")
         require(not git(folder, "status", "--porcelain=v1", "--untracked-files=all", "--ignored",
                         *scope), "SOURCE_DIRTY")
+    observer = {}
+    # The checkout is clean, so the file is there exactly when the pinned commit has it.
+    if (root / TRAJECTORY_MODULES["trajectory_stitch"]).is_file():
+        below = git(root, "ls-files", "-z", "--", TRAJECTORY_FOLDER).split("\0")
+        observer = {**TRAJECTORY_MODULES, **{path: path for path in below if path.endswith(".py")}}
     try:
         files = {name: digest((root / path).read_bytes())
-                 for name, path in {**MODULES, **LAUNCHER_MODULES, **LAYER_MODULES}.items()}
+                 for name, path in {**MODULES, **LAUNCHER_MODULES, **LAYER_MODULES, **observer}.items()}
     except OSError as exc:
         raise Refusal("SOURCE_MODULE") from exc
     return {"revisions": revisions, "source_sha256": files}
@@ -360,9 +395,32 @@ def _decode_report(text):
         raise Refusal("CONNECTION_RESULT") from exc
 
 
-def _report_contract(name, report, snapshot):
-    """The pinned output contract of the JSON-report children."""
-    if name == "deltae_stitch":
+def _trajectory_contract(report, reading, snapshot):
+    """The stages read the Crown 2 report that the same child printed before, and none of them says that it releases something.
+
+    A stage behind the known ones has to be available as well. What else it says is kept and not judged."""
+    stages = report["stages"]
+    names, known, branches = list(stages), len(TRAJECTORY_STAGES), stages["witness"]["branches"]
+    epoch = json.dumps([reading["snapshot"], reading["native_pulse"], reading["tick"]], separators=(",", ":"))
+    return (report["schema"] == TRAJECTORY_SCHEMA
+            and report["source_bindings"] == {name: snapshot["revisions"][name] for name in LAYERS}
+            and report["mode"] == "retained" and names[:known] == TRAJECTORY_STAGES and report["through"] == names[-1]
+            and stages["mary"]["snapshot"] == reading["snapshot"] and stages["mary"]["epoch"] == epoch
+            and stages["mary"]["selector"] == "FAR" and stages["dynamics"]["all_viable"] is True
+            and all(stages[name]["available"] is True for name in names[3:])
+            and bool(branches) and all(type(branch) is dict for branch in branches) and "release" in stages["witness"]
+            # The question goes to the class, so that a stage that is no object is refused as well.
+            and all(dict.get(stages[name], "release", False) is False for name in names))
+
+
+def _report_contract(name, report, snapshot, earlier):
+    """The pinned output contract of a section that is one JSON report. ``earlier`` holds the reports of the sections above."""
+    if name == "trajectory_stitch":
+        try:
+            require(_trajectory_contract(report, earlier["crown2_stitch"]["observer_reports"], snapshot), "CONNECTION_RESULT")
+        except (KeyError, TypeError) as exc:  # a part is missing or is no object
+            raise Refusal("CONNECTION_RESULT") from exc
+    elif name == "deltae_stitch":
         require(type(report) is dict and set(report) == DELTAE_KEYS
                 and report["selected"] == "FAR", "CONNECTION_RESULT")
     else:
@@ -373,10 +431,11 @@ def _report_contract(name, report, snapshot):
                 and bool(report.get("observer_reports")), "CONNECTION_RESULT")
 
 
-def _read_connection(name, rest, pos, snapshot):
+def _read_connection(name, rest, pos, snapshot, earlier):
     """Read one child's section, which starts at line ``pos`` of ``rest``, under
-    its own contract. Returns the line after it and its decoded JSON report, or
-    None for the Severance child, which prints no report."""
+    its own contract. ``earlier`` holds the reports of the sections before it.
+    Returns the line after it and its decoded JSON report, or None for the
+    Severance child, which prints no report."""
     rows, teeth, marker = CONNECTION_CONTRACTS[name]
     if rows is not None:
         prefix, ids = rows
@@ -389,7 +448,7 @@ def _read_connection(name, rest, pos, snapshot):
     if name in JSON_REPORTS:
         require(len(rest) > pos, "OUTPUT_SHAPE")
         report = _decode_report(rest[pos])
-        _report_contract(name, report, snapshot)
+        _report_contract(name, report, snapshot, earlier)
         return pos + 1, report
     if name in JSON_HEADS:
         require(rest[pos:pos + 1] == ["{"], "OUTPUT_SHAPE")
@@ -431,12 +490,17 @@ def _header(snapshot):
     return [name + "_COMMIT " + snapshot["revisions"][name] for name in LAYERS]
 
 
+def _lines(stdout):
+    """The lines that the launcher printed. A JSON text may hold other separators, such as the one of a paragraph, and they end no line."""
+    return [line.decode("utf-8") for line in stdout.splitlines()]
+
+
 def _section_measures(stdout, spans):
     """Per-connection byte counts and digests over the exact stdout bytes,
     whatever line ending the platform of the launcher writes."""
     starts = [0]
-    for line in stdout.decode("utf-8").splitlines(keepends=True):
-        starts.append(starts[-1] + len(line.encode("utf-8")))
+    for line in stdout.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
     return {name: {"bytes": starts[end] - starts[begin], "sha256": digest(stdout[starts[begin]:starts[end]])}
             for name, (begin, end) in spans.items()}
 
@@ -521,13 +585,13 @@ def _section_refusal(name, measure, report, snapshot):
 LAYER_STITCH = {layer: name for name, owners in CONNECTIONS for layer in owners}
 
 
-def _facts(results):
+def _facts(results, snapshot):
     """Per-layer and per-connection facts of a launch that is not VERIFIED. A
     connection without a result, and each of its layers, is NOT_MEASURED."""
     unmeasured = {"result": "NOT_MEASURED"}
     return {"layers": {layer: {"stitch": LAYER_STITCH.get(layer),
                                **results.get(LAYER_STITCH.get(layer), unmeasured)} for layer in LAYERS},
-            "connections": {name: dict(results.get(name, unmeasured)) for name, _ in CONNECTIONS}}
+            "connections": {name: dict(results.get(name, unmeasured)) for name, _ in connections(snapshot)}}
 
 
 def _connection_refused(measures, reports, snapshot):
@@ -542,7 +606,7 @@ def _connection_refused(measures, reports, snapshot):
         if refusal:
             code, detail = refusal
             results[name] = {"result": "REFUSED", "code": code, **measure}
-            outcome = {"status": "REFUSED", "code": code, "subject": name, "facts": _facts(results)}
+            outcome = {"status": "REFUSED", "code": code, "subject": name, "facts": _facts(results, snapshot)}
             if detail:
                 outcome["diagnostic"] = detail
             return outcome
@@ -558,15 +622,15 @@ def interpret(result, root, snapshot):
         return _interpret_failure(result, root, snapshot)
     require(not result.stderr, "OUTPUT_STDERR")
     try:
-        lines = result.stdout.decode("utf-8").splitlines()
+        lines = _lines(result.stdout)
     except UnicodeError as exc:
         raise Refusal("OUTPUT_ENCODING") from exc
     require(len(lines) >= HEADER_LINES, "OUTPUT_SHAPE")
     require(lines[:HEADER_LINES] == _header(snapshot), "LAYER_COMMITS")
     transport = _interpret_pinned_sources(lines[PINNED_SPAN[0]:PINNED_SPAN[1]], root, snapshot)
     spans, reports, pos = {"pinned_sources": PINNED_SPAN}, {}, PINNED_SPAN[1]
-    for name, _ in CONNECTIONS[1:]:
-        end, reports[name] = _read_connection(name, lines, pos, snapshot)
+    for name, _ in connections(snapshot)[1:]:
+        end, reports[name] = _read_connection(name, lines, pos, snapshot, reports)
         spans[name], pos = (pos, end), end
     require(pos == len(lines), "OUTPUT_TAIL")
     measures = _section_measures(result.stdout, spans)
@@ -579,7 +643,9 @@ def interpret(result, root, snapshot):
     facts = {"scenario_ids": sorted(SCENARIOS), "control_rows": 28, "transport": transport,
              "layers": layers,
              "connections": {name: {"marker": CONNECTION_CONTRACTS[name][2] or "json-report", **measures[name]}
-                             for name, _ in CONNECTIONS[1:]}}
+                             for name, _ in connections(snapshot)[1:]}}
+    if "trajectory_stitch" in reports:
+        facts["trajectory"] = reports["trajectory_stitch"]  # whole, so that a later step can cite this report for what it takes
     return {"status": "VERIFIED", "code": "SUPPLIED_FIXTURES", "facts": facts}
 
 
@@ -592,7 +658,7 @@ def _completed_sections(stdout, root, snapshot):
     because the stream is no UTF-8 or its header does not name the pinned
     commits."""
     try:
-        lines = stdout.decode("utf-8").splitlines()
+        lines = _lines(stdout)
     except UnicodeError:
         return None
     if lines[:HEADER_LINES] != _header(snapshot):
@@ -603,9 +669,9 @@ def _completed_sections(stdout, root, snapshot):
         return {}, {}, "pinned_sources", None
     spans, reports, pos = {"pinned_sources": PINNED_SPAN}, {}, PINNED_SPAN[1]
     refusing = code = None
-    for name, _ in CONNECTIONS[1:]:
+    for name, _ in connections(snapshot)[1:]:
         try:
-            end, reports[name] = _read_connection(name, lines, pos, snapshot)
+            end, reports[name] = _read_connection(name, lines, pos, snapshot, reports)
         except Refusal:
             refusing, code = name, _failure_code(name, lines[pos:])
             break
@@ -628,23 +694,24 @@ SUBJECT_CONNECTIONS = {
     "NCNC": "ncnc_stitch",
     "deltae_stitch": "deltae_stitch",
     "crown2_stitch": "crown2_stitch",
+    "trajectory_stitch": "trajectory_stitch",
 }
 
 
 def _interpret_failure(result, root, snapshot):
     """Classify a non-zero launcher exit and attribute it per layer.
 
-    Three shapes: an ``xiv_stitch: FAIL`` model refusal (exit 1) names the
-    pinned_sources fixture; a ``<NAME>: REFUSED <code>[: <detail>]`` line names
-    its connection and usually its layer; with empty stderr the failing
-    connection is read from stdout (a failing check row, a severance ``FAIL``
-    line, or NCNC's ``first_red=``). A crash (unclassified stderr, non-UTF-8
-    stdout) stays NOT_MEASURED with empty facts.
+    An ``xiv_stitch: FAIL`` model refusal (exit 1) names the pinned_sources
+    fixture. A refusal in one of the forms of NAMED_REFUSAL, LAUNCHER_ERROR and
+    TRAJECTORY_ERROR names its connection and usually its layer. With empty
+    stderr the failing connection is read from stdout (a failing check row, a
+    severance ``FAIL`` line, or NCNC's ``first_red=``). A crash (unclassified
+    stderr, non-UTF-8 stdout) stays NOT_MEASURED with empty facts.
     """
     sections = _completed_sections(result.stdout, root, snapshot)
     if not result.stderr:
         return _attribute_silent_failure(sections, snapshot)
-    patterns = [NAMED_REFUSAL, LAUNCHER_ERROR] + [XIV_REFUSAL] * (result.returncode == 1)
+    patterns = [NAMED_REFUSAL, LAUNCHER_ERROR, TRAJECTORY_ERROR] + [XIV_REFUSAL] * (result.returncode == 1)
     match = next(filter(None, (pattern.fullmatch(result.stderr) for pattern in patterns)), None)
     if match is None:
         # Traceback or another unclassified failure: nothing is attributable.
@@ -671,7 +738,7 @@ def _interpret_failure(result, root, snapshot):
         refusing = incomplete
     if refusing is not None:
         results[refusing] = {"result": "REFUSED", "code": code}
-    outcome["facts"] = _facts(results)
+    outcome["facts"] = _facts(results, snapshot)
     if detail_layer in LAYERS:
         outcome["facts"]["layers"][detail_layer] = {"stitch": LAYER_STITCH.get(detail_layer),
                                                     "result": "REFUSED", "code": code}
@@ -690,7 +757,7 @@ def _attribute_silent_failure(sections, snapshot):
     if code is not None:
         results[incomplete] = {"result": "REFUSED", "code": code}
     return {"status": "REFUSED" if code else "NOT_MEASURED", "code": code or "RUN_INCOMPLETE",
-            "facts": _facts(results)}
+            "facts": _facts(results, snapshot)}
 
 
 class ObservationSession:

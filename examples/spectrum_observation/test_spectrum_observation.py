@@ -23,6 +23,8 @@ MODULE_PATHS = dict(s.MODULES)
 LAUNCHER_PATHS = dict(s.LAUNCHER_MODULES)
 LAYER_PATHS = dict(s.LAYER_MODULES)
 ALL_PATHS = {**MODULE_PATHS, **LAUNCHER_PATHS, **LAYER_PATHS}
+# What the Crown 2 report says about its own reading. The trajectory observer has to repeat it.
+READING = {'snapshot': 'e'*64, 'native_pulse': 'f'*64, 'tick': 0}
 REVISIONS = {'spectrum': 'a'*40, 'XIV': 'b'*40, 'XV': 'c'*40, 'Identity': 'd'*40,
              'PoA': 'e'*40, 'Person': 'f'*40, 'ProbeVI': 'a'*40,
              'DoubleFibre': 'g'*40, 'NCNC': 'h'*40,
@@ -55,6 +57,7 @@ def wire(value):
 
 class Fixture(unittest.TestCase):
     """A synthetic checkout and the output its launcher would print."""
+    PATHS, SECTIONS = ALL_PATHS, s.CONNECTIONS
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -64,7 +67,7 @@ class Fixture(unittest.TestCase):
         self.source.mkdir()
         self.revisions = REVISIONS
         hashes = {}
-        for name, relative in ALL_PATHS.items():
+        for name, relative in self.PATHS.items():
             p = self.source/relative
             p.parent.mkdir(parents=True, exist_ok=True)
             raw = ('synthetic source '+name+'\n').encode()
@@ -96,10 +99,26 @@ class Fixture(unittest.TestCase):
             report['person_source_sha256'] = self.snapshot['source_sha256']['person_harness']
         return report
 
+    def bindings(self):
+        return {k: v for k, v in self.revisions.items() if k != 'spectrum'}
+
+    def crown2_report(self):
+        return {'schema': 'spectrum.crown2.v1', 'source_bindings': self.bindings(), 'observer_reports': dict(READING)}
+
+    def trajectory(self):
+        """The report of the five stages, cut down to what the collector reads and what a later step takes from it."""
+        epoch = json.dumps([READING['snapshot'], READING['native_pulse'], READING['tick']], separators=(',', ':'))
+        branch = {'record': ['A', 4, 4, 0, None], 'first': 'W1', 'observations': []}
+        return {'schema': 'spectrum.trajectory.v1', 'source_bindings': self.bindings(), 'mode': 'retained', 'through': 'body',
+                'stages': {'mary': {'snapshot': READING['snapshot'], 'epoch': epoch, 'selector': 'FAR'},
+                           'mirrors': {'all_have_action': True}, 'dynamics': {'all_viable': True},
+                           'witness': {'available': True, 'release': False, 'branches': [branch]},
+                           'body': {'available': True, 'branches': [{'first': 'W1'}]}}}
+
     def connection_output(self):
         lines = []
         contracts = s.CONNECTION_CONTRACTS
-        for name, _ in s.CONNECTIONS[1:]:
+        for name, _ in self.SECTIONS[1:]:
             rows, teeth, marker = contracts[name]
             if rows is not None:
                 prefix, ids = rows
@@ -115,9 +134,9 @@ class Fixture(unittest.TestCase):
             elif name == 'deltae_stitch':
                 lines.append(wire({'acting_mask': ['FAR'], 'selected': 'FAR'}).decode())
             elif name == 'crown2_stitch':
-                lines.append(wire({'schema': 'spectrum.crown2.v1',
-                                   'source_bindings': {k: v for k, v in self.revisions.items() if k != 'spectrum'},
-                                   'observer_reports': [{'reading': 'synthetic'}]}).decode())
+                lines.append(wire(self.crown2_report()).decode())
+            elif name == 'trajectory_stitch':
+                lines.append(json.dumps(self.trajectory()))
             elif name != 'severance_stitch':
                 lines += json.dumps(self.child_report(name), indent=1, sort_keys=True).splitlines()
             if marker is not None:
@@ -151,6 +170,8 @@ class Fixture(unittest.TestCase):
             return 'H tracked.py\0'
         if args == ('status', '--porcelain=v1', '--untracked-files=all', '--ignored'):
             return ''
+        if args == ('ls-files', '-z', '--', 'layers/Trajectory'):
+            return ''.join(path + '\0' for path in ('layers/Trajectory/README.md', *self.PATHS.values()) if path.startswith('layers/Trajectory/'))
         if args[:1] == ('ls-files',) and args[-2:] == ('--', 'layers/ProbeVI'):
             return ''
         if args[:1] == ('status',) and args[-2:] == ('--', 'layers/ProbeVI'):
@@ -456,9 +477,9 @@ class Cases(Fixture):
         completed = self.result()
         with patch.object(s.subprocess, 'run', return_value=completed) as run:
             self.assertIs(s.execute(self.source), completed)
-            run.assert_called_once_with(command, cwd=self.source, capture_output=True, timeout=300,
+            run.assert_called_once_with(command, cwd=self.source, capture_output=True, timeout=900,
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
-        for failure in (subprocess.TimeoutExpired(command, 300), OSError('synthetic child unavailable')):
+        for failure in (subprocess.TimeoutExpired(command, 900), OSError('synthetic child unavailable')):
             with self.subTest(failure=type(failure).__name__), patch.object(s.subprocess, 'run', side_effect=failure):
                 result = s.execute(self.source)
                 self.assertEqual(result.args, command)
@@ -746,13 +767,8 @@ class Cases(Fixture):
         with self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$'):
             self.interpret(self.result(lines))
         lines = self.output()
-        crown = json.loads(lines[lines.index(wire({'schema': 'spectrum.crown2.v1',
-            'source_bindings': {k: v for k, v in self.revisions.items() if k != 'spectrum'},
-            'observer_reports': [{'reading': 'synthetic'}]}).decode())])
-        crown['source_bindings'] = dict(crown['source_bindings'], Crown2='0'*40)
-        lines[lines.index(wire({'schema': 'spectrum.crown2.v1',
-            'source_bindings': {k: v for k, v in self.revisions.items() if k != 'spectrum'},
-            'observer_reports': [{'reading': 'synthetic'}]}).decode())] = wire(crown).decode()
+        crown = {**self.crown2_report(), 'source_bindings': dict(self.bindings(), Crown2='0'*40)}
+        lines[lines.index(wire(self.crown2_report()).decode())] = wire(crown).decode()
         with self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$'):
             self.interpret(self.result(lines))
 
@@ -827,9 +843,11 @@ class ContractCases(Fixture):
 
     def section(self, name):
         """The line span of one connection's section in output(), found by its neighbours' last lines."""
-        lines, names = self.output(), [name for name, _ in s.CONNECTIONS]
-        ends = {'pinned_sources': s.HEADER_LINES + 48, 'deltae_stitch': len(lines) - 1, 'crown2_stitch': len(lines)}
-        for other in names[1:-2]:
+        lines, names = self.output(), [name for name, _ in self.SECTIONS]
+        single = names[names.index('deltae_stitch'):]  # a report on one line each
+        ends = {'pinned_sources': s.HEADER_LINES + 48,
+                **{other: len(lines) - at for at, other in enumerate(reversed(single))}}
+        for other in names[1:-len(single)]:
             ends[other] = lines.index(s.CONNECTION_CONTRACTS[other][2]) + 1
         return (ends[names[names.index(name) - 1]] if name != names[0] else s.HEADER_LINES), ends[name]
 
@@ -841,7 +859,7 @@ class ContractCases(Fixture):
     def replaced(self, name, change):
         """output() with one connection's JSON report changed."""
         lines, (begin, end) = self.output(), self.section(name)
-        if name in ('deltae_stitch', 'crown2_stitch', 'ncnc_stitch'):
+        if name in (*s.JSON_REPORTS, 'ncnc_stitch'):
             at = end - 2 if name == 'ncnc_stitch' else begin
             lines[at] = wire(change(json.loads(lines[at]))).decode()
         else:
@@ -873,8 +891,8 @@ class ContractCases(Fixture):
             self.assertEqual(s.git(self.source, 'ls-files', '-v', '-z'), 'H READ\udcff.md\0')
 
     def test_a_measured_file_that_the_checkout_lacks_has_a_name(self):
-        for name in ('finite', next(iter(LAUNCHER_PATHS)), next(iter(LAYER_PATHS))):
-            path = self.source/ALL_PATHS[name]
+        for name in ('finite', next(iter(LAUNCHER_PATHS)), next(iter(LAYER_PATHS)), next(reversed(self.PATHS))):
+            path = self.source/self.PATHS[name]
             raw = path.read_bytes()
             path.unlink()
             with self.subTest(name=name), patch.object(s, 'git', side_effect=self.fake_git), \
@@ -893,7 +911,8 @@ class ContractCases(Fixture):
         expected = [(self.source, None)] + [
             (self.source, 'layers/' + name) if name in ('ProbeVI', 'Crown2') else (self.source/'layers'/name, None)
             for name in s.LAYERS]
-        self.assertEqual((seen['ls-files'], seen['status']), (expected, expected))
+        own = [(self.source, 'layers/Trajectory')] if 'trajectory_stitch' in self.PATHS else []  # the files of the observer
+        self.assertEqual((seen['ls-files'], seen['status']), (expected + own, expected))
         self.assertEqual(set(seen['rev-parse']), {(folder, None) for folder, _ in expected})
 
     def test_a_layer_pin_must_name_that_layer(self):
@@ -977,8 +996,9 @@ class ContractCases(Fixture):
         lines[lines.index('teeth: 16/16')] = 'teeth: 15/16'
         with self.refused('CHECK_ROWS'):
             self.interpret(self.result(lines))
-        self.assertEqual([self.interpret()['facts']['connections'][name]['marker'] for name in s.JSON_REPORTS],
-                         ['json-report'] * 2)
+        single = [name for name, _ in self.SECTIONS if name in s.JSON_REPORTS]
+        self.assertEqual([self.interpret()['facts']['connections'][name]['marker'] for name in single],
+                         ['json-report'] * len(single))
 
     def test_section_measures_are_exact_for_every_line_ending(self):
         lines = self.output()
@@ -1035,7 +1055,7 @@ class ContractCases(Fixture):
             # A named refusal of a later child leaves each complete section its own result.
             got = self.interpret(self.result(lines, code=2, stderr=b'Crown 2: GIT_UNAVAILABLE\n'))
         self.assertEqual((got['subject'], got['code']), ('crown2_stitch', 'GIT_UNAVAILABLE'))
-        self.assertEqual(self.results(got), {**{name: 'VERIFIED' for name, _ in s.CONNECTIONS},
+        self.assertEqual(self.results(got), {**{name: 'VERIFIED' for name, _ in self.SECTIONS},
                                              'identity_stitch': 'SOURCE_MISMATCH', 'poa_stitch': 'CONNECTION_OUTPUT',
                                              'crown2_stitch': 'GIT_UNAVAILABLE'})
         identity = got['facts']['connections']['identity_stitch']
@@ -1052,7 +1072,7 @@ class ContractCases(Fixture):
 
     def test_a_failed_launch_keeps_what_was_complete_at_every_cut(self):
         lines = self.output()
-        ends = {name: self.section(name)[1] for name, _ in s.CONNECTIONS}
+        ends = {name: self.section(name)[1] for name, _ in self.SECTIONS}
         for count in range(len(lines) + 1):
             complete = {name for name, end in ends.items() if end <= count}
             raw = ''.join(line + '\n' for line in lines[:count]).encode()
@@ -1068,7 +1088,7 @@ class ContractCases(Fixture):
                 for name in complete:
                     self.assertEqual(silent['facts']['connections'][name], {'result': 'VERIFIED', **self.measure(name)})
                 # The refusal names no connection, so the first one that is not complete carries its code.
-                first = [name for name, _ in s.CONNECTIONS if name not in complete][:1]
+                first = [name for name, _ in self.SECTIONS if name not in complete][:1]
                 self.assertEqual(self.results(named), {**dict.fromkeys(complete, 'VERIFIED'),
                                                        **dict.fromkeys(first, 'CHILD_TIMEOUT')})
                 for layer, stitch in s.LAYER_STITCH.items():
@@ -1083,8 +1103,10 @@ class ContractCases(Fixture):
                     'SEVERANCE_CONNECTION: REFUSED': 'severance_stitch', 'PERSON_CONNECTION: REFUSED': 'person_stitch',
                     'COMMON_CONTROL_CONNECTION: REFUSED': 'common_control_stitch',
                     'DOUBLE_FIBRE_CONNECTION: REFUSED': 'double_fibre_stitch', 'NCNC: REFUSED': 'ncnc_stitch',
-                    'Delta E:': 'deltae_stitch', 'Crown 2:': 'crown2_stitch'}
-        self.assertEqual(list(subjects.values()), [name for name, _ in s.CONNECTIONS])
+                    'Delta E:': 'deltae_stitch', 'Crown 2:': 'crown2_stitch',
+                    'TRAJECTORY REFUSED': 'trajectory_stitch'}
+        subjects = {words: name for words, name in subjects.items() if name in dict(self.SECTIONS)}
+        self.assertEqual(list(subjects.values()), [name for name, _ in self.SECTIONS])
         before = {}
         for words, name in subjects.items():
             stderr = (words + ' SOURCE_MISSING\n').encode()
@@ -1210,6 +1232,121 @@ class ContractCases(Fixture):
             with self.subTest(inside=inside.name), self.refused('OUTPUT_OUTSIDE_SOURCES'):
                 self.command(inside, self.result())
             self.assertEqual((self.launches, inside.exists()), (0, False))
+
+
+class TrajectoryCases(ContractCases):
+    """The same contracts for a commit with the trajectory observer, and what is asked of its report."""
+    BELOW = ('layers/Trajectory/binding.py', 'layers/Trajectory/sources/mary/native_spectrum.py')
+    PATHS = {**ALL_PATHS, **s.TRAJECTORY_MODULES, **{path: path for path in BELOW}}
+    SECTIONS = (*s.CONNECTIONS, ('trajectory_stitch', ()))
+
+    def setUp(self):
+        super().setUp()
+        (self.source/'layers/Trajectory/README.md').write_bytes(b'a text of the folder gets no digest\n')
+
+    def test_the_commit_decides_whether_the_observer_is_expected(self):
+        lines, facts = self.output(), self.interpret()['facts']
+        self.assertEqual(facts['trajectory'], self.trajectory())
+        self.assertEqual(facts['connections']['trajectory_stitch'],
+                         {'marker': 'json-report', **self.measure('trajectory_stitch')})
+        self.assertEqual(tuple(facts['layers']), s.LAYERS)
+        self.assertEqual(set(self.snapshot['source_sha256']), set(self.PATHS))
+        with patch.object(s, 'git', side_effect=self.fake_git):
+            self.assertEqual(set(s.source_snapshot(self.source, 'a'*40)['source_sha256']), set(self.PATHS), 'FILES_OF_THE_OBSERVER')
+            self.assertEqual(s.source_snapshot(self.source, 'a'*40), self.snapshot)
+        with self.refused('OUTPUT_SHAPE'):
+            self.interpret(self.result(lines[:-1]))
+        # The same output from a commit without the observer has a line that nobody announced.
+        for name in set(self.PATHS) - set(ALL_PATHS):
+            del self.snapshot['source_sha256'][name]
+        with self.refused('OUTPUT_TAIL'):
+            self.interpret(self.result(lines))
+        self.assertNotIn('trajectory', self.interpret(self.result(lines[:-1]))['facts'])
+
+    def test_the_observer_repeats_the_reading_above_it_and_permits_nothing(self):
+        def stage(name, **changed):
+            return lambda r: {**r, 'stages': {**r['stages'], name: {**r['stages'][name], **changed}}}
+        def later(**changed):
+            other = {**READING, **changed}
+            return stage('mary', epoch=json.dumps([other['snapshot'], other['native_pulse'], other['tick']], separators=(',', ':')))
+        def refused(name):
+            return self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$', msg='TRAJECTORY[' + name + ']')
+        for name, change in {
+                'an empty report': lambda r: {}, 'a list': list,
+                'another schema': lambda r: {**r, 'schema': 'spectrum.trajectory.v2'},
+                'another commit of a layer': lambda r: {**r, 'source_bindings': {**r['source_bindings'], 'Crown2-BodyIV': '0'*40}},
+                'a layer left out': lambda r: {**r, 'source_bindings': {k: v for k, v in r['source_bindings'].items() if k != 'XIV'}},
+                'another mode': lambda r: {**r, 'mode': 'coarse'}, 'an earlier end': lambda r: {**r, 'through': 'witness'},
+                'the names of the stages alone': lambda r: {**r, 'stages': list(r['stages'])},
+                'a stage left out': lambda r: {**r, 'stages': {k: v for k, v in r['stages'].items() if k != 'mirrors'}},
+                'stages in another order': lambda r: {**r, 'stages': dict(sorted(r['stages'].items(), key=lambda row: row[0] != 'mirrors'))},
+                'another snapshot': stage('mary', snapshot='0'*64), 'the epoch of another snapshot': later(snapshot='0'*64),
+                'the epoch of another pulse': later(native_pulse='0'*64), 'the epoch of another tick': later(tick=1),
+                'another choice': stage('mary', selector='NEAR'),
+                'no common continuation': stage('dynamics', all_viable=False), 'a number for true': stage('dynamics', all_viable=1),
+                'no schedule': stage('witness', available=False), 'a release': stage('witness', release=True),
+                'a zero for no release': stage('witness', release=0), 'a release of the body': stage('body', release=True),
+                'no word of a release': lambda r: {**r, 'stages': {**r['stages'], 'witness': {k: v for k, v in r['stages']['witness'].items() if k != 'release'}}},
+                'no branch': stage('witness', branches=[]), 'branches that are a text': stage('witness', branches='[]'),
+                'a branch that is no object': stage('witness', branches=[{}, None]),
+                'a stage that is no object': lambda r: {**r, 'stages': {**r['stages'], 'mirrors': None}},
+                'no last stage': stage(list(self.trajectory()['stages'])[-1], available=False)}.items():
+            lines = self.output()
+            lines[-1] = json.dumps(change(self.trajectory()))
+            with refused(name):
+                self.interpret(self.result(lines))
+        # The reading above may itself be of another shape, which the contract of Crown 2 allows.
+        for name, reading in {'a reading without a pulse': {'snapshot': READING['snapshot']}, 'a reading that is a list': ['synthetic']}.items():
+            with refused(name):
+                self.interpret(self.result(self.replaced('crown2_stitch', lambda r: {**r, 'observer_reports': reading})))
+
+    def test_a_refusal_of_the_observer_has_its_words(self):
+        for words, code, diagnostic, layer in (
+                (b'MARY_BINDING', 'MARY_BINDING', None, None),
+                (b'TRAJECTORY_SOURCE_MISMATCH mary/native_spectrum.py', 'TRAJECTORY_SOURCE_MISMATCH', 'mary/native_spectrum.py', None),
+                (b'DEPENDENCY_DIRTY: XIV', 'DEPENDENCY_DIRTY', 'XIV', 'XIV')):
+            got = self.interpret(self.result(self.output()[:-1], code=2, stderr=b'TRAJECTORY REFUSED ' + words + b'\n'))
+            with self.subTest(words=words):
+                self.assertEqual((got['status'], got['code'], got.get('subject'), got.get('diagnostic')),
+                                 ('REFUSED', code, 'trajectory_stitch', diagnostic))
+                self.assertEqual(self.results(got)['trajectory_stitch'], code)
+                self.assertEqual([name for name, row in got['facts']['layers'].items() if row['result'] == 'REFUSED'],
+                                 [layer] if layer else [])
+
+
+class LaterStageCases(TrajectoryCases):
+    """A commit whose observer has two stages behind the five that the collector knows."""
+    PATHS = {**TrajectoryCases.PATHS, 'layers/Trajectory/later.py': 'layers/Trajectory/later.py'}
+
+    def trajectory(self, **last):
+        report = Fixture.trajectory(self)
+        return {**report, 'through': 'last', 'stages': {**report['stages'], 'later': {'available': True, 'release': False},
+                                                       'last': {'available': True, 'what it says': ['is kept'], **last}}}
+
+    def test_a_later_stage_is_available_and_releases_nothing(self):
+        def read(report):
+            return self.interpret(self.result([*self.output()[:-1], json.dumps(report)]))
+        self.assertEqual(read(self.trajectory(release=False))['status'], 'VERIFIED')
+        among = self.trajectory()
+        among['stages'] = {name: among['stages'][name] for name in (*s.TRAJECTORY_STAGES[:4], 'later', 'body', 'last')}
+        for name, report in {'a release': self.trajectory(release=True), 'a zero for no release': self.trajectory(release=0),
+                             'not available': self.trajectory(available=False), 'no word whether it is available': self.trajectory(available=None),
+                             'no object': {**self.trajectory(), 'stages': {**self.trajectory()['stages'], 'last': ['available', 'release']}},
+                             'among the known ones': among, 'an end before it': {**self.trajectory(), 'through': 'body'}}.items():
+            with self.assertRaisesRegex(s.Refusal, '^CONNECTION_RESULT$', msg='LATER[' + name + ']'):
+                read(report)
+
+    def test_a_separator_inside_a_report_ends_no_line(self):
+        told = 'one' + ''.join(map(chr, (0x2028, 0x2029, 0x85))) + 'two'  # JSON may hold them as they are
+        raw = json.dumps(self.trajectory(**{'what it says': told}), ensure_ascii=False)
+        lines = [*self.output()[:-1], raw]
+        facts = self.interpret(self.result(lines))['facts']
+        self.assertEqual(facts['trajectory']['stages']['last']['what it says'], told)
+        self.assertEqual({k: facts['connections']['trajectory_stitch'][k] for k in ('bytes', 'sha256')},
+                         {'bytes': len(raw.encode()) + 1, 'sha256': hashlib.sha256((raw + '\n').encode()).hexdigest()})
+        # A launch that failed is read by the same lines, up to the section that is not whole.
+        last = self.interpret(self.result([*lines, 'a line that nobody announced'], code=1))
+        self.assertEqual(self.results(last)['trajectory_stitch'], 'VERIFIED')
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

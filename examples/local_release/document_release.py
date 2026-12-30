@@ -1,7 +1,6 @@
 """Local document release experiment; see README.md for the trust boundary."""
 from __future__ import annotations
 import base64
-import copy
 from contextlib import closing, contextmanager
 import hashlib
 import hmac
@@ -93,7 +92,9 @@ class Target:
         with database(self.path) as db:
             if document_id is None:
                 return {'head': db.execute('SELECT value FROM head WHERE singleton=1').fetchone()[0]}
-            row = db.execute('SELECT body FROM documents WHERE document_id=?', (document_id,)).fetchone()
+            # A name that is no ASCII text belongs to no document.
+            row = db.execute('SELECT body FROM documents WHERE document_id=?',
+                             (document_id if type(document_id) is str and document_id.isascii() else None,)).fetchone()
             return None if row is None else {'content_base64': base64.b64encode(row[0]).decode('ascii')}
 
     def append(self, op, permit_hash, expires_at):
@@ -102,7 +103,6 @@ class Target:
             raise ReleaseError('TARGET_PERMIT_HASH')
         if op['target_system_id'] != self.target_id:
             raise ReleaseError('TARGET_MISMATCH')
-        deadline = instant(expires_at, 'TARGET_EXPIRY')
         with database(self.path) as db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT operation_hash,receipt FROM receipts WHERE request_key=?', (op['idempotency_key'],)).fetchone()
@@ -110,6 +110,7 @@ class Target:
                 if previous[0] != digest(op) or json.loads(previous[1])['permit_hash'] != permit_hash:
                     raise ReleaseError('TARGET_IDEMPOTENCY_CONFLICT')
                 return json.loads(previous[1])
+            deadline = instant(expires_at, 'TARGET_EXPIRY')
             now = self.clock()  # One reading, so that no effect is recorded at a moment past its deadline.
             if instant(now, 'TARGET_CLOCK') >= deadline:
                 raise ReleaseError('TARGET_REQUEST_EXPIRED')
@@ -211,7 +212,10 @@ class Gateway:
     def submit(self, op, intent, evidence):
         with self.lock:
             # JSON transport values only; hold defensive copies through all later steps.
-            op, intent, evidence = copy.deepcopy((op, intent, evidence))
+            try:
+                op, intent, evidence = json.loads(encode([op, intent, evidence]))
+            except (TypeError, ValueError, RecursionError):
+                raise ReleaseError('REQUEST_JSON') from None
             self._bind(op, intent)
             submitted = digest({'op': op, 'intent': intent, 'evidence': evidence})
             row = self.record(op['idempotency_key'])

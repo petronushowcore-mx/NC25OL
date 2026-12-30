@@ -51,8 +51,32 @@ MUTATIONS = (
     ("a tie goes to the last item", PROF, [("            if scores[i] > scores[best]:", "            if scores[i] >= scores[best]:")],
      P_TESTS, "test_a_tie_goes_to_the_first_item"),
     ("a view with any last event", PROF,
-     [('or view["part"] not in PARTS or view["last"] not in EVENTS\n', 'or view["part"] not in PARTS\n')],
+     [('or view["part"] not in PARTS or view["last"] not in EVENTS ', 'or view["part"] not in PARTS ')],
      P_TESTS, "test_a_view_outside_the_facts_of_a_task_is_refused_by_name"),
+    ("a word beside those of the training", PROF, [('"scan", "sort")', '"scan", "sort", "publish")')],
+     P_TESTS, "test_a_view_outside_the_facts_of_a_task_is_refused_by_name"),
+    ("an outcome under another name", PROF, [('PROPOSAL_INFEASIBLE = "PROPOSAL_INFEASIBLE"', 'PROPOSAL_INFEASIBLE = "REFUSED"')],
+     P_TESTS, "test_every_outcome_has_the_name_that_the_readme_gives"),
+    ("a word that is no text", PROF, [('            or not all(type(view[name]) is str for name in ("part", "last", "goal"))\n', "")],
+     P_TESTS, "test_a_view_outside_the_facts_of_a_task_is_refused_by_name"),
+    ("a goal the models never met", PROF, [(' or view["goal"] not in GOALS\n', "\n")],
+     P_TESTS, "test_a_view_outside_the_facts_of_a_task_is_refused_by_name"),
+    ("a part to do with none left", PROF,
+     [('\n            or (view["part"] == "none") != (view["parts_left"] == 0)):', "):")],
+     P_TESTS, "test_a_view_outside_the_facts_of_a_task_is_refused_by_name"),
+    ("a choice the facts do not allow handed on", PROF,
+     [('        if not feasible(facts, action, recipient):\n'
+       '            return {"result": PROPOSAL_INFEASIBLE, "action": action, "to": recipient}\n', "")],
+     P_TESTS, "test_a_choice_the_facts_do_not_allow_is_refused_before_the_ledger"),
+    ("a task returned with a part left", PROF,
+     [('        return action == "RESULT_RETURN" and part == "none"\n', '        return action == "RESULT_RETURN"\n')],
+     P_TESTS, "test_the_facts_allow_what_the_work_recorded_and_nothing_beside_the_table"),
+    ("a delegation without room", PROF, [(' and facts["remaining"] >= ROOM', "")],
+     P_TESTS, "test_the_facts_allow_what_the_work_recorded_and_nothing_beside_the_table"),
+    ("a delegation to a slot above", PROF, [("recipient in BELOW.get(holder, ()) and part in CAN[recipient]", "part in CAN[recipient]")],
+     P_TESTS, "test_the_facts_allow_what_the_work_recorded_and_nothing_beside_the_table"),
+    ("resolver ignores what the facts allow", PROF, [(" and feasible(facts, *order[value - 1])", "")],
+     P_TESTS, "test_each_part_of_a_record_is_checked_on_its_own"),
     ("a closed task decided again", PROF,
      [('        if self.tasks[task_id]["closed"]:\n            return {"result": TASK_CLOSED}\n', "")],
      P_TESTS, "test_a_decision_needs_an_open_task_and_a_model_of_the_profile"),
@@ -231,7 +255,8 @@ def pin(copy):
 
 def run_tests(copy, where, module):
     out = subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", module.removesuffix(".py")],
-                         cwd=copy / where, capture_output=True, text=True, encoding="utf-8", timeout=1800, check=False)
+                         cwd=copy / where, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+                         check=False)
     lines = RESULT.findall(out.stderr)
     results = {name: verdict for name, _, verdict in lines}
     owners = {name: qualified for name, qualified, _ in lines}
@@ -278,7 +303,8 @@ def main():
             try:
                 if options.get("rebuild"):
                     build = subprocess.run([sys.executable, "-B", "build_connection.py"], cwd=copy / PROFILE,
-                                           capture_output=True, text=True, encoding="utf-8", timeout=600, check=False)
+                                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                           timeout=600, check=False)
                     if build.returncode != 0 or connection.read_bytes() == saved:
                         raise SystemExit("WEIGHTS_PROPOSE_MUTATION_REBUILD %s\n%s" % (name, build.stderr[-4000:]))
                 if target.startswith(PROFILE) and options.get("repin", True):

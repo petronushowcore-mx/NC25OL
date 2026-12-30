@@ -84,7 +84,7 @@ def main():
         command_file = folder/Path(__file__).name
         command_file.write_bytes(runner)
         completed = subprocess.run([sys.executable, '-B', str(command_file), '--child'],
-                                  cwd=folder, env=env, capture_output=True, text=True, encoding='utf-8', timeout=60)
+                                  cwd=folder, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
         (folder/'stdout.txt').write_text(completed.stdout, encoding='utf-8')
         (folder/'stderr.txt').write_text(completed.stderr, encoding='utf-8')
         result = json.loads(completed.stdout)

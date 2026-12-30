@@ -1027,10 +1027,10 @@ def static_snapshot() -> tuple[dict[str, object], list[str]]:
                         )
                 elif path == WITNESS_PATH and (callee, owner) in {
                     ("ValueError", "_read"), ("ValueError", "_exchange"), ("ValueError", "do_POST"),
-                    ("TimeoutError", "readinto"),
+                    ("TimeoutError", "left"), ("OSError", "reach"),
                 }:
-                    # Local parsing sentinels are caught in these same methods, the one of a
-                    # late answer in _exchange around the read that raises it;
+                    # Local parsing sentinels are caught in these same methods, those of a
+                    # late answer and of a name without an address in _exchange;
                     # they become PROTECTED_STATE_INTEGRITY, WITNESS_UNAVAILABLE
                     # or a service HTTP refusal, and carry no additional code.
                     dynamic_sites.append(name_dynamic_site(relative, owner, "caught-parser-sentinel"))

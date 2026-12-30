@@ -31,7 +31,7 @@ class ExchangeCases(unittest.TestCase):
 
     def objection(self, author='reader-a'):
         return x.make_objection(self.view, author, 'objection-1', 'SCOPE_QUESTION',
-                                'Нужна проверка области действия.', self.keys[author])
+                                'The scope needs a check, see § 2.', self.keys[author])
 
     def test_01_export_is_leaf_whitelist_and_hashes_full_source(self):
         d = copy.deepcopy(self.d)
@@ -73,7 +73,7 @@ class ExchangeCases(unittest.TestCase):
             obj = self.objection(author)
             got = x.read_objection(wire(obj), self.view, self.keys)
             self.assertEqual(got['objection']['author_id'], author)
-            self.assertEqual(got['objection']['text'], 'Нужна проверка области действия.')
+            self.assertEqual(got['objection']['text'], 'The scope needs a check, see § 2.')
         obj = self.objection()
         body = {k:v for k,v in obj.items() if k != 'mac'}
         # Independent writer fixes the byte-domain, not the module's constant.

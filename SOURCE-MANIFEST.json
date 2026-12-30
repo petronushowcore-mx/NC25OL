@@ -2,7 +2,7 @@
   "manifest_version": "0.1.0",
   "created_at": "2026-07-28T00:00:00Z",
   "package_name": "NC25OL - Navigational Cybernetics 2.5 Open Ledger",
-  "package_version": "01.13.03",
+  "package_version": "01.13.04",
   "author": "Maksim Barziankou (MxBv)",
   "affiliation": "The Urgrund Laboratheory",
   "license": "CC-BY-4.0 for the specification and the documents listed in section 1 of LICENSE; MIT for the code, schemas, machine-readable artefacts and the whole examples/ directory, its Markdown included; PolyForm-Noncommercial-1.0.0 for the code and CC-BY-NC-4.0 for the model weights, data and Markdown of profiles/weights-propose. See LICENSE for the exact path lists.",

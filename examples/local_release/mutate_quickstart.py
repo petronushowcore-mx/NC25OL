@@ -43,7 +43,7 @@ def run_copy(parent, change=None):
         env['NC25_LEDGER_ROOT'] = str(ROOT)
         return subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover',
                                '-s', str(work), '-p', 'test_quickstart.py'],
-                              capture_output=True, text=True, encoding='utf-8', env=env,
+                              capture_output=True, text=True, encoding='utf-8', errors='replace', env=env,
                               check=False, timeout=180)
 
 

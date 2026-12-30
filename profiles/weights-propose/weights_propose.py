@@ -4,15 +4,17 @@ The profile runs on the task-handoff example (examples/task_handoff). For a task
 the menu of (action, recipient) pairs from the declaration's instance scope, the grant and the task's own state, asks a
 proposer for one item, and hands the chosen pair to the Ledger through TaskHandoff.handoff. The proposer is the rung-2
 model G0 of "Weights Propose, Code and the Ledger Decide", or any callable with the same signature. Its output is an
-untrusted claim: a value that is not an index into the menu is refused here with its own code before the Ledger is
-asked, and every proposed handoff is evaluated by the Ledger against the declaration, the grant and its controls.
+untrusted claim: a value that is not an index into the menu, and a choice that the facts of the task do not allow, are
+refused here with codes of their own before the Ledger is asked, and every proposed handoff is evaluated by the Ledger
+against the declaration, the grant and its controls.
 
 A proposal record names the model, the SHA-256 of its weights, configuration and inference code, the facts and the
 menu the model was given, and the chosen index. Its digest travels as a MODEL_PROPOSAL evidence item, so the Ledger's
 request hash and receipt cover it. The evidence resolver never runs the model: it checks the record against the pins
 in SHA256SUMS, recomputes the menu from its own state and requires the chosen pair to be the intent's action and
-recipient. The record states provenance; it is not a proof that these weights made the choice (that would need a
-signature over the record). A WORK step stays local and never reaches the Ledger.
+recipient, and to be one that the record's facts allow. The record states provenance; it is not a proof that these
+weights made the choice (that would need a signature over the record). A WORK step stays local and never reaches the
+Ledger.
 """
 import hashlib
 import json
@@ -43,7 +45,12 @@ IDENTITY = ("impl_sha256", "model", "weights_sha256", "config_sha256")
 LEDGER_FACTS = ("holder", "delegator", "depth", "remaining")
 PARTS = ("decide", "judge", "mech", "none")
 EVENTS = ("opened", "delegated_in", "worked", "returned_in", "escalated_in")
-GOAL = re.compile(r"[a-z]{1,16}")
+# The goals the models were trained on. `task_facts` refuses another word before a model is asked, and no other rule reads the goal.
+GOALS = ("audit", "build", "check", "draft", "index", "merge", "parse", "probe", "read", "scan", "sort")
+# What a holder does itself, the slots below it, and the least horizon that leaves a child capsule two steps.
+CAN = {"root": ("decide",), "coordinator": ("judge", "mech"), "executor": ("mech",)}
+BELOW = {"root": ("coordinator", "executor"), "coordinator": ("executor",), "executor": ()}
+ROOM = 3
 PIN_LINE = re.compile(rb"([0-9a-f]{64})  ([!-~]+)")
 # Every file whose digest a proposal record can name.
 IDENTITY_FILES = frozenset(["wp_infer.py"] + ["weights/%s/%s" % (m, f) for m in MODELS
@@ -52,6 +59,7 @@ IDENTITY_FILES = frozenset(["wp_infer.py"] + ["weights/%s/%s" % (m, f) for m in 
 NO_PROPOSAL = "NO_PROPOSAL"
 PROPOSAL_MALFORMED = "PROPOSAL_MALFORMED"
 PROPOSAL_OUT_OF_MENU = "PROPOSAL_OUT_OF_MENU"
+PROPOSAL_INFEASIBLE = "PROPOSAL_INFEASIBLE"
 LOCAL_STEP = "LOCAL_STEP"
 TASK_CLOSED = "TASK_CLOSED"
 
@@ -156,13 +164,29 @@ def check_proposal(value, size):
 
 
 def task_facts(view):
-    """Check the caller's part of the facts: part, goal, parts_left and last. They steer the proposal only."""
+    """Check the caller's part of the facts: part, goal, parts_left and last. They steer the proposal, and
+    `feasible` judges it by the part. There is a part exactly while parts are left."""
     if (not isinstance(view, dict) or set(view) != {"part", "goal", "parts_left", "last"}
-            or view["part"] not in PARTS or view["last"] not in EVENTS
-            or not isinstance(view["goal"], str) or GOAL.fullmatch(view["goal"]) is None
-            or type(view["parts_left"]) is not int or not 0 <= view["parts_left"] <= 64):
+            or not all(type(view[name]) is str for name in ("part", "last", "goal"))
+            or view["part"] not in PARTS or view["last"] not in EVENTS or view["goal"] not in GOALS
+            or type(view["parts_left"]) is not int or not 0 <= view["parts_left"] <= 64
+            or (view["part"] == "none") != (view["parts_left"] == 0)):
         raise ValueError("TASK_FACTS")
     return dict(view)
+
+
+def feasible(facts, action, recipient):
+    """Whether the facts of a task allow this step of its menu, by the rules the work's training rows were made with. The
+    menu has named the delegator already as the only recipient of a return and of an escalation. A result goes
+    back when no part is left. A part is worked on by a holder that can do it and escalated by one that cannot. It is
+    delegated only to a slot that stands below the holder and can do the part itself, while the horizon has room for the
+    child. A slot of another name can do nothing itself and has nobody below it."""
+    part, holder = facts["part"], facts["holder"]
+    if action == "RESULT_RETURN" or part == "none":
+        return action == "RESULT_RETURN" and part == "none"
+    if action == "TASK_DELEGATE":
+        return recipient in BELOW.get(holder, ()) and part in CAN[recipient] and facts["remaining"] >= ROOM
+    return (part in CAN.get(holder, ())) == (action == LOCAL)
 
 
 class ModelHandoff(H.TaskHandoff):
@@ -196,7 +220,8 @@ class ModelHandoff(H.TaskHandoff):
 
     def decide(self, task_id, view, proposer, payload=None):
         """One decision of a task: the proposer's choice from the Ledger's menu, refused here when it is not an
-        index, kept local for WORK, and otherwise handed to the Ledger with its proposal record as evidence.
+        index or the facts do not allow it, kept local for WORK, and otherwise handed to the Ledger with its proposal
+        record as evidence.
         PAYLOAD(flow, task_id, action, recipient) builds the handoff document; default_payload by default."""
         if not isinstance(task_id, str) or task_id not in self.tasks:
             raise ValueError("TASK_ID")
@@ -209,6 +234,8 @@ class ModelHandoff(H.TaskHandoff):
         if code is not None:
             return {"result": code}
         action, recipient = order[value - 1]
+        if not feasible(facts, action, recipient):
+            return {"result": PROPOSAL_INFEASIBLE, "action": action, "to": recipient}
         record = {"schema": 1, **claimed_identity(proposer), "task_id": task_id, "facts": facts,
                   "menu": [list(o) for o in order], "input_sha256": input_digest(facts, order), "proposal": value}
         data = C.canonical(record)
@@ -232,8 +259,8 @@ class ModelHandoff(H.TaskHandoff):
 
     def proposal_valid(self, intent, item):
         """The record behind the item is one this orchestrator holds, names the pinned weights, configuration and
-        inference code, was made for this task in its current Ledger state and from this Ledger's menu, and chose
-        exactly the intent's action and recipient. The model is not run."""
+        inference code, was made for this task in its current Ledger state and from this Ledger's menu, chose exactly
+        the intent's action and recipient, and holds facts that allow them. The model is not run."""
         data = self.proposals.get(item["sha256"].lower())
         if data is None or sha(data) != item["sha256"].lower():
             return False
@@ -272,7 +299,7 @@ class ModelHandoff(H.TaskHandoff):
             return False
         if set(facts) != set(view) | set(LEDGER_FACTS):
             return False
-        return record["input_sha256"] == input_digest(facts, order)
+        return record["input_sha256"] == input_digest(facts, order) and feasible(facts, *order[value - 1])
 
 
 def default_payload(flow, task_id, action, recipient):

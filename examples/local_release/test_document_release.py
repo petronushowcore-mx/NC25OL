@@ -447,8 +447,13 @@ class Cases(unittest.TestCase):
             with self.subTest(clock=moment), self.assertRaisesRegex(dr.ReleaseError, '^TARGET_CLOCK$'):
                 self.target(lambda: moment).append(next_op, 'B'*64, later)
             self.assertEqual((self.counts(), target.read()), ((1, 1), {'head': first['head']}))
-        # The same request is answered with the same receipt, also after its deadline.
+        # The same request is answered with the same receipt, also after its deadline and with one nobody can read.
         self.assertEqual(self.target(lambda: '2026-08-01T11:00:00Z').append(self.op, 'A'*64, later), first)
+        self.assertEqual(target.append(self.op, 'A'*64, 'tomorrow'), first, 'A_FINISHED_REQUEST_KEEPS_ITS_RECEIPT')
+        self.assertEqual(target.read('release-1'), {'content_base64': self.op['content_base64']})
+        for name in ('', 'Release-1', '\u00e9', '\ud800', b'release-1', 2**70, ['release-1'], {}):
+            with self.subTest(document=str(name)[:9].encode('ascii', 'replace')):
+                self.assertIsNone(target.read(name))
         self.assertEqual(target.append(next_op, 'B'*64, later)['previous_head'], first['head'])
         self.assertEqual(self.counts(), (2, 2))
 
@@ -630,6 +635,15 @@ class Cases(unittest.TestCase):
                 self.gateway.submit(self.op, intent, self.evidence)
         with self.assertRaisesRegex(dr.ReleaseError, '^OPERATION_FIELDS$'):
             self.gateway.submit({'idempotency_key': 'release-1'}, self.intent, self.evidence)
+        endless = []
+        endless.append(endless)
+        for odd in (b'bytes', {1, 2}, float('nan'), threading.Lock(), {1: 'a', 'b': 2}, endless):
+            for position in range(3):
+                request = [self.op, self.intent, self.evidence]
+                request[position] = {**request[position], 'odd': odd}
+                with self.subTest(odd=type(odd).__name__, position=position), \
+                     self.assertRaisesRegex(dr.ReleaseError, '^REQUEST_JSON$'):
+                    self.gateway.submit(*request)
         for key in ('release-1', None, [1], 2**70, '\ud800'):
             with self.subTest(key=str(key)[:9].encode('ascii', 'replace')), \
                  self.assertRaisesRegex(dr.ReleaseError, '^OUTBOX_MISSING$'):
@@ -656,6 +670,9 @@ class Cases(unittest.TestCase):
         self.outbox('UPDATE outbox SET body=CAST(? AS TEXT)', b'\xff')
         with self.assertRaisesRegex(dr.ReleaseError, '^OUTBOX_AUTHENTICATION$'):
             self.gateway.recover('release-1')
+        # The same bytes under another type are the same row, since the key covers the bytes.
+        self.outbox('UPDATE outbox SET body=CAST(? AS BLOB),mac=CAST(? AS BLOB)', *stored[1:])
+        self.assertEqual(self.gateway.recover('release-1')['state'], 'COMMITTED')
         # An authentic row moved to another request does not answer for that request.
         self.outbox('UPDATE outbox SET body=?,request_key=?', stored[1], 'release-2')
         with self.assertRaisesRegex(dr.ReleaseError, '^OUTBOX_KEY_BINDING$'):

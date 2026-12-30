@@ -9,8 +9,8 @@ inserting or removing an earlier paragraph renumbers the items after it; cite an
 
 - Format: `nc25-docx-audit-projection/v1`
 - Source: `NC25OL Specification v01.13.docx`
-- Source bytes: `79893`
-- Source SHA-256: `025057BB8F549D18B7BA5A0882A47491245C49BD9E159A7B13B146D3253124D7`
+- Source bytes: `79896`
+- Source SHA-256: `176DA9B05E8ACCD7970D06CA640DBD47A4B7530A05EDE21E196CAE3BB0FAE1D4`
 - Generator: `tools/build_docx_audit_projection.py`
 
 ## ZIP member inventory
@@ -26,7 +26,7 @@ inserting or removing an earlier paragraph renumbers the items after it; cite an
 | `docProps/core.xml` | 946 | `9937E898E47823EF9DDC97A8B81A0ABF6F560C4EFC27EE1E7BA3F12F2C04102C` |
 | `docProps/thumbnail.jpeg` | 8324 | `96367138DC44CE09BF2C8F0F8E49348A1478D2C5C0AF69BBC2BBC38B63CDCEAD` |
 | `word/_rels/document.xml.rels` | 1613 | `92BA0B0C1DCEF764CD7BA71FAA371AA1714446753442B3F3F2804A50A330FF41` |
-| `word/document.xml` | 451001 | `31BF7BDCEA80B87FE60D2D86E858EB5D9600879F90ED8EA98D072DE01DE1D5BA` |
+| `word/document.xml` | 451001 | `865D258FF55A79314E2CACEA62861EE0B7483B98A90F41B0443A153F67469B16` |
 | `word/fontTable.xml` | 2811 | `79385FB7F60247507ECAFFC292E9EBD52EA0657B8634F629BA6FCCC54011D6BB` |
 | `word/footer1.xml` | 1690 | `5AE994C4D3889A1FC58D88009A7F8F63C216AAC94713254E567358CF3BB1EA20` |
 | `word/footer2.xml` | 1494 | `182E82C76996BFE2986520193E30C014C84D0FA4A666EBB74C01C59EFEDD9ACC` |
@@ -107,7 +107,7 @@ inserting or removing an earlier paragraph renumbers the items after it; cite an
 5. Document
 6. Value
 7. Version
-8. 01.13.03
+8. 01.13.04
 9. Date
 10. 26 December 2026
 11. Author
@@ -852,10 +852,10 @@ inserting or removing an earlier paragraph renumbers the items after it; cite an
 750. 11 tests holding each fixed declaration and registry field to its classification in DECLARATION-FIELDS.md and to the engine line that consumes it
 751. The inventory and the document agree; a new field or a removed engine consumer is the first failure
 752. Contract regressions
-753. 229 focused tests derived from the executable suite
+753. 234 focused tests derived from the executable suite
 754. Each pins one contract fact, a defect the engine or its acceptance checks once had, or a refusal code that no other check witnessed
 755. OTCS bridge
-756. 127 tests over the permit-gated append seam, including every declared refusal code of its own vocabulary
+756. 132 tests over the permit-gated append seam, including every declared refusal code of its own vocabulary
 757. Each refusal answers with its own code, and the declared vocabulary equals the measured one
 758. Independent state witness
 759. Authenticated full-state commitments, cold rollback refusal, exact CAS recovery and lineage carry

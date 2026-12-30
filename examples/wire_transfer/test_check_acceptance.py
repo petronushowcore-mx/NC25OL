@@ -2369,8 +2369,10 @@ class Cases(unittest.TestCase):
             *((kind, None, {"subject_ref": "another"}) for kind in honest if kind != "DECLARATION_ACTIVATED"),
             ("PERMIT_ISSUED", "decision", {"intent_id": "another"}),
             ("PERMIT_ISSUED", "decision", {"permit_hash": OTHER}),
-            *(("PERMIT_ISSUED", part, {gate: False}) for part in ("decision", "permit_body")
-              for gate in ("structural_gate", "effect_gate")),
+            ("PERMIT_ISSUED", "decision", {"message_code": "HARD_BLOCK"}),
+            *(("PERMIT_ISSUED", part, {gate: closed}) for part in ("decision", "permit_body") for gate, closed in (
+                ("gate_engaged", False), ("gate_bit", 0), ("gate_bit", True), ("structural_gate", False),
+                ("effect_gate", False), ("effect_gate", None))),
             ("INTENT_NON_EXECUTABLE", "payload", {"disposition": "ALLOW"}),
             ("EXECUTION_RECORDED", "receipt_seed", {"intent_id": "another"}),
         ):

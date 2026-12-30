@@ -48,6 +48,7 @@ from nc25_universal_ledger import (  # noqa: E402
     validate_declaration,
     validate_profile,
 )
+from test_universal_connection import CallsBack  # noqa: E402
 
 
 class SemanticContractTests(unittest.TestCase):
@@ -1569,6 +1570,9 @@ class SemanticContractTests(unittest.TestCase):
                 with self.subTest(code=code, path=path):
                     with self.assertRaisesRegex(ContractViolation, f"^{code}(:|$)"):
                         store(path)
+            with self.subTest(code=code, path="a directory"), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ContractViolation, f"^{code}: a directory$"):
+                    store(directory)
 
     def test_what_a_stored_file_lacks_is_said_only_where_something_is_known(self) -> None:
         self.assertEqual(columns_detail(("one", "two"), ()), "table absent")
@@ -2463,33 +2467,38 @@ class SemanticContractTests(unittest.TestCase):
             with self.subTest(scope=scope):
                 self._refused("ROLE_SCOPE_MISMATCH", lambda: build_observer_export(engine, signer, actor_scope=scope))
 
-    def test_a_report_made_by_the_clock_of_another_report_leaves_no_refusal_beside_the_execution(self) -> None:
-        engine, intent = self._engine()
-        permit_hash = self._allowed(engine, intent)["permit_hash"]
-        report = self._report(intent, permit_hash)
+    def test_what_a_call_asks_can_read_the_engine_and_cannot_change_it(self) -> None:
+        """The clock, the signers and the resolvers are asked in the middle of a call. One of them at a time calls the engine back."""
 
-        def commit():
-            return engine.commit_execution(report, actor_scope="nc25.executor", route_permit_hash=permit_hash)
+        def reads(engine):
+            engine.ledger_head(actor_scope="nc25.architect")
 
-        honest, calls = engine.clock, []
+        def changes(engine):
+            self._refused("ENGINE_CALL_NESTED", lambda: engine.issue_grant({}, actor_scope="nc25.governance"))
 
-        class Nested:
-            """A clock that reports the same execution when it is first read, and then reads past the declaration."""
+        def left_by(path, part=None, act=None):
+            """What an evaluation, its execution and a check of the permit leave behind."""
+            calls = CallsBack()
+            engine, intent = self._engine(state_path=path, **calls.options)
+            calls.watch(engine.clock)
+            calls.part, calls.act = part, lambda: act(engine)
+            permit_hash = self._allowed(engine, intent)["permit_hash"]
+            engine.architect_permit_verification(permit_hash, actor_scope="nc25.architect")
+            engine.commit_execution(
+                self._report(intent, permit_hash), actor_scope="nc25.executor", route_permit_hash=permit_hash)
+            self.assertEqual(calls.questions > 0, part is not None)
+            calls.part = None
+            reads(engine)  # loads what is stored
+            return engine._snapshot_state()
 
-            def now(self):
-                if not calls:
-                    calls.append(None)
-                    calls[0] = commit()
-                    honest.advance(days=400)
-                return honest.now()
-
-        engine.clock = Nested()
-        self._refused("DECLARATION_OUTSIDE_VALIDITY", commit)
-        self.assertEqual(calls[0]["outcome"], "COMMITTED")
-        self.assertEqual(engine.ledger.events_copy()[-1]["event_type"], "EXECUTION_RECORDED")
-        # The state a call leaves is one that restores.
-        engine._restore_state(engine._snapshot_state())
-        self.assertEqual(commit(), calls[0])
+        plain = left_by(None)
+        self.assertEqual([permit["consumed"] for permit in plain["permits"].values()], [True])
+        with tempfile.TemporaryDirectory(prefix="nc25-nested-") as folder:
+            for part in CallsBack.PARTS:
+                for act in (reads, changes):
+                    for path in (None, Path(folder) / f"{part}-{act.__name__}.sqlite"):
+                        with self.subTest(part=part, act=act.__name__, stored=path is not None):
+                            self.assertEqual(left_by(path, part, act), plain)
 
 
 if __name__ == "__main__":

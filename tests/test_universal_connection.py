@@ -28,6 +28,8 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
 from nc25_universal_ledger import (  # noqa: E402
     CARRIED_USAGE_ENTRIES,
+    CONTROL_AMBIGUITY_FIELD,
+    CONTROL_BOOLEAN_FIELDS,
     ContractViolation,
     DeclarationLineage,
     FixedClock,
@@ -59,6 +61,46 @@ class DeclaredResolver:
 
     def __call__(self, intent, evidence, now):
         return evidence
+
+
+class CallsBack:
+    """The clock, the signers and the resolvers of an engine. The one named by `part` makes the call `act` at each question, except at
+    those that `act` itself brings about."""
+
+    PARTS = ("clock", "controls", "evidence", "event sign", "event verify", "permit sign", "permit verify")
+
+    def __init__(self) -> None:
+        self.part = self.act = None
+        self.busy, self.questions, calls = False, 0, self
+
+        class Signer(HmacDetachedSigner):
+            def sign(self, message):
+                calls.asked(self.key_id + " sign")
+                return super().sign(message)
+
+            def verify(self, message, signature):
+                calls.asked(self.key_id + " verify")
+                return super().verify(message, signature)
+
+        self.options = {
+            "event_signer": Signer(b"synthetic-event-key", "event"),
+            "permit_signer": Signer(b"synthetic-permit-key", "permit"),
+            "evidence_resolver": lambda _intent, evidence, _at: (self.asked("evidence"), evidence)[1],
+            "control_resolver": lambda intent, _at: (self.asked("controls"), {
+                field: intent[field] for field in (*CONTROL_BOOLEAN_FIELDS, CONTROL_AMBIGUITY_FIELD)})[1],
+        }
+
+    def watch(self, clock) -> None:
+        now = clock.now
+        clock.now = lambda: (self.asked("clock"), now())[1]
+
+    def asked(self, part: str) -> None:
+        if part == self.part and not self.busy:
+            self.busy, self.questions = True, self.questions + 1
+            try:
+                self.act()
+            finally:
+                self.busy = False
 
 
 class FixtureSet:

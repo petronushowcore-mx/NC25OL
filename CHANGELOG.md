@@ -16,6 +16,129 @@ the README title and every other version field carry all three.
 Versions up to 0.0.11 are pre-release; in them the second digit is not used,
 and each entry is a patch.
 
+## 01.13.04
+
+Paired with Spectrum `v00.13.02` for the recorded source-release example, as 01.13.03 is.
+Its exact Spectrum revision is `7c1be4c3645c9e3d07da9a310b6b3fad0cce283f`.
+
+- OTCS bridge. After an accepted append, one reading of the clock that named no time or no
+  zone sent the row to `RECONCILIATION_REQUIRED`, although a later recovery would have
+  finished it. The engine's `CLOCK_VALUE` and `TIMEZONE_REQUIRED` now leave the row as it
+  is. When two workers held one submission and its grant was withdrawn between their
+  questions, the second answered `NOT_ADMISSIBLE`, also over an append that the first had
+  already sent. When the first had finished meanwhile, or its permit had ended, the second got
+  the engine's refusal of that permit. The row of the first now answers in each of these
+  cases. A worker whose check of the permit outlasted its lease still made its call, although
+  another worker could have taken the row over and made it too. It now sends nothing, and
+  neither does one whose permit ended during that check.
+- Clock. The engine, its event chain and the bridge read it in one way, where the chain and
+  the bridge let the interpreter's own error out. A clock whose zone names no offset is
+  refused with `TIMEZONE_REQUIRED`. The interpreter takes such a time for the local one of
+  the computer, and the engine went on with it. A time at the edge of the calendar that has
+  no form in UTC, and one whose zone cannot say its offset, are refused with `CLOCK_VALUE`.
+  A time of a class of its own, such as one that counts nanoseconds, enters the records in the
+  common form, and it is converted by the very offset that was checked. `utc_text` and
+  `FixedClock` refuse the same values under the same names.
+- State witness. The connection to each address of the witness, the TLS handshake, also the
+  one behind a proxy, and the sending of the request had the client's whole `timeout` again
+  each, so a refusal could come after several times that long. All of them now count into the
+  one time that the answer has. The addresses of a name share it, so one that does not answer
+  leaves time for the next. The system's lookup of the name counts too, but the client cannot
+  end a lookup that hangs.
+- Engine. A replay whose signature check outlasts the permit answers `PERMIT_EXPIRED` and no
+  longer the stored ALLOW. A directory in the place of the state store or of the lineage
+  registry is refused with `STATE_PATH` or `LINEAGE_PATH`, where the driver's error came
+  out. The answer of a signing service that raises an error of its own when it is read is
+  refused by the check that reads it. An event key that is retired already is not written to
+  the registry again.
+- Engine. A clock, a signer or a resolver that calls the engine back in the middle of a call
+  can read it, and a change from there is refused with `ENGINE_CALL_NESTED`. The engine took
+  such a change before, and the call around it went on with what it had read. A grant that a
+  resolver withdrew still gave its permit. From a clock or an event signer the change could
+  break the chain of events, and in working mode no process could open that store again. With
+  a store in demonstration mode a read was enough to leave an executed permit unused. The
+  bridge leaves a row as it is when the engine refuses its report for this reason.
+- The standalone reader refuses a public key given as bytes with
+  `PUBLIC_KEY_BYTES_INVALID`.
+- Weights-propose profile. Code refuses a choice that the facts of the task do not allow,
+  with `PROPOSAL_INFEASIBLE` and before the Ledger is asked, by the rules with which the
+  training rows of the work were made. A task with a part left is no longer returned as
+  done on the word of the model. The evidence resolver refuses a record whose facts do not
+  allow its choice. The goal is one of the eleven words the models were trained on, `part`
+  is `none` exactly when no parts are left, and other facts are refused with `TASK_FACTS`.
+  README says how far the order of the menu and the form of writing change a choice.
+- Lineage profile. An executor that was enabled and never answered held its step for good,
+  and so did a plain assignment whose delivery nobody confirmed. The issuer can now give
+  such an attempt up with `abandon_attempt`, and a successor may start. The journal keeps
+  no clock, so how long to wait is the issuer's decision. A late result counts until the
+  successor starts, and it is judged first, so that finished work is not done again. The
+  start of a successor asks the reader of returns, and is refused with `RETURN_UNREAD` while
+  the Ledger has one that the journal has not seen, and with `RETURN_READER_REQUIRED` in a
+  journal without a reader. An assignment that was not sent when it was given up stays
+  unsent. Give `bind_return_reader` the profile's `envelopes_held` beside the reader, and a
+  return is stored before a successor starts or not at all.
+  The successor of an attempt without a confirmed delivery no longer names its grant as the
+  one it follows. The Ledger may never have seen that grant, and it refused such a successor
+  with `GRANT_PREDECESSOR_UNOBSERVED`. The address of an envelope asks about the permit and
+  the attempt directly before it stores the envelope. Before, it could store one under a
+  permit that had ended while it waited for the lock of its index or for the courier's own
+  record. A retry that is repeated after a choice was made beside it reads its evidence
+  again.
+- Lineage profile. A connector that stopped when an envelope was stored, and before it told
+  the Ledger, left an assignment or a finished result that nobody could confirm any more. The
+  next question about it makes the report now, as long as its permit lives. So a result that
+  reached its address is judged before a successor starts. One that the Ledger records no
+  more holds the successor up until its issuer has read the bytes with
+  `take_unrecorded_return`, has stored them and has handed them in with the same call.
+- Lineage profile. A criterion that called a writing method of the journal that asked it ended
+  the transaction around it, and a result could be accepted after its successor had started.
+  Such a call is refused now and changes nothing.
+- Lineage profile, refusals. A damaged row of the journal, a runner's receipt that has no
+  JSON form and a reader of returns that fails are refused by name, where the interpreter's
+  own error came out. `bind_return_reader` answers `RETURN_READER_INVALID` where it raised
+  `TypeError`. The journal takes no new record deeper than 64 levels. The depth depended on
+  the stack of the process, so one could store what another could not read. What 01.13.03
+  stored is still read. The verdict on a result that passed is kept while a required child is
+  pending, so its criterion judges it once.
+- Task-handoff example. A document deeper than 64 levels is refused with
+  `DOCUMENT_ENCODING`, for the same reason.
+- Outgoing-wire example. The checker compares the gate bit, the engaged flag and the message
+  code that the decision of a permit repeats, and its limits say that only a control has to
+  show the check of its executor before the call.
+- Local release example. A request that has no JSON form is refused with `REQUEST_JSON`. The
+  target answers a finished request with its receipt even when the deadline sent with it
+  cannot be read. A name that is no ASCII text belongs to no document.
+- Spectrum observation example. A Spectrum commit may have a trajectory observer, whose report
+  follows the one of Crown 2. The collector requires that report from such a commit, holds it to
+  the Crown 2 report above it and to its own word that it releases nothing, and keeps it whole.
+  Later stages may follow the five that it reads. From a commit without the observer, such as
+  `v00.13.02`, the report is refused. A launch may take 900 seconds, where 300 were allowed. A
+  separator that a JSON report holds inside a text, such as the one of a paragraph, no longer ends
+  its line. The README had said that every executed module of Delta E and Crown 2 gets a digest of
+  its own, and it says now which do.
+- Spectrum release example. The check of the archive holds each source file to the mode of
+  its record and each file that the release writes itself to `100644`. A wrong mode is
+  refused with `ARCHIVE_FILE_MODE`.
+- Runbook. Section 9 says what an executor does that stopped after the effect and before its
+  report or before it stored the receipt, so that finished work is confirmed and not done again.
+  Section 5 says that the same grant can be issued at every start.
+- LICENSE gives the model weights the attribution of the work they come from.
+- CI. No step of the workflow or of acceptance ran the whole of `tests/test_reader.py`. It
+  has a step now, and a test holds every shipped test, mutation driver and checker to a
+  runner. On each system and interpreter the acceptance suite and the checks beside it run
+  in two cells side by side, and in the second a step runs also after a failed one. A new
+  step checks the bytes, the pins and the imports of the Lineage profile.
+- The package verifier holds each `SHA256SUMS` of the package to the manifest, row by row. It refuses a
+  citation that names another work in the place of the package, and a file of the
+  noncommercial profile under the licence of another kind of file.
+- Mutation drivers. On a Windows whose language is not English a driver could end with a
+  decoding error where the planted defect had been noticed, because a system error of the
+  child came in another code page. Every driver reads such words now, and a test asks it.
+- The sample texts outside ASCII in the exchange tests and in the vectors of the Rust
+  reader are English.
+- README names two works of 2026 that stand close to this package and says where they
+  differ from it.
+
 ## 01.13.03
 
 Paired with Spectrum `v00.13.02` for the recorded source-release example, as 01.13.02 is.

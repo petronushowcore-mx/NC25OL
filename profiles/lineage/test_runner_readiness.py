@@ -70,6 +70,11 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.refused(lambda digest: receipt)
 
+    def test_a_receipt_has_a_form_that_can_be_kept(self):
+        for more in (object(), b"bytes", "\ud800", {2: "a", 10: "b"}, float("nan")):
+            with self.subTest(more=repr(more)):
+                self.refused(lambda digest: self.receipt(digest, more=more))
+
     def test_a_choice_without_a_model_and_its_version_confirms_no_runner(self):
         for model, version in ((None, None), ("alpha", None), (None, "1")):
             chosen = {"model": model, "model_version": version}

@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import stat
 import subprocess
 import sys
 import zipfile
@@ -118,9 +117,10 @@ def source_files(root, revision):
                 records.append(record)
         require(not data.read(), "SOURCE_BLOB_TRAILING")
     require(observation.source_snapshot(root, revision) == snapshot, "SOURCE_CHANGED")
-    files = dict(observation.MODULES, **observation.LAUNCHER_MODULES, **observation.LAYER_MODULES)
-    require(all(path in members and digest(members[path]) == snapshot["source_sha256"][name]
-                for name, path in files.items()), "SOURCE_MODULE_BINDING")
+    paths = dict(observation.MODULES, **observation.LAUNCHER_MODULES, **observation.LAYER_MODULES, **observation.TRAJECTORY_MODULES)
+    # A file without a name of its own stands under its path. One that is not among the members is no empty file.
+    require(all(path in members and digest(members[path]) == value
+                for path, value in ((paths.get(name, name), value) for name, value in snapshot["source_sha256"].items())), "SOURCE_MODULE_BINDING")
     inventory = {"files": sorted(records, key=lambda r: r["path"]),
                  "excluded_files": sorted(excluded, key=lambda r: r["path"]),
                  "pinned_layers_not_packaged": sorted(pinned, key=lambda r: r["path"])}
@@ -140,7 +140,7 @@ def zip_bytes(members, modes):
     return stream.getvalue()
 
 
-def verify_archive(raw, expected):
+def verify_archive(raw, expected, modes=None):
     """Expected members come from pinned sources and this collection, not the ZIP."""
     require(type(raw) is bytes and 0 < len(raw) <= scenario.dr.MAX_BODY // 2, "ARCHIVE_SIZE")
     try:
@@ -149,8 +149,10 @@ def verify_archive(raw, expected):
             require(len(entries) == len(expected) and {e.filename for e in entries} == set(expected),
                     "ARCHIVE_MEMBERS")
             for entry in entries:
-                wanted = expected[entry.filename]
-                require(not entry.flag_bits & 1 and stat.S_ISREG(entry.external_attr >> 16), "ARCHIVE_FILE_TYPE")
+                wanted, mode = expected[entry.filename], int((modes or {}).get(entry.filename, "100644"), 8)
+                found = entry.external_attr >> 16
+                require(not entry.flag_bits & 1 and found >> 12 == mode >> 12, "ARCHIVE_FILE_TYPE")
+                require(found == mode, "ARCHIVE_FILE_MODE")
                 require(entry.file_size == len(wanted) and archive.read(entry) == wanted, "ARCHIVE_BYTES")
     except observation.Refusal:
         raise
@@ -189,8 +191,9 @@ class PreparedRelease:
             "authority": "SEPARATE_SYNTHETIC_OWNER_DECISION_REQUIRED"}
         self.members = dict(sources, **{"release/observation.json": self.report_bytes,
                                        "release/manifest.json": canonical_json(self.manifest)})
-        self.archive = zip_bytes(self.members, {r["path"]: r["mode"] for r in self.records})
-        verify_archive(self.archive, self.members)
+        modes = {r["path"]: r["mode"] for r in self.records}
+        self.archive = zip_bytes(self.members, modes)
+        verify_archive(self.archive, self.members, modes)
         self._archive_digest = digest(self.archive)
         self._session = None
         self._attempted = False

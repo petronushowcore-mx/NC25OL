@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import secrets
 import tempfile
+from unittest.mock import patch
 
 from lineage_profile import ASSIGN, RETURN, LedgerProfile, digest
 from test_profile import Lineage, binding, denied, local_witness, require
@@ -32,7 +33,7 @@ def connect(deps, directory, app, key, witness, *, read_grants=None, activation_
         state_witness=witness, runtime_mode="working", activation_evidence=activation_evidence,
     )
     if read_grants is None:
-        app.bind_return_reader(profile.resolve_return)
+        app.bind_return_reader(profile.resolve_return, profile.envelopes_held)
     return profile
 
 
@@ -242,6 +243,87 @@ def return_to_worker(deps, work):
                 "model": request["activation"]["model"], "result": result}
 
 
+def silent_executors(deps, work):
+    """A lost assignment and an enabled executor that never answered, each followed by another one through the Ledger."""
+    with ExitStack() as resources, Lineage(work / "lineage.sqlite") as app:
+        profile = connect(deps, work / "native", app, secrets.token_bytes(32), local_witness(work, resources),
+                          activation_evidence="evidence://lineage/test-silent-approval")
+        given = []
+
+        def lost(assignment):
+            given.append(assignment)
+            raise OSError("the process ended before the Ledger was asked")
+
+        root = app.root(ROOT, "coordinate", b"", ("A", "Leaf"), 1)
+        plain = app.delegate(root, ROOT, "A", A, "independent", b"a")
+        leaf = app.delegate(root, ROOT, "Leaf", LEAF, "produce useful result", BODY)
+        denied("DISPATCH_OUTCOME_UNKNOWN", lambda: app.dispatch(plain, ROOT, lost))
+        first = given[0]["attempt_id"]
+        app.abandon_attempt(first, ROOT)
+        denied("TRANSPORT_AUTHORITY_STALE", lambda: profile.prover(given[0]))
+        # The Ledger has never seen the grant of the lost assignment, neither for a retry nor for a choice after it.
+        second = app.retry(plain, ROOT, profile.prover, after_attempt=first, actor=NEW)
+        assignment = profile.read(binding(app, second), ASSIGN, NEW)
+        require(app.dispatch_grants(second)[-1]["replaces_unconfirmed"] == first
+                and assignment["grant_chain"] == app.dispatch_grants(second)
+                and profile.reconcile(given[0]) is None, "RETRY_AFTER_LOST_ASSIGNMENT")
+        # This executor is given up as well, and its return reaches the Ledger alone. The next one waits until it is judged.
+        app.abandon_attempt(second, ROOT)
+        profile.return_result(binding(app, second), NEW, b"late and wrong")
+        denied("RETURN_UNREAD", lambda: app.retry(plain, ROOT, profile.prover, after_attempt=second))
+        with Lineage(work / "lineage.sqlite") as peer:  # another process, which nobody gave a reader
+            denied("RETURN_READER_REQUIRED", lambda: peer.retry(plain, ROOT, profile.prover, after_attempt=second))
+        require(app.recover_return(second)["status"] == "RESULT_STORED", "LATE_RETURN")
+        denied("RETRY_REJECTION_REQUIRED", lambda: app.retry(plain, ROOT, profile.prover, after_attempt=second))
+        denied("RESULT_CRITERION_MISMATCH", lambda: app.accept(second, ROOT))
+        third = app.retry(plain, ROOT, profile.prover, after_attempt=second)
+        # The connector ends when the return is stored and not yet reported. That one has come back too.
+        app.abandon_attempt(third, ROOT)
+        with patch.object(profile.engine, "commit_execution", side_effect=OSError("the process ended before its report")):
+            try:
+                profile.return_result(binding(app, third), NEW, b"stored and wrong")
+            except OSError:
+                pass
+        denied("RETURN_UNREAD", lambda: app.retry(plain, ROOT, profile.prover, after_attempt=third))
+        require(app.recover_return(third)["status"] == "RESULT_STORED", "RETURN_OF_A_STOPPED_CONNECTOR")
+        activate(app, profile, root, ROOT)
+        denied("DISPATCH_OUTCOME_UNKNOWN", lambda: app.dispatch(leaf, ROOT, lost))
+        app.abandon_attempt(given[1]["attempt_id"], ROOT)
+        running = activate(app, profile, leaf, ROOT, actor=LEAF, model="alpha", model_version="test-1",
+                           after_attempt=given[1]["attempt_id"])
+        waiting = app.select_activation(leaf, ROOT, actor=LEAF, model="beta", model_version="test-2",
+                                        after_attempt=running["attempt_id"])
+        app.deliver_activation(waiting, profile.prover)
+        app.confirm_readiness(waiting, readiness)
+        denied("PREVIOUS_OUTCOME_UNRESOLVED", lambda: app.enable_activation(waiting))
+        app.abandon_attempt(running["attempt_id"], ROOT)
+        app.enable_activation(waiting)
+        denied("TRANSPORT_AUTHORITY_STALE", lambda: profile.return_result(running, LEAF, BODY))
+        request = app.readiness_binding(waiting)
+        proof = profile.return_result(request, LEAF, BODY)
+        result = app.save_result(waiting, LEAF, BODY, return_proof=proof)
+        require(app.accept(waiting, ROOT, result)["status"] == "ACCEPTED", "SUCCESSOR_OF_A_SILENT_EXECUTOR")
+        return {"lost": first, "after_the_lost_assignment": second, "after_the_late_return": third, "silent": running["attempt_id"],
+                "after_the_silent_executor": waiting, "result": result}
+
+
+def lost_root(deps, work):
+    """The owner of a root gives it to another actor after an assignment that nobody confirmed."""
+    with ExitStack() as resources, Lineage(work / "lineage.sqlite") as app:
+        profile = connect(deps, work / "native", app, secrets.token_bytes(32), local_witness(work, resources),
+                          activation_evidence="evidence://lineage/test-lost-root-approval")
+        root = app.root(ROOT, "produce useful result", BODY, (), 0)
+        denied("DISPATCH_OUTCOME_UNKNOWN", lambda: app.dispatch(root, ROOT, lambda _assignment: None))
+        first = app.branch(root)["active_attempt"]["id"]
+        app.abandon_attempt(first, ROOT)
+        second = app.retry(root, ROOT, profile.prover, after_attempt=first, actor=A)
+        request = binding(app, second)
+        proof = profile.return_result(request, A, BODY)
+        artifact = app.save_result(second, A, BODY, return_proof=proof)
+        require(app.accept(second, ROOT, artifact)["status"] == "ACCEPTED", "ROOT_AFTER_LOST_ASSIGNMENT")
+        return {"lost": first, "actor": A, "attempt": second}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deps", type=Path, required=True)
@@ -255,6 +337,10 @@ def main():
         report["root_for_another_actor"] = root_for_another(args.deps, Path(tmp))
     with tempfile.TemporaryDirectory(prefix="native-return-", dir=args.work) as tmp:
         report["return_to_worker"] = return_to_worker(args.deps, Path(tmp))
+    with tempfile.TemporaryDirectory(prefix="native-silent-", dir=args.work) as tmp:
+        report["silent_executors"] = silent_executors(args.deps, Path(tmp))
+    with tempfile.TemporaryDirectory(prefix="native-lost-", dir=args.work) as tmp:
+        report["lost_root"] = lost_root(args.deps, Path(tmp))
     data = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode()
     if args.report:
         with args.report.open("xb") as file:
@@ -265,7 +351,8 @@ def main():
     print("ok NATIVE_SWITCH_AFTER_REFUSAL_ONCE")
     print("ok INDEPENDENT_BRANCH_PRESERVED")
     print("ok ROOT_SELECTED_FOR_ANOTHER_ACTOR")
-    print("teeth: 5/5")
+    print("ok SILENT_EXECUTORS_FOLLOWED")
+    print("teeth: 6/6")
 
 
 if __name__ == "__main__":

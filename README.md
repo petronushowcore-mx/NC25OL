@@ -1,4 +1,4 @@
-# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.13.03
+# NC25OL - Navigational Cybernetics 2.5 Open Ledger v01.13.04
 
 **Explicit admission. Single-use permits. Recorded execution.**
 
@@ -249,9 +249,12 @@ takes a row into `CALLING` only from the state it has judged. A row that another
 worker has moved in between is refused with `OTCS_OUTBOX_CONFLICT` before
 anything is sent. The deployment carries the four conditions below.
 
-- The lease must exceed the port's own call timeout. A call still running
-  when its lease expires can be re-driven, and only the port's idempotent
-  replay keeps that second call from being a second effect.
+- The lease must last longer than the check of the permit before the call and the
+  port's own call timeout together. The check can wait for a signing service. A
+  worker whose check outlasts its lease sends nothing and ends with
+  `OTCS_LEASE_LOST`. A call still running when its lease expires can be re-driven,
+  and only the port's idempotent replay keeps that second call from being a second
+  effect.
 - Each worker judges expiry by its own engine clock, so clock skew between
   workers shortens or lengthens the lease. A worker whose clock reads more than
   five seconds before the permit was issued sends nothing and is refused with
@@ -263,7 +266,12 @@ anything is sent. The deployment carries the four conditions below.
   permit is still live. If the permit ends first, a stored append goes to
   `RECONCILIATION_REQUIRED` and a stored rejection to `NOT_EXECUTED`. A clock
   that reads before the grant or the declaration began does not end an issued
-  permit, because both had begun when it was issued.
+  permit, because both had begun when it was issued. A reading that is no time
+  or has no zone is refused with `CLOCK_VALUE` or `TIMEZONE_REQUIRED` and ends
+  no row either. A reading at or after the end of the permit ends the row for good,
+  as `NOT_EXECUTED` when no call was made and as `RECONCILIATION_REQUIRED` when one
+  may have been. No worker can tell a clock that ran ahead once from a permit that has
+  really ended, so such a submission has to be made again under a new identifier.
 - Every outbox row carries a MAC over all its columns, under a key the engine
   derives from its signing key for this purpose alone. A writer of the outbox
   file without that key cannot forge or clear a lease or move a row to another
@@ -282,8 +290,10 @@ anything is sent. The deployment carries the four conditions below.
   columns when it has none. That migration is one-way, and an earlier version
   refuses the migrated table.
 
-After a crash the row stays `CALLING` until its lease expires. A lease longer
-than the permit's remaining lifetime therefore ends in
+After a crash the row stays `CALLING` until its lease expires. The same holds when
+the clock gives no time right after OTCS has answered, because the answer is stored
+together with that time, and a recovery treats such an answer as a lost one. A lease
+longer than the permit's remaining lifetime therefore ends in
 `RECONCILIATION_REQUIRED` instead of a resumed call.
 
 The public `otcs-registry` repository does not provide this port. Its
@@ -488,12 +498,14 @@ against trusted time.
 - `profiles/otcs/` — the OTCS registry profile, typed operation, evidence, and receipt fixture.
 - `profiles/task-handoff/` — the task delegation, return and escalation profile of the task-handoff example.
 - [Lineage](profiles/lineage/README.md) records delegated attempts, runner readiness, and result acceptance. Its Ledger profile verifies Coura delivery and reads the native return for each attempt.
-- [Weights propose](profiles/weights-propose/README.md) puts a small trained model in front of the task-handoff example. The model proposes a handoff from the Ledger's menu, its proposal record travels as evidence, and the Ledger decides. The Ledger runs without this profile, and commercial use of the profile is not permitted.
+- [Weights propose](profiles/weights-propose/README.md) puts a small trained model in front of the task-handoff example. The model proposes a handoff from the Ledger's menu, code refuses a choice that the task's facts do not allow, the proposal record travels as evidence, and the Ledger decides. The Ledger runs without this profile, and commercial use of the profile is not permitted.
 - `profiles/wire-transfer/` — the outgoing-wire connection, derived from the banking profile.
 - [nc25ol-verify](rust/nc25ol-verify/README.md) is a second reader of the event chain, written in Rust with the standard library only. For a chain signed under HMAC-SHA256 keys it answers what `AppendOnlyLedger.verify` answers, and it is held to vectors the Python reference writes. It refuses a history with an Ed25519 key. Build it with `--locked` and a target directory outside the package, for example `cargo test --locked --target-dir <path outside the package>`, since build output inside the package is a file the package manifest does not cover.
 - `examples/` — executable synthetic declaration, grant, intent, and evidence.
 - `examples/local_release/` — local document release and declaration exchange,
   with component and integration checks and source mutations.
+- `examples/spectrum_observation/` and `examples/spectrum_release/` — a Spectrum run observed
+  and its sources released, each with tests and source mutations.
 - `examples/task_handoff/` — delegation, delivery and return of a content-bound capsule,
   with a quickstart, unit tests and source mutations.
 - `examples/wire_transfer/` — an outgoing wire whose receiver decides its own release,
@@ -808,6 +820,14 @@ That store authenticates bytes and serializes writers, but has no independent
 cold-rollback protection. Its warm process checks and retained observer exports
 are partial evidence, not a substitute for the working-mode witness.
 
+The clock, the signers and the resolvers of an engine are asked in the middle of
+its calls. They may read the engine then, and they find what the call has changed so
+far. A read asks the event signer about every event, so a signer that reads the
+engine when it verifies has to see to it that this ends. A call of theirs that would
+change the engine is refused with `ENGINE_CALL_NESTED`, because the call around it
+goes on with what it has read before. Another thread that calls the engine meanwhile
+waits for the end of that call, so none of them may wait for one.
+
 Its re-entrant process lock serializes state changes only inside one engine
 instance. Its integrity guard deliberately verifies the full event chain on
 every public operation, which preserves tamper detection but makes a long
@@ -1007,12 +1027,15 @@ relative path and, finding it there, runs the same checks in source mode
 
 ## Repository
 
-- `.github/workflows/ci.yml` records each cell's interpreter and runs the
-  acceptance suite and the review-bundle build, adapter schema-ingress checks
-  and mutations, independent-reader
-  JSON-refusal mutations, plus local example checks and source mutations, and the
-  Lineage profile's scenarios on this tree's SDK and the Coura commit its pins name, and the
-  Rust reader's tests with one run of the wire example whose signatures it checks, on pushes to
+- `.github/workflows/ci.yml` runs on each system and interpreter in two cells side by
+  side and records the interpreter of each. One runs the acceptance suite. The other runs
+  the checks beside it. They are the review-bundle build, the adapter's schema-ingress
+  checks and mutations, the independent reader's tests and JSON-refusal mutations, the
+  check of how the package opens SQLite files with its mutations, the tests and source
+  mutations of the two Spectrum examples and of the weights-propose profile, and the
+  Lineage profile's bytes, pins and scenarios on this tree's SDK and the Coura commit its
+  pins name. One more job runs the Rust reader's tests with one run of the wire example
+  whose signatures it checks. The workflow starts on pushes to
   `main` and `release/**`, and on pull requests targeting
   `main` or `release/**`; the badge above reports
   its status. It runs the standalone configuration only, since `NC25_SOURCES_ROOT` is
@@ -1035,6 +1058,22 @@ These repository files are hash-bound in `PACKAGE-MANIFEST.json` and versioned
 with the package like the other documents, but they carry no part of the
 connection contract, and a change to them is a repository change, not a contract
 change.
+
+## Related work
+
+Two works of 2026 stand close to this package.
+[Cordon](https://arxiv.org/abs/2606.17573) puts the tool calls of a language-model agent
+into a transaction. It makes reversible changes in a shadow state, holds outward actions in
+an outbox and releases them once the composed flow has passed validation.
+[LeanGuard](https://arxiv.org/abs/2611.02332) checks each proposed tool call before it is
+dispatched, and a theorem checked in Lean says that what it admits conforms to a formal
+policy. Its confirmations are bound to a state and used once, and a call whose outcome is
+unknown keeps its reservation. NC25OL carries no machine-checked proof and does not
+validate several effects as one transaction. It asks of each effect whether a grant covers
+it in the present state, and its answers can be checked by others. Grants, refusals,
+permits, executions and withdrawals are events of one signed hash chain, which a second
+reader verifies without the engine. The comparison is with the first arXiv version of each
+work.
 
 ## Authorship and licence
 

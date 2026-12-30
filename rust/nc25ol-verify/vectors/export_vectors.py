@@ -104,7 +104,7 @@ def build_chain():
     ledger = AppendOnlyLedger(b"rust-vector-ledger-key", clock, event_signers=[HmacDetachedSigner(*KEY0),
                                                                              HmacDetachedSigner(*KEY1)])
     ledger.append("DECLARATION_ACTIVATED", "governance", "connector-1",
-                  {"declaration_hash": "A" * 64, "note": "Активация \u2014 ok", "weights": [0.5, 1e16, -0.0]})
+                  {"declaration_hash": "A" * 64, "note": "Activation § 1 \u2014 ok", "weights": [0.5, 1e16, -0.0]})
     clock.advance(seconds=5)
     ledger.append("INTENT_EVALUATED", "operator", "intent-1",
                   {"disposition": "REFUSAL", "message_code": "RESOURCE_WINDOW_LIMIT",

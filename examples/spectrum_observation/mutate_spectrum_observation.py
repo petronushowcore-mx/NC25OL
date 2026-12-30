@@ -176,7 +176,7 @@ def main():
         runner = folder/Path(__file__).name
         shutil.copy2(__file__, runner)
         cp = subprocess.run([sys.executable, '-B', str(runner), '--child'], cwd=folder,
-                            capture_output=True, text=True, encoding='utf-8', timeout=60, env=env)
+                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60, env=env)
         (folder/'stdout.txt').write_text(cp.stdout, encoding='utf-8')
         (folder/'stderr.txt').write_text(cp.stderr, encoding='utf-8')
         data = json.loads(cp.stdout); data['exit'] = cp.returncode

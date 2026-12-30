@@ -93,7 +93,7 @@ def round_trip(deps, work, resources, mode, reference):
     witness = local_witness(work, resources) if mode == "working" else None
     with Lineage(work / "lineage.sqlite") as app:
         bridge = bridge_for(deps, work / "native", app, load_key, witness, mode)
-        app.bind_return_reader(bridge.resolve_return)
+        app.bind_return_reader(bridge.resolve_return, bridge.envelopes_held)
         root = app.root(ROOT, "complete root", b"root", ("A", "B"), 2)
         a = app.delegate(root, ROOT, "A", A, "independent A", b"a")
         b = app.delegate(root, ROOT, "B", B, "coordinate B", b"b", ("B1", "B2"), 1)
@@ -141,7 +141,7 @@ def round_trip(deps, work, resources, mode, reference):
         # The worker's response disappears. Reopen both view and index before accepting.
         with Lineage(work / "lineage.sqlite") as recovered_app:
             reopened = bridge_for(deps, work / "native", recovered_app, load_key, witness, mode)
-            recovered_app.bind_return_reader(reopened.resolve_return)
+            recovered_app.bind_return_reader(reopened.resolve_return, reopened.envelopes_held)
             recovered = recovered_app.recover_return(newer)
             require(recovered["status"] == "RESULT_STORED", "NATIVE_RETURN_RECOVERED")
             second_artifact = recovered["artifact_id"]
